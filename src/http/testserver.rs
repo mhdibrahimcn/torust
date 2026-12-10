@@ -69,6 +69,16 @@ pub struct Cfg {
     /// After this many requests, switch to this body and ETag (the file
     /// changes between the probe and the segment requests).
     pub change_after: Option<(usize, Body, String)>,
+    /// Requests shaped like a zero-RTT first wave (a Range not starting at 0,
+    /// no If-Range) get this ETag / Last-Modified instead.
+    pub spec_etag: Option<String>,
+    pub spec_last_modified: Option<String>,
+    /// ...or a Content-Range (and bytes) one byte later than asked.
+    pub spec_shift: bool,
+    /// ...or switch the file for everyone (body, ETag) on the first one.
+    pub spec_switch: Option<(Body, String)>,
+    /// ...and answer them only after this long.
+    pub spec_delay: Option<Duration>,
 }
 
 impl Default for Cfg {
@@ -87,6 +97,11 @@ impl Default for Cfg {
             signed_redirects: false,
             etag_per_request: false,
             change_after: None,
+            spec_etag: None,
+            spec_last_modified: None,
+            spec_shift: false,
+            spec_switch: None,
+            spec_delay: None,
         }
     }
 }
@@ -169,8 +184,16 @@ impl Server {
             log.push(Logged { path: path.clone(), host: headers.get("host").cloned(), headers: headers.clone() });
             log.len()
         };
+        let spec = !headers.contains_key("if-range")
+            && headers.get("range").and_then(|r| r.strip_prefix("bytes=")).is_some_and(|r| !r.starts_with("0-"));
         let (cfg, cut, fail) = {
             let mut c = self.cfg.lock();
+            if spec {
+                if let Some((body, etag)) = c.spec_switch.take() {
+                    c.body = body;
+                    c.etag = Some(etag);
+                }
+            }
             if matches!(&c.change_after, Some((n, _, _)) if seen > *n) {
                 let (_, body, etag) = c.change_after.take().unwrap();
                 c.body = body;
@@ -193,6 +216,9 @@ impl Server {
             let r = format!("HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\nRetry-After: 0\r\nConnection: close\r\n\r\n");
             sock.write_all(r.as_bytes()).await?;
             return Ok(());
+        }
+        if let Some(d) = cfg.spec_delay.filter(|_| spec) {
+            tokio::time::sleep(d).await;
         }
         let route = path.split('?').next().unwrap_or("/").to_string();
         if cfg.signed_redirects {
@@ -228,7 +254,7 @@ impl Server {
                         sock.write_all(r.as_bytes()).await?;
                         return Ok(());
                     }
-                    range = Some((s, e));
+                    range = Some(if spec && cfg.spec_shift && e > s { (s + 1, e) } else { (s, e) });
                 }
             }
         }
@@ -245,10 +271,10 @@ impl Server {
         }
         if cfg.etag_per_request {
             h.push_str(&format!("ETag: \"b{}\"\r\n", self.counter.fetch_add(1, Ordering::SeqCst)));
-        } else if let Some(e) = &cfg.etag {
+        } else if let Some(e) = cfg.spec_etag.as_ref().filter(|_| spec).or(cfg.etag.as_ref()) {
             h.push_str(&format!("ETag: {e}\r\n"));
         }
-        if let Some(lm) = &cfg.last_modified {
+        if let Some(lm) = cfg.spec_last_modified.as_ref().filter(|_| spec).or(cfg.last_modified.as_ref()) {
             h.push_str(&format!("Last-Modified: {lm}\r\nDate: {}\r\n", chrono::Utc::now().to_rfc2822().replace("+0000", "GMT")));
         }
         if let Some(d) = &cfg.disposition {

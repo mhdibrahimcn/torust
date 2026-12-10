@@ -40,9 +40,46 @@ async fn ranged_multi_segment_matches_bytes() {
     let starts = range_starts(&s);
     assert!(starts.len() >= 8, "expected 8 ranged requests, got {starts:?}");
     assert!(!dir.join("data.bin.part").exists() && !dir.join("data.bin.part.torust").exists());
-    // Every segment request carried If-Range with the ETag.
-    let with_if_range = s.log.lock().iter().filter(|l| l.headers.get("if-range").map(String::as_str) == Some("\"v1\"")).count();
-    assert_eq!(with_if_range, starts.len() - 1);
+    // Every segment request carried If-Range with the ETag, except the probe
+    // and the first wave sent along with it (which can't know the ETag yet).
+    let log = s.log.lock().clone();
+    for l in &log {
+        let r = l.headers.get("range").unwrap();
+        match l.headers.get("if-range") {
+            Some(v) => assert_eq!(v, "\"v1\""),
+            None => assert!(r == "bytes=0-" || is_spec_range(r), "unvalidated request {r}"),
+        }
+    }
+    let wave = log.iter().filter(|l| l.headers.get("range").is_some_and(|r| is_spec_range(r))).count();
+    assert_eq!(wave, 7, "probe + 7 speculative requests for 8 connections");
+    // The wave was used: nobody asked for those chunks again.
+    let c = download::SPEC_CHUNK;
+    for i in 1..8 {
+        assert!(!log.iter().any(|l| l.headers.contains_key("if-range") && range_of(l) == Some(i * c)), "chunk {i} fetched twice");
+    }
+}
+
+/// `bytes=iC-((i+1)C-1)` for i >= 1: a first-wave request.
+fn is_spec_range(r: &str) -> bool {
+    let c = download::SPEC_CHUNK;
+    let Some((a, b)) = r.strip_prefix("bytes=").and_then(|r| r.split_once('-')) else { return false };
+    let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else { return false };
+    a > 0 && a % c == 0 && b == a + c - 1
+}
+
+fn range_of(l: &super::testserver::Logged) -> Option<u64> {
+    l.headers.get("range")?.strip_prefix("bytes=")?.split('-').next()?.parse().ok()
+}
+
+fn sha(b: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(b))
+}
+
+fn assert_same_file(p: &std::path::Path, body: &Body) {
+    let got = std::fs::read(p).unwrap();
+    assert_eq!(got.len() as u64, body.len(), "size");
+    assert_eq!(sha(&got), sha(&body.to_vec()), "sha256 of {}", p.display());
 }
 
 #[tokio::test]
@@ -54,8 +91,11 @@ async fn server_without_ranges_single_stream() {
     let p = download::run(&DownloadRequest::new(s.url("/x/plain.iso")), &opts(&dir, 8), &progress, &CancellationToken::new())
         .await
         .unwrap();
-    assert!(std::fs::read(&p).unwrap() == body.to_vec());
-    assert_eq!(s.log.lock().len(), 1, "one request only");
+    assert_same_file(&p, &body);
+    // The probe got the whole file; the first wave's 200s were dropped.
+    let log = s.log.lock().clone();
+    assert!(log.len() <= 8, "{} requests", log.len());
+    assert!(log.iter().all(|l| l.headers.get("range").is_some_and(|r| r == "bytes=0-" || is_spec_range(r))));
     assert!(!progress.resumable());
 }
 
@@ -104,7 +144,13 @@ async fn interrupted(change_file: bool) -> (Arc<Server>, std::path::PathBuf, Sid
     let dir = root.join("downloads");
     let side = Sidecar::load(&dir.join("big.bin.part.torust")).expect("sidecar written");
     assert!(side.done_bytes() >= 10 * MIB, "sidecar has the progress");
-    assert_eq!(side.segments.len(), 4);
+    // Probe + first wave + the rest split in 4, back to back.
+    assert!(side.segments.len() >= 4, "{:?}", side.segments);
+    let mut segs = side.segments.clone();
+    segs.sort_by_key(|g| g.start);
+    assert_eq!(segs[0].start, 0);
+    assert!(segs.windows(2).all(|w| w[0].end == w[1].start), "{segs:?}");
+    assert_eq!(segs.last().unwrap().end, 32 * MIB);
     let saved: Vec<HttpItem> = serde_json::from_slice(&std::fs::read(&cfg.state_file).unwrap()).unwrap();
     assert_eq!(saved[0].status, HttpStatus::Running, "left running, comes back queued");
 
@@ -382,7 +428,17 @@ fn ranges_and_segments() {
     assert!(p.windows(2).all(|w| w[0].1 == w[1].0));
     assert_eq!(plan_segments(3 * MIB, 8).len(), 3);
     assert_eq!(pick_steal(&[(0, MIB), (5 * MIB, 9 * MIB)]), Some((1, 7 * MIB)));
-    assert_eq!(pick_steal(&[(0, MIB / 2)]), None);
+    assert_eq!(pick_steal(&[(0, 2 * download::MIN_STEAL - 1)]), None);
+    // Timed: a slow owner keeps little, a new connection's dead time counts.
+    use download::pick_steal_timed as pst;
+    let mb = MIB as f64;
+    assert_eq!(pst(&[(0, 10 * MIB, mb)], mb, 0.0), Some((0, 5 * MIB)));
+    let (_, keep) = pst(&[(0, 10 * MIB, mb / 4.0)], mb, 0.0).unwrap();
+    assert_eq!(keep, 2 * MIB);
+    let (_, keep) = pst(&[(0, 10 * MIB, mb)], mb, 2.0).unwrap();
+    assert_eq!(keep, 6 * MIB, "the owner keeps what it moves while the new one starts");
+    assert_eq!(pst(&[(0, 2 * MIB, mb)], mb, 2.0), None, "nothing saved");
+    assert_eq!(pst(&[(0, MIB / 2, mb)], mb, 0.0), None, "under 0.75 s left");
     assert_eq!(download::parse_retry_after("7"), Some(Duration::from_secs(7)));
     assert_eq!(limiter::parse_rate("5MB"), Some(5 * MIB));
     assert_eq!(limiter::parse_rate("off"), None);
@@ -814,4 +870,125 @@ async fn browser_downloads_are_quarantined() {
     req.source = Some("cli".into());
     let p = fetch(&req, &opts(&dir, 1)).await.unwrap();
     assert!(xattr(&p).is_none(), "cli downloads are the user's own");
+}
+
+// --- zero-RTT start ----------------------------------------------------------
+
+/// True when some validated (If-Range) request asked for chunk i of the
+/// first wave, i.e. the speculative answer for it was not used.
+fn refetched(s: &Server, i: u64) -> bool {
+    s.log.lock().iter().any(|l| l.headers.contains_key("if-range") && range_of(l) == Some(i * download::SPEC_CHUNK))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_tiny_file_smaller_than_chunk() {
+    for (len, seed) in [(100_000u64, 40u8), (download::SPEC_CHUNK, 41), (download::SPEC_CHUNK * 3 / 2, 42), (1, 43)] {
+        let body = pattern_body(len, seed);
+        let s = Server::start(Cfg { body: body.clone(), ..Default::default() }).await;
+        let dir = temp_dir("zrt-tiny");
+        let p = fetch(&DownloadRequest::new(s.url("/tiny.bin")), &opts(&dir, 16)).await.unwrap();
+        assert_same_file(&p, &body);
+        assert!(!dir.join("tiny.bin.part.torust").exists());
+        // Past-EOF asks got 416s and were dropped; nothing was asked twice.
+        let log = s.log.lock().clone();
+        // Probe + 15 speculative + at most one split of a 2-segment file.
+        assert!(log.len() <= 17, "{len}: {} requests", log.len());
+        if len > download::SPEC_CHUNK {
+            // The last chunk ran past EOF: its clamped 206 was used.
+            assert!(!refetched(&s, 1), "{len}: clamped chunk refetched");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_no_range_server_drops_the_wave() {
+    let body = pattern_body(5 * MIB + 3, 44);
+    let s = Server::start(Cfg { body: body.clone(), ranges: false, ..Default::default() }).await;
+    let dir = temp_dir("zrt-norange");
+    let progress = Progress::new();
+    let p = download::run(&DownloadRequest::new(s.url("/n.iso")), &opts(&dir, 16), &progress, &CancellationToken::new()).await.unwrap();
+    assert_same_file(&p, &body);
+    assert!(!progress.resumable());
+    assert!(s.log.lock().len() <= 16);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_mismatched_wave_is_rejected() {
+    let lm = "Sat, 21 Nov 2026 11:49:08 GMT".to_string();
+    let cases: Vec<(&str, Box<dyn Fn(&mut Cfg)>)> = vec![
+        ("etag differs", Box::new(|c: &mut Cfg| c.spec_etag = Some("\"v9\"".into()))),
+        ("weak etag", Box::new(|c: &mut Cfg| c.etag = Some("W/\"w1\"".into()))),
+        (
+            "last-modified differs",
+            Box::new(move |c: &mut Cfg| {
+                c.etag = None;
+                c.last_modified = Some(lm.clone());
+                c.spec_last_modified = Some("Sun, 22 Nov 2026 11:49:08 GMT".into());
+            }),
+        ),
+        ("range shifted", Box::new(|c: &mut Cfg| c.spec_shift = true)),
+    ];
+    for (k, (what, set)) in cases.into_iter().enumerate() {
+        let body = pattern_body(6 * MIB + 77, 50 + k as u8);
+        let mut cfg = Cfg { body: body.clone(), ..Default::default() };
+        set(&mut cfg);
+        let s = Server::start(cfg).await;
+        let dir = temp_dir("zrt-mismatch");
+        let p = fetch(&DownloadRequest::new(s.url("/m.bin")), &opts(&dir, 4)).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_same_file(&p, &body);
+        // Each wave chunk was asked for a second time: its first answer was
+        // not used.
+        for i in 1..4 {
+            let c = i * download::SPEC_CHUNK;
+            let asks = s.log.lock().iter().filter(|l| range_of(l) == Some(c)).count();
+            assert!(asks >= 2, "{what}: chunk {i} asked {asks} times");
+        }
+        if what != "weak etag" {
+            // A validator exists, so the second ask carries If-Range.
+            for i in 1..4 {
+                assert!(refetched(&s, i), "{what}: chunk {i} refetch without If-Range");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_file_changes_mid_start() {
+    let old = pattern_body(8 * MIB, 60);
+    let new = pattern_body(8 * MIB, 61);
+    let s = Server::start(Cfg { body: old, spec_switch: Some((new.clone(), "\"v2\"".into())), ..Default::default() }).await;
+    let dir = temp_dir("zrt-change");
+    let p = fetch(&DownloadRequest::new(s.url("/c.bin")), &opts(&dir, 8)).await.unwrap();
+    assert_same_file(&p, &new);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_cancel_during_start_then_resume() {
+    let body = pattern_body(12 * MIB, 62);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(2 * MIB), spec_delay: Some(Duration::from_secs(3)), ..Default::default() })
+        .await;
+    let dir = temp_dir("zrt-cancel");
+    let req = DownloadRequest::new(s.url("/k.bin"));
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c2.cancel();
+    });
+    let t0 = std::time::Instant::now();
+    let r = download::run(&req, &opts(&dir, 8), &Progress::new(), &cancel).await;
+    assert!(matches!(r, Err(DlError::Cancelled)), "{r:?}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "cancel waited for the wave: {:?}", t0.elapsed());
+    let side = Sidecar::load(&dir.join("k.bin.part.torust")).expect("sidecar kept");
+    assert!(side.done_bytes() < 12 * MIB);
+    s.set(|c| {
+        c.per_conn_rate = None;
+        c.spec_delay = None;
+    });
+    s.log.lock().clear();
+    let p = fetch(&req, &opts(&dir, 8)).await.unwrap();
+    assert_eq!(p, dir.join("k.bin"));
+    assert_same_file(&p, &body);
+    // The second run resumed: no new wave went out.
+    assert!(!s.log.lock().iter().any(|l| !l.headers.contains_key("if-range") && l.headers.get("range").is_some_and(|r| is_spec_range(r))));
 }

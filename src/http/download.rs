@@ -2,7 +2,12 @@
 //!
 //! Probe: one `GET` with `Range: bytes=0-`. A well-formed 206 (Content-Range
 //! `bytes 0-(N-1)/N`) means ranges work; its body becomes segment 0. A 200
-//! means no ranges: one stream from 0. Then the file is cut into up to N
+//! means no ranges: one stream from 0. With several connections the first
+//! wave of ranged requests (`[i*C, (i+1)*C-1]`, C = SPEC_CHUNK) goes out at
+//! the same moment as the probe ("zero-RTT start"); each answer is used only
+//! if it is exactly that range of the file the probe saw (see
+//! accept_speculative), else it is dropped and the range fetched as usual.
+//! The rest of the file is cut into up to N
 //! segments (1 MiB minimum), each its own connection with a validated
 //! `Range` request carrying `If-Range`. A finished connection takes half of
 //! the largest unfinished segment (work stealing). Bytes go with positioned
@@ -27,16 +32,19 @@ use tokio_util::sync::CancellationToken;
 /// No split below this (each initial segment is at least this big).
 pub const MIN_SEGMENT: u64 = 1024 * 1024;
 /// Work stealing leaves both halves at least this big.
-pub const MIN_STEAL: u64 = 512 * 1024;
+pub const MIN_STEAL: u64 = 256 * 1024;
 /// Largest single positioned write. Must stay below MIN_STEAL so a steal
 /// never overlaps a write already in flight.
-const MAX_WRITE: usize = 256 * 1024;
+const MAX_WRITE: usize = 128 * 1024;
 pub const DEFAULT_CONNECTIONS: usize = 16;
 pub const MAX_CONNECTIONS: usize = 32;
 const SIDECAR_EVERY: Duration = Duration::from_secs(2);
 /// Split a running segment only when its owner needs at least this long to
 /// finish it at its own speed.
 const STEAL_MIN_SECONDS: f64 = 0.75;
+/// A new connection is counted as idle for this many times the median time
+/// to first byte (handshakes, then the slow-start ramp).
+const STEAL_DEAD_TTFB: f64 = 2.0;
 /// How often the scheduler samples each connection's speed.
 const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 /// A connection this many samples old, slower than SLOW_FRACTION of the
@@ -45,10 +53,22 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 const SLOW_AFTER_SAMPLES: u32 = 2;
 const SLOW_FRACTION: f64 = 0.35;
 const SLOW_RESTARTS: u32 = 4;
+/// ...and only once it had time to leave TCP slow start: this many times
+/// its time to first byte, up to SLOW_GRACE_MAX_MS (on a 300 ms path a new TLS
+/// connection needs a few seconds to reach full speed; judging it after 1 s
+/// only throws away a ramping connection for a new one that ramps again).
+const SLOW_GRACE_TTFB: u64 = 8;
+const SLOW_GRACE_MAX_MS: u64 = 8_000;
+/// Time to first byte not known yet (headers still on the way).
+const TTFB_UNKNOWN: u64 = u64::MAX;
 const SEGMENT_ATTEMPTS: u32 = 8;
 /// A connection that wrote this much since its last error gets its retries
 /// back (see segment_worker).
 const REFILL_AFTER: u64 = 1024 * 1024;
+/// Zero-RTT start: chunk size of the first wave. Request i of the wave asks
+/// for `[i*C, (i+1)*C-1]` together with the probe (which becomes `[0, C)`),
+/// so every connection starts after one round trip instead of two.
+pub const SPEC_CHUNK: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
@@ -390,6 +410,10 @@ struct Probe {
     length: Option<u64>,
     etag: Option<String>,
     last_modified: Option<String>,
+    /// The ETag and Last-Modified headers exactly as sent (weak ETags and
+    /// unusable dates included), to compare speculative responses with.
+    raw_etag: Option<String>,
+    raw_last_modified: Option<String>,
     disposition: Option<String>,
     mime: Option<String>,
 }
@@ -505,6 +529,8 @@ async fn probe_once(req: &DownloadRequest, origin: &url::Url) -> Result<Probe, D
             length: header_str(h, CONTENT_LENGTH).and_then(|v| v.parse().ok()),
             etag: strong_etag(h),
             last_modified: usable_last_modified(h),
+            raw_etag: header_str(h, ETAG),
+            raw_last_modified: header_str(h, LAST_MODIFIED),
             disposition: h.get(CONTENT_DISPOSITION).and_then(|v| names::parse_content_disposition(v.as_bytes())),
             mime: header_str(h, CONTENT_TYPE),
             ranged_total: None,
@@ -517,6 +543,8 @@ async fn probe_once(req: &DownloadRequest, origin: &url::Url) -> Result<Probe, D
         length,
         etag: strong_etag(h),
         last_modified: usable_last_modified(h),
+        raw_etag: header_str(h, ETAG),
+        raw_last_modified: header_str(h, LAST_MODIFIED),
         disposition: h.get(CONTENT_DISPOSITION).and_then(|v| names::parse_content_disposition(v.as_bytes())),
         mime: header_str(h, CONTENT_TYPE),
         ranged_total,
@@ -550,6 +578,117 @@ async fn probe(req: &DownloadRequest, origin: &url::Url, opts: &DownloadOptions,
     }
 }
 
+// --- zero-RTT start ----------------------------------------------------------
+
+/// A spawned request that is aborted (and its connection closed) when
+/// dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+type SpecResult = Result<(reqwest::Response, url::Url), DlError>;
+
+/// One speculative ranged GET sent together with the probe, before the
+/// size, name or validator are known. Nothing about it is trusted until
+/// `accept_speculative` has compared it with the probe.
+struct Speculative {
+    /// The inclusive range asked for.
+    start: u64,
+    end_incl: u64,
+    sent: Instant,
+    task: AbortOnDrop<SpecResult>,
+}
+
+/// What a speculative response must match: the probe's answer.
+struct SpecCheck {
+    final_url: url::Url,
+    total: u64,
+    raw_etag: Option<String>,
+    raw_last_modified: Option<String>,
+}
+
+/// First-wave chunk size (TORUST_SPEC_CHUNK_KB overrides it, for tuning).
+fn spec_chunk() -> u64 {
+    static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("TORUST_SPEC_CHUNK_KB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|kb| (kb * 1024).clamp(64 * 1024, 64 * 1024 * 1024))
+            .unwrap_or(SPEC_CHUNK)
+    })
+}
+
+/// Send requests 1..k of the first wave (`[i*c, (i+1)*c-1]`), one per
+/// connection, spread over the bonded paths like the segments will be.
+fn launch_speculative(req: &DownloadRequest, origin: &url::Url, paths: &[scope::Path], k: usize, c: u64) -> Vec<Speculative> {
+    (1..k as u64)
+        .map(|i| {
+            let (start, end_incl) = (i * c, (i + 1) * c - 1);
+            let client = paths[i as usize % paths.len()].client.clone();
+            let (req, origin) = (req.clone(), origin.clone());
+            let task = tokio::spawn(async move {
+                let mut extra = HeaderMap::new();
+                extra.insert(RANGE, HeaderValue::from_str(&format!("bytes={start}-{end_incl}")).expect("ascii"));
+                send_via(&client, &req, &origin, &origin, &extra).await
+            });
+            Speculative { start, end_incl, sent: Instant::now(), task: AbortOnDrop(task) }
+        })
+        .collect()
+}
+
+/// Same resource as the probe's: scheme, host, port and path (a signed
+/// redirect's query may differ per request).
+fn same_resource(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default() && a.path() == b.path()
+}
+
+/// A speculative response is used only when it is exactly the asked range
+/// of the very file the probe saw: 206, Content-Range start = asked start and
+/// end = asked end (or the last byte, when the ask ran past it), the probe's
+/// complete length, Content-Length (if any) matching, the probe's final URL,
+/// and the probe's ETag (strong only) and Last-Modified, byte for byte.
+fn accept_speculative(chk: &SpecCheck, start: u64, end_incl: u64, resp: &reqwest::Response, url: &url::Url) -> bool {
+    if resp.status().as_u16() != 206 || !same_resource(url, &chk.final_url) || start >= chk.total {
+        return false;
+    }
+    let h = resp.headers();
+    let want_end = end_incl.min(chk.total - 1);
+    let len = header_str(h, CONTENT_LENGTH).map(|v| v.parse::<u64>().ok());
+    match header_str(h, CONTENT_RANGE).and_then(|v| parse_content_range(&v)) {
+        Some((s, e, Some(t))) if s == start && e == want_end && t == chk.total => {}
+        _ => return false,
+    }
+    match len {
+        None => {}
+        Some(Some(l)) if l == want_end - start + 1 => {}
+        _ => return false,
+    }
+    let etag = header_str(h, ETAG);
+    if etag.as_deref().is_some_and(|e| e.starts_with("W/")) || chk.raw_etag.as_deref().is_some_and(|e| e.starts_with("W/")) {
+        return false;
+    }
+    etag == chk.raw_etag && header_str(h, LAST_MODIFIED) == chk.raw_last_modified
+}
+
+/// True when a sidecar of this URL sits under the name this download will
+/// most likely get: then the start resumes and a speculative wave would only
+/// waste requests.
+fn may_resume(req: &DownloadRequest, origin: &url::Url, opts: &DownloadOptions) -> bool {
+    let base = match &opts.name {
+        Some(n) => names::sanitize_filename(n),
+        None => names::choose_name(req.filename.as_deref(), None, Some(origin), req.mime.as_deref()),
+    };
+    (0..4).any(|n| {
+        let p = opts.dir.join(names::numbered(&base, n));
+        Sidecar::load(&names::sidecar_path(&p)).is_some_and(|sc| sc.url == origin.as_str())
+    })
+}
+
 // --- segments ----------------------------------------------------------------
 
 struct Seg {
@@ -561,6 +700,9 @@ struct Seg {
     /// Set by the scheduler: drop this connection and open a new one.
     reconnect: AtomicBool,
     restarts: AtomicU32,
+    /// Milliseconds from request to response headers of the current
+    /// connection (TTFB_UNKNOWN while waiting).
+    ttfb_ms: AtomicU64,
     /// Index into Ctx::paths (which interface this segment uses).
     path: AtomicUsize,
 }
@@ -574,6 +716,7 @@ impl Seg {
             opened: AtomicU64::new(0),
             reconnect: AtomicBool::new(false),
             restarts: AtomicU32::new(0),
+            ttfb_ms: AtomicU64::new(TTFB_UNKNOWN),
             path: AtomicUsize::new(0),
         })
     }
@@ -608,22 +751,41 @@ pub fn pick_steal(segs: &[(u64, u64)]) -> Option<(usize, u64)> {
 }
 
 /// Speed-aware split. `segs` is (pos, end, bytes/s) of running segments;
-/// `fresh` is what a new connection should get (the median). Picks the
-/// segment that would finish last and cuts it where both connections end
-/// together: the owner keeps rem·v/(v+fresh). None when nothing would end
-/// STEAL_MIN_SECONDS sooner or a side would drop under MIN_STEAL.
-pub fn pick_steal_timed(segs: &[(u64, u64, f64)], fresh: f64) -> Option<(usize, u64)> {
+/// `fresh` is what a new connection should get (the median); `dead` is how
+/// long a new connection takes before it moves at that speed (handshakes,
+/// request, slow start). Picks the segment that would finish last and cuts
+/// it where both connections end together: the new one gets
+/// (rem - v·dead)·fresh/(v+fresh), the owner keeps the rest. None when that
+/// saves less than STEAL_MIN_SECONDS or a side would drop under MIN_STEAL.
+pub fn pick_steal_timed(segs: &[(u64, u64, f64)], fresh: f64, dead: f64) -> Option<(usize, u64)> {
     let fresh = fresh.max(1.0);
+    let dead = dead.max(0.0);
     let eta = |&(p, e, v): &(u64, u64, f64)| e.saturating_sub(p) as f64 / v.max(1.0);
     let (i, seg) = segs.iter().enumerate().max_by(|a, b| eta(a.1).total_cmp(&eta(b.1)))?;
     let (pos, end, v) = *seg;
+    let v = v.max(1.0);
     let rem = end.saturating_sub(pos);
     if rem < 2 * MIN_STEAL || eta(seg) < STEAL_MIN_SECONDS {
         return None;
     }
-    let keep = ((rem as f64) * v.max(1.0) / (v.max(1.0) + fresh)) as u64;
-    let keep = keep.clamp(MIN_STEAL, rem - MIN_STEAL);
+    let give = (rem as f64 - v * dead) * fresh / (v + fresh);
+    if give < MIN_STEAL as f64 {
+        return None;
+    }
+    let keep = (rem - give as u64).clamp(MIN_STEAL, rem - MIN_STEAL);
+    if eta(seg) - keep as f64 / v < STEAL_MIN_SECONDS {
+        return None;
+    }
     Some((i, pos + keep))
+}
+
+/// Samples a connection gets before its speed is judged: SLOW_AFTER_SAMPLES,
+/// or SLOW_GRACE_TTFB times its time to first byte (at most
+/// SLOW_GRACE_MAX_MS; 10 s while the headers are still on the way).
+fn slow_after_samples(ttfb_ms: u64) -> u32 {
+    let per = SAMPLE_EVERY.as_millis() as u64;
+    let ms = if ttfb_ms == TTFB_UNKNOWN { 10_000 } else { ttfb_ms.saturating_mul(SLOW_GRACE_TTFB).min(SLOW_GRACE_MAX_MS) };
+    (ms.div_ceil(per) as u32).max(SLOW_AFTER_SAMPLES)
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -655,6 +817,8 @@ struct Ctx {
     progress: Arc<Progress>,
     limiter: Arc<Limiter>,
     retries_left: AtomicU32,
+    /// The probe's time to first byte (for segments that start on it).
+    probe_ttfb_ms: u64,
     /// One client per bonded interface (or just the default one).
     paths: Vec<scope::Path>,
 }
@@ -773,7 +937,37 @@ fn write_chunk(ctx: &Ctx, seg: &Seg, chunk: &[u8]) -> Result<bool, DlError> {
     Ok(false)
 }
 
-async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Response>, cancel: CancellationToken) -> Result<(), DlError> {
+/// A response a segment starts with instead of opening its own request.
+enum First {
+    /// The probe's body (bytes from 0, capped at the segment's end).
+    Probe(reqwest::Response),
+    /// A first-wave request still in flight; checked before use.
+    Spec(Speculative, Arc<SpecCheck>),
+}
+
+/// Wait for a speculative response and keep it only if it passes
+/// `accept_speculative`; anything else is dropped (connection closed).
+async fn take_speculative(sp: Speculative, chk: &SpecCheck, cancel: &CancellationToken) -> Result<Option<reqwest::Response>, DlError> {
+    let Speculative { start, end_incl, mut task, .. } = sp;
+    let got = tokio::select! {
+        _ = cancel.cancelled() => return Err(DlError::Cancelled),
+        r = &mut task.0 => r,
+    };
+    Ok(match got {
+        Ok(Ok((resp, url))) if accept_speculative(chk, start, end_incl, &resp, &url) => Some(resp),
+        Ok(Ok((resp, _))) => {
+            tracing::debug!(target: "torust::http", "speculative range at {start} not used (HTTP {})", resp.status().as_u16());
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(target: "torust::http", "speculative range at {start} failed: {e}");
+            None
+        }
+        Err(_) => None,
+    })
+}
+
+async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<First>, cancel: CancellationToken) -> Result<(), DlError> {
     let mut first = first;
     let mut attempt = 0u32;
     // Where the last error happened: progress since then earns the retries back.
@@ -785,8 +979,24 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Res
         let _conn = ConnGuard::new(&ctx.progress);
         seg.opened.fetch_add(1, SeqCst);
         seg.reconnect.store(false, SeqCst);
+        seg.ttfb_ms.store(TTFB_UNKNOWN, SeqCst);
         let r = async {
-            let resp = match first.take() {
+            let t0 = Instant::now();
+            let ready = match first.take() {
+                Some(First::Probe(r)) => {
+                    seg.ttfb_ms.store(ctx.probe_ttfb_ms, SeqCst);
+                    Some(r)
+                }
+                Some(First::Spec(sp, chk)) => {
+                    let sent = sp.sent;
+                    let r = take_speculative(sp, &chk, &cancel).await?;
+                    seg.ttfb_ms.store(sent.elapsed().as_millis() as u64, SeqCst);
+                    r
+                }
+                None => None,
+            };
+            let t0 = if ready.is_some() { t0 } else { Instant::now() };
+            let resp = match ready {
                 Some(r) => r,
                 None => {
                     let (pos, end) = (seg.pos.load(SeqCst), seg.end.load(SeqCst));
@@ -796,6 +1006,9 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Res
                     }
                 }
             };
+            if seg.ttfb_ms.load(SeqCst) == TTFB_UNKNOWN {
+                seg.ttfb_ms.store(t0.elapsed().as_millis() as u64, SeqCst);
+            }
             pump_segment(&ctx, &seg, resp, &cancel).await
         }
         .await;
@@ -852,10 +1065,14 @@ impl SidecarWriter {
     }
 }
 
+/// `firsts[i]` is what segment i starts with; segments from `queued` start
+/// only as connections free up (at most `cap` run at once), in order.
 async fn run_segmented(
     ctx: Arc<Ctx>,
     segs: Vec<Arc<Seg>>,
-    first: Option<reqwest::Response>,
+    firsts: Vec<Option<First>>,
+    queued: Vec<usize>,
+    cap: usize,
     sidecar: &SidecarWriter,
     cancel: &CancellationToken,
 ) -> Result<(), DlError> {
@@ -863,28 +1080,36 @@ async fn run_segmented(
     let workers_cancel = cancel.child_token();
     let mut set: tokio::task::JoinSet<(usize, Result<(), DlError>)> = tokio::task::JoinSet::new();
     let mut active: HashSet<usize> = HashSet::new();
-    let mut first = first;
+    let mut firsts = firsts;
+    firsts.resize_with(segs.len(), || None);
+    // Segments given back after a 503/429 or not started yet: the next free
+    // connection takes one (from the end) before splitting anything.
+    let mut orphans: Vec<usize> = queued.iter().rev().copied().filter(|i| segs[*i].remaining() > 0).collect();
+    let cap = cap.max(1);
     for (i, s) in segs.iter().enumerate() {
-        if s.remaining() == 0 {
+        if s.remaining() == 0 || queued.contains(&i) {
             continue;
         }
-        let f = if s.pos.load(SeqCst) == 0 { first.take() } else { None };
+        let f = firsts[i].take();
         let (c, s2, tok) = (ctx.clone(), s.clone(), workers_cancel.clone());
         set.spawn(async move { (i, segment_worker(c, s2, f, tok).await) });
         active.insert(i);
     }
-    drop(first);
+    while active.len() < cap {
+        let Some(o) = orphans.pop() else { break };
+        let (c, s2, tok) = (ctx.clone(), segs[o].clone(), workers_cancel.clone());
+        set.spawn(async move { (o, segment_worker(c, s2, None, tok).await) });
+        active.insert(o);
+    }
+    drop(firsts);
     let mut fatal: Option<DlError> = None;
     let mut tick = tokio::time::interval(SIDECAR_EVERY);
     tick.tick().await;
     let mut sample = tokio::time::interval(SAMPLE_EVERY);
     sample.tick().await;
     let mut rates: Vec<Rate> = vec![Rate::default(); segs.len()];
-    // Segments given back after a 503/429: the next free connection takes
-    // one before splitting anything, and the connection count stays at
-    // what the server accepted.
-    let mut orphans: Vec<usize> = Vec::new();
-    let mut cap = active.len().max(1);
+    // After a 503/429 the connection count stays at what the server accepted.
+    let mut cap = cap;
     loop {
         tokio::select! {
             joined = set.join_next() => {
@@ -927,15 +1152,38 @@ async fn run_segmented(
                 // Work stealing: split the segment that would finish last.
                 let idx: Vec<usize> = active.iter().copied().collect();
                 let speeds: Vec<f64> = idx.iter().map(|j| rates[*j].ewma).collect();
+                // A new connection's speed: the median of those past their
+                // ramp-up (of all moving ones early on).
+                let settled: Vec<f64> = idx
+                    .iter()
+                    .filter(|j| rates[**j].samples >= slow_after_samples(segs[**j].ttfb_ms.load(SeqCst)) && rates[**j].ewma > 0.0)
+                    .map(|j| rates[*j].ewma)
+                    .collect();
                 let known: Vec<f64> = speeds.iter().copied().filter(|v| *v > 0.0).collect();
-                let fresh = if known.is_empty() { 0.0 } else { median(known) };
+                let fresh = if !settled.is_empty() { median(settled) } else if known.is_empty() { 0.0 } else { median(known) };
+                // Connections still ramping up are counted at that speed (at
+                // least), or every split would be split again right away.
                 let views: Vec<(u64, u64, f64)> = idx
                     .iter()
                     .zip(&speeds)
-                    .map(|(j, v)| (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst), if *v > 0.0 { *v } else { fresh }))
+                    .map(|(j, v)| {
+                        let ramping = rates[*j].samples < slow_after_samples(segs[*j].ttfb_ms.load(SeqCst));
+                        // Past it, a stalled one (0 B/s) is the first to split.
+                        let v = if ramping { v.max(fresh) } else { *v };
+                        (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst), v)
+                    })
                     .collect();
                 let pick = if fresh > 0.0 {
-                    pick_steal_timed(&views, fresh)
+                    // A new connection moves nothing for about its time to
+                    // first byte, then ramps up for a few more round trips.
+                    // Every connection so far, finished ones included.
+                    let ttfbs: Vec<f64> = segs
+                        .iter()
+                        .map(|s| s.ttfb_ms.load(SeqCst))
+                        .filter(|t| *t != TTFB_UNKNOWN)
+                        .map(|t| t as f64 / 1000.0)
+                        .collect();
+                    pick_steal_timed(&views, fresh, STEAL_DEAD_TTFB * median(ttfbs))
                 } else {
                     // No speed yet (a fast start): plain halving.
                     pick_steal(&views.iter().map(|(p, e, _)| (*p, *e)).collect::<Vec<_>>())
@@ -981,13 +1229,14 @@ async fn run_segmented(
                 // Slow connections reconnect, unless the limiter is what
                 // holds everyone back.
                 if active.len() >= 3 && ctx.limiter.rate().is_none() {
-                    let ready: Vec<f64> = active.iter().filter(|j| rates[**j].samples >= SLOW_AFTER_SAMPLES).map(|j| rates[*j].ewma).collect();
+                    let judged = |j: usize| rates[j].samples >= slow_after_samples(segs[j].ttfb_ms.load(SeqCst));
+                    let ready: Vec<f64> = active.iter().filter(|j| judged(**j)).map(|j| rates[*j].ewma).collect();
                     if ready.len() >= 3 {
                         let med = median(ready);
                         for &j in &active {
                             let (s, r) = (&segs[j], &rates[j]);
                             let left = s.remaining() as f64;
-                            if r.samples >= SLOW_AFTER_SAMPLES
+                            if judged(j)
                                 && r.ewma < SLOW_FRACTION * med
                                 && left > med * 2.0
                                 && s.restarts.load(SeqCst) < SLOW_RESTARTS
@@ -1244,7 +1493,20 @@ async fn attempt(
     force_single: bool,
     discard_old: bool,
 ) -> Result<PathBuf, DlError> {
+    let paths = scope::paths();
+    // Zero-RTT start: the first wave of ranged requests goes out with the
+    // probe. They are dropped unless the probe says ranges work and each
+    // one matches it exactly (see accept_speculative).
+    let conns = opts.connections.clamp(1, MAX_CONNECTIONS);
+    let chunk = spec_chunk();
+    let mut wave = if conns > 1 && !force_single && !may_resume(req, origin, opts) {
+        launch_speculative(req, origin, &paths, conns, chunk)
+    } else {
+        vec![]
+    };
+    let probe_t0 = Instant::now();
     let probe = probe(req, origin, opts, cancel).await?;
+    let probe_ttfb_ms = probe_t0.elapsed().as_millis() as u64;
     let (name, _reservation) = pick_name(req, origin, &probe, opts)?;
     *progress.name.lock() = Some(name.clone());
     let final_path = names::safe_join(&opts.dir, &name).map_err(|e| DlError::Fatal(e.to_string()))?;
@@ -1294,14 +1556,15 @@ async fn attempt(
 
     if ranged {
         let total = total.expect("ranged has a total");
-        let (file, segs, first) = match resume {
+        let (file, segs, firsts, queued) = match resume {
             Some(sc) => {
                 drop(probe.resp);
+                wave.clear();
                 let p = part.clone();
                 let file = blocking(move || open_part(&p, false)).await?;
                 let segs: Vec<Arc<Seg>> = sc.segments.iter().map(|s| Seg::new(s.start, s.pos.min(s.end), s.end)).collect();
                 progress.set_downloaded(sc.done_bytes());
-                (file, segs, None)
+                (file, segs, vec![], vec![])
             }
             None => {
                 let p = part.clone();
@@ -1311,11 +1574,48 @@ async fn attempt(
                     Ok(f)
                 })
                 .await?;
-                let segs: Vec<Arc<Seg>> = plan_segments(total, opts.connections).into_iter().map(|(s, e)| Seg::new(s, s, e)).collect();
                 progress.set_downloaded(0);
-                (file, segs, Some(probe.resp))
+                let wave: Vec<Speculative> = std::mem::take(&mut wave).into_iter().filter(|w| w.start < total).collect();
+                if wave.is_empty() || total <= chunk {
+                    // Old layout: an even split, the probe streams segment 0.
+                    let segs: Vec<Arc<Seg>> = plan_segments(total, conns).into_iter().map(|(s, e)| Seg::new(s, s, e)).collect();
+                    let mut firsts: Vec<Option<First>> = segs.iter().map(|_| None).collect();
+                    if let Some(f) = firsts.first_mut() {
+                        *f = Some(First::Probe(probe.resp));
+                    }
+                    (file, segs, firsts, vec![])
+                } else {
+                    // The probe streams [0, C), the wave [iC, (i+1)C), the rest
+                    // is split as usual and taken over by the first connections
+                    // to finish (reusing them, kept alive).
+                    let chk = Arc::new(SpecCheck {
+                        final_url: probe.final_url.clone(),
+                        total,
+                        raw_etag: probe.raw_etag.clone(),
+                        raw_last_modified: probe.raw_last_modified.clone(),
+                    });
+                    let mut segs = vec![Seg::new(0, 0, chunk)];
+                    let mut firsts = vec![Some(First::Probe(probe.resp))];
+                    let mut tail = chunk;
+                    for w in wave {
+                        let end = (w.end_incl + 1).min(total);
+                        tail = tail.max(end);
+                        segs.push(Seg::new(w.start, w.start, end));
+                        firsts.push(Some(First::Spec(w, chk.clone())));
+                    }
+                    let mut queued = vec![];
+                    for (s, e) in plan_segments(total - tail, conns) {
+                        queued.push(segs.len());
+                        segs.push(Seg::new(tail + s, tail + s, tail + e));
+                        firsts.push(None);
+                    }
+                    (file, segs, firsts, queued)
+                }
             }
         };
+        // At most this many connections at once: the planned segments (a
+        // resume, a small file), or the setting when segments wait in line.
+        let cap = if queued.is_empty() { segs.iter().filter(|s| s.remaining() > 0).count() } else { conns };
         let file = Arc::new(file);
         let ctx = Arc::new(Ctx {
             req: req.clone(),
@@ -1327,7 +1627,8 @@ async fn attempt(
             progress: progress.clone(),
             limiter: opts.limiter.clone(),
             retries_left: AtomicU32::new(opts.max_retries),
-            paths: scope::paths(),
+            probe_ttfb_ms,
+            paths,
         });
         // Write the sidecar up front so even an instant crash can resume.
         writer.flush(&file, segs.iter().map(|s| s.state()).collect()).await?;
@@ -1338,9 +1639,10 @@ async fn attempt(
         for (i, sg) in segs.iter().enumerate() {
             sg.path.store(i % ctx.paths.len(), SeqCst);
         }
-        run_segmented(ctx, segs, first, &writer, cancel).await?;
+        run_segmented(ctx, segs, firsts, queued, cap, &writer, cancel).await?;
         blocking(move || Ok(file.sync_all()?)).await?;
     } else {
+        drop(wave);
         let p = part.clone();
         let file = Arc::new(blocking(move || open_part(&p, true)).await?);
         // Not resumable, but marks the .part as ours.
