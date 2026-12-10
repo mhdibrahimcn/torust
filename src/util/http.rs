@@ -12,6 +12,11 @@ pub fn set_bind_address(ip: Option<std::net::IpAddr>) {
     let _ = BIND.set(ip);
 }
 
+/// The bound interface address, if one was set.
+pub fn bind_address() -> Option<std::net::IpAddr> {
+    BIND.get().copied().flatten()
+}
+
 pub fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         let mut b = reqwest::Client::builder()

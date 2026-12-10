@@ -134,7 +134,14 @@ impl Backend for Runtime {
         if next.peer_port.is_some() && next.peer_port == next.dht_port {
             return Err("dhtPort must differ from peerPort".into());
         }
-        let status = self.queue.reconfigure_network(next.clone()).await?;
+        // The engine reads None as "keep"; send explicit clears ("" / 0) so a
+        // field the patch nulled is actually cleared.
+        let full = NetworkOptions {
+            interface: Some(next.interface.clone().unwrap_or_default()),
+            peer_port: Some(next.peer_port.unwrap_or(0)),
+            dht_port: Some(next.dht_port.unwrap_or(0)),
+        };
+        let status = self.queue.reconfigure_network(full).await?;
         *self.network.lock() = next;
         Ok(status)
     }

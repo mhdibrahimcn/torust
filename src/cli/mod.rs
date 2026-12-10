@@ -31,44 +31,7 @@ fn effective_network(flags: Option<&NetworkOptions>) -> NetworkOptions {
     NetworkOptions { interface: f.interface.clone().or(env.interface), peer_port, dht_port }
 }
 
-// TODO(sources): replace with `crate::sources::resolve_torrent_path` once it
-// lands. Unquotes, decodes file:// URIs, unescapes POSIX backslashes, expands ~.
-fn resolve_torrent_path(raw: &str) -> Option<PathBuf> {
-    let mut s = raw.trim();
-    if s.len() >= 2 && (s.starts_with('"') || s.starts_with('\'')) && s.ends_with(&s[..1]) {
-        s = s[1..s.len() - 1].trim();
-    }
-    if s.is_empty() {
-        return None;
-    }
-    let bare = if let Some(rest) = s.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        urlencoding::decode(rest).ok()?.into_owned()
-    } else if cfg!(windows) {
-        s.to_string()
-    } else {
-        let mut out = String::new();
-        let mut it = s.chars();
-        while let Some(c) = it.next() {
-            if c == '\\' {
-                if let Some(n) = it.next() {
-                    out.push(n);
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    };
-    if !bare.to_ascii_lowercase().ends_with(".torrent") {
-        return None;
-    }
-    Some(if bare == "~" || bare.starts_with("~/") {
-        crate::config::home().join(bare.trim_start_matches('~').trim_start_matches('/'))
-    } else {
-        PathBuf::from(bare)
-    })
-}
+use crate::sources::resolve_torrent_path;
 
 fn headless_echo(cmd: &CliCommand) -> bool {
     !matches!(cmd, CliCommand::Run(_) | CliCommand::Attach)

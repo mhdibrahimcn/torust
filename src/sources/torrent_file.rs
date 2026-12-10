@@ -197,15 +197,21 @@ fn link_client(local: bool) -> &'static reqwest::Client {
     // Redirects are followed by hand: a hop may pass on to a magnet link.
     static BOUND: OnceLock<reqwest::Client> = OnceLock::new();
     static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
-    let make = || {
-        reqwest::Client::builder()
+    let make = |bind: Option<std::net::IpAddr>| {
+        let mut b = reqwest::Client::builder()
             .user_agent(crate::util::http::USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .expect("http client")
+            .connect_timeout(Duration::from_secs(15));
+        if let Some(ip) = bind {
+            b = b.local_address(ip);
+        }
+        b.build().expect("http client")
     };
-    if local { LOCAL.get_or_init(make) } else { BOUND.get_or_init(make) }
+    if local {
+        LOCAL.get_or_init(|| make(None))
+    } else {
+        BOUND.get_or_init(|| make(crate::util::http::bind_address()))
+    }
 }
 
 /// A link that answered with a magnet (by redirect) rather than a file.
