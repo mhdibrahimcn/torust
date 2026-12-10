@@ -7,9 +7,14 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# Pinned release + checksum (never the moving `continuous` tag): this binary
+# assembles the shipped AppImage.
+LD_TAG="1-alpha-20251107-1"
+LD_SHA256="c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d"
 ld="$work/linuxdeploy-x86_64.AppImage"
-curl -fsSL -o "$ld" \
-    https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+curl --proto '=https' --tlsv1.2 -fsSL -o "$ld" \
+    "https://github.com/linuxdeploy/linuxdeploy/releases/download/${LD_TAG}/linuxdeploy-x86_64.AppImage"
+echo "${LD_SHA256}  $ld" | sha256sum -c -
 chmod +x "$ld"
 
 appdir="$work/AppDir"

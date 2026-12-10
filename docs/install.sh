@@ -8,7 +8,7 @@
 #   TORUST_INSTALL_DIR  install directory (default: $HOME/.local/bin)
 #   TORUST_DRY_RUN=1    print what would happen, download nothing, write nothing
 #   TORUST_DOWNLOAD_BASE  override the asset base URL (mirrors / testing;
-#                         file:// works with curl)
+#                         https:// or file://; file:// needs curl)
 #
 # No telemetry. Talks only to github.com / api.github.com (or your override).
 set -eu
@@ -36,7 +36,7 @@ fetch() {
     if [ "$DL" = curl ]; then
         curl --proto '=https,file' --tlsv1.2 -fsSL "$1" -o "$2"
     else
-        wget -q -O "$2" "$1"
+        wget --https-only --secure-protocol=TLSv1_2 -q -O "$2" "$1"
     fi
 }
 
@@ -69,6 +69,28 @@ if [ "$os" = Darwin ] && [ "$arch_part" = x86_64 ]; then
     fi
 fi
 
+# Linux builds are glibc (built on Ubuntu 22.04): need glibc >= 2.35, no musl.
+MIN_GLIBC="2.35"
+libc_problem=""
+if [ "$os" = Linux ]; then
+    if ldd --version 2>&1 | grep -qi musl; then
+        libc_problem="this Linux uses musl libc (e.g. Alpine); torust release builds need glibc ${MIN_GLIBC}+. Build from source: cargo install --git https://github.com/${REPO} torust"
+    else
+        glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+        [ -n "$glibc" ] || glibc="$(ldd --version 2>/dev/null | head -n 1 | awk '{print $NF}')"
+        case "$glibc" in
+            [0-9]*.[0-9]*)
+                g_major="${glibc%%.*}"; g_minor="${glibc#*.}"; g_minor="${g_minor%%[!0-9]*}"
+                m_major="${MIN_GLIBC%%.*}"; m_minor="${MIN_GLIBC#*.}"
+                if [ "$g_major" -lt "$m_major" ] ||
+                    { [ "$g_major" -eq "$m_major" ] && [ "$g_minor" -lt "$m_minor" ]; }; then
+                    libc_problem="glibc ${glibc} is too old; torust release builds need glibc ${MIN_GLIBC}+ (Ubuntu 22.04, Debian 12, RHEL 10 or newer). Build from source: cargo install --git https://github.com/${REPO} torust"
+                fi
+                ;;
+        esac
+    fi
+fi
+
 target="${arch_part}-${os_part}"
 asset="${BIN}-${target}.tar.gz"
 
@@ -93,6 +115,10 @@ case "$version" in
 esac
 
 base="${TORUST_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/download/${version}}"
+case "$base" in
+    https://* | file://*) ;;
+    *) err "TORUST_DOWNLOAD_BASE must start with https:// or file:// (got: $base)" ;;
+esac
 asset_url="${base}/${asset}"
 sums_url="${base}/SHA256SUMS"
 
@@ -118,13 +144,18 @@ if [ "$DRY_RUN" = 1 ]; then
     say "download:    ${asset_url}"
     say "checksums:   ${sums_url}"
     say "install to:  ${INSTALL_DIR}/${BIN}"
+    [ -z "$libc_problem" ] || say "blocked:     $libc_problem"
     [ "$on_path" = 1 ] || say "note:        ${INSTALL_DIR} is not on your PATH"
     exit 0
 fi
 
+[ -z "$libc_problem" ] || err "$libc_problem"
+
 # ---- download + verify -------------------------------------------------------
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t torust)"
-trap 'rm -rf "$tmp"' EXIT INT TERM
+staged="$INSTALL_DIR/${BIN}.tmp.$$"
+trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT
+trap 'exit 130' INT TERM
 
 say "installing torust ${version} for ${target}"
 fetch "$asset_url" "$tmp/$asset" ||
@@ -150,9 +181,9 @@ done
 # ---- install -----------------------------------------------------------------
 mkdir -p "$INSTALL_DIR" || err "cannot create $INSTALL_DIR (set TORUST_INSTALL_DIR to a writable directory)"
 [ -w "$INSTALL_DIR" ] || err "$INSTALL_DIR is not writable (set TORUST_INSTALL_DIR to a writable directory)"
-cp "$src" "$INSTALL_DIR/${BIN}.tmp.$$"
-chmod 755 "$INSTALL_DIR/${BIN}.tmp.$$"
-mv -f "$INSTALL_DIR/${BIN}.tmp.$$" "$INSTALL_DIR/${BIN}"
+cp "$src" "$staged" || err "could not write $staged"
+chmod 755 "$staged"
+mv -f "$staged" "$INSTALL_DIR/${BIN}"
 say "installed $INSTALL_DIR/${BIN}"
 
 if [ "$on_path" != 1 ]; then
