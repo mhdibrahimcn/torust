@@ -1,0 +1,85 @@
+# torust
+
+```
+      ✦
+ ▀█▀ █▀█ █▀█ █ █ █▀▀ ▀█▀
+  █  █▄█ █▀▄ █▄█ ▄▄█  █
+```
+
+A terminal torrent finder and downloader, written in Rust. One search checks a short list of sources at once, and whatever you pick downloads straight to your computer.
+
+torust is a Rust port of [torlink](https://github.com/baairon/torlink) by bairon (MIT). Same features, same keys, same JSON output. The download engine is [librqbit](https://github.com/ikatson/rqbit) instead of WebTorrent, and the interface is [ratatui](https://ratatui.rs) instead of ink.
+
+**Website:** https://mhdibrahimcn.github.io/torust/
+
+## How much faster
+
+Measured on one MacBook Pro (2018, Intel), torlink 1.12.0 against torust 0.1.0, same 2 GB file, downloaded over localhost. Both copies were checked byte for byte.
+
+| Test | torlink (TypeScript) | torust (Rust) | Change |
+| --- | --- | --- | --- |
+| Download 2 GB from the same seeder | 72.6 s (28 MB/s) | 20.1 s (102 MB/s) | 3.6× faster |
+| Search all sources (average of 3) | 4.9 s | 1.7 s | 2.9× faster |
+| Create a torrent (hash 2 GB) | 8.0 s | 3.0 s | 2.7× faster |
+| Startup | 0.56 s | 0.01 s | about 50× faster |
+| Memory while downloading | 268 MB | 13 MB | 95% less |
+| Memory while searching | 117 MB | 12 MB | 90% less |
+| CPU time per search | 0.95 s | 0.11 s | 88% less |
+| Install | Node 22 + node_modules | one 16 MB binary | no runtime |
+
+On a normal home connection the swarm and your line usually set the download speed, so expect the biggest gains in CPU, memory and startup, and in download speed on fast connections or with many torrents at once.
+
+## Install
+
+You need Rust (https://rustup.rs).
+
+```sh
+cargo install --locked --git https://github.com/mhdibrahimcn/torust torust
+torust
+```
+
+## Use
+
+torust opens to a search bar. Search, paste a magnet link or a bare info hash, drag a `.torrent` file onto the window, or press Enter on an empty box to browse. Arrow to a result and press `d` to download it, `space` to mark several, `shift+d` to pick a folder. `?` lists every key.
+
+Finished downloads keep seeding; the Seeding tab pauses or stops them. Folders with several videos or tracks get a `playlist.m3u` (turn off with `--no-playlist`).
+
+## Sources
+
+| Category | Sources |
+| --- | --- |
+| Games | FitGirl |
+| Movies | YTS, The Pirate Bay, BitTorrented |
+| TV | EZTV, The Pirate Bay, BitTorrented |
+| Anime | Nyaa, SubsPlease |
+
+You can add your own feed-based indexers in `config.json` (`torust help config`). BitTorrented currently asks for a sign-in, so it returns nothing.
+
+## Headless
+
+```
+torust search "<query>" [--category games|movies|tv|anime]   JSON results
+torust seed <path>     share files you already have
+torust watch <dir>     download anything dropped into a folder
+torust serve           HTTP API to add and control torrents (:9161)
+torust files           serve finished downloads over HTTP (:9160)
+torust attach          keep the TUI alive in tmux across ssh sessions
+```
+
+Add `--daemon` to keep `seed`, `watch`, `serve` or `files` running after you log out. `--interface <name>` binds every connection to one interface, such as a VPN. `torust --help` lists everything.
+
+Settings use `TORUST_*` environment variables (`TORUST_MAX_DOWNLOADS`, `TORUST_INTERFACE`, `TORUST_PEER_PORT`, `TORUST_STATE_DIR`, …).
+
+## Known gaps
+
+- `--daemon` is not supported on Windows yet.
+- Tracker error messages don't show on rows yet, and the incoming-peer count always reads 0.
+- In a localhost test, WebTorrent (torlink) could not download from a torust seeder. Under investigation.
+
+## Use it lawfully
+
+torust is a general-purpose BitTorrent client. Only download and share what you have the right to. Seeding uploads data and shows your IP address to other peers; use `--interface` with a VPN if that matters to you.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Original work © bairon.dev; Rust port © Muhammed ibrahim CN.

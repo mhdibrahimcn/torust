@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "A sleek, zero-setup torrent finder and downloader that lives right in your terminal. Rust port of torlink."
 license = "MIT"
+repository = "https://github.com/mhdibrahimcn/torust"
+homepage = "https://mhdibrahimcn.github.io/torust/"
+readme = "README.md"
 
 [[bin]]
 name = "torust"
