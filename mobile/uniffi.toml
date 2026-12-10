@@ -1,0 +1,4 @@
+[bindings.kotlin]
+# Kept apart from the app's own data classes (dev.mhdibrahimcn.torust).
+package_name = "dev.mhdibrahimcn.torust.ffi"
+cdylib_name = "torust_mobile"
