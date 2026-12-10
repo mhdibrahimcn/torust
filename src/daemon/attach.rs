@@ -1,6 +1,6 @@
-//! `torlnk attach`: the TUI inside a persistent tmux session (ports
+//! `torust attach`: the TUI inside a persistent tmux session (ports
 //! daemon/attach.ts). Detach with ctrl-b d, re-run to reattach.
-pub const SESSION: &str = "torlink";
+pub const SESSION: &str = "torust";
 
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -22,10 +22,10 @@ pub fn has_tmux() -> bool {
 
 pub fn run_attach() -> ! {
     if !has_tmux() {
-        eprintln!("torlink attach needs tmux (for detach/reattach). Install tmux, or just run `torlnk`.");
+        eprintln!("torust attach needs tmux (for detach/reattach). Install tmux, or just run `torust`.");
         std::process::exit(1);
     }
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "torlnk".into());
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "torust".into());
     let status = std::process::Command::new("tmux").args(["new-session", "-A", "-s", SESSION, &tui_command(&exe)]).status();
     std::process::exit(status.ok().and_then(|s| s.code()).unwrap_or(0));
 }
@@ -36,8 +36,8 @@ mod tests {
 
     #[test]
     fn quoting() {
-        assert_eq!(tui_command("/usr/local/bin/torlnk"), "'/usr/local/bin/torlnk'");
-        assert_eq!(tui_command("/us'r/a b/torlnk"), r"'/us'\''r/a b/torlnk'");
-        assert_eq!(SESSION, "torlink");
+        assert_eq!(tui_command("/usr/local/bin/torust"), "'/usr/local/bin/torust'");
+        assert_eq!(tui_command("/us'r/a b/torust"), r"'/us'\''r/a b/torust'");
+        assert_eq!(SESSION, "torust");
     }
 }

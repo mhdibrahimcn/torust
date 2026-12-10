@@ -99,7 +99,7 @@ fn parse_retry_after(v: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
 
 /// True for a URL to this machine (127.x, ::1, localhost). Those skip the
 /// interface bind (TS allowLocal/localhostAsAddress) so a local indexer stays
-/// reachable while torlink is bound to a VPN.
+/// reachable while torust is bound to a VPN.
 pub fn is_loopback(url: &str) -> bool {
     let Ok(u) = url::Url::parse(url) else { return false };
     match u.host() {

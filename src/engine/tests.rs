@@ -4,7 +4,7 @@ use std::time::Duration;
 
 fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
-        "torlink-engine-{tag}-{}-{}",
+        "torust-engine-{tag}-{}-{}",
         std::process::id(),
         crate::util::format::now_unix_ms()
     ));

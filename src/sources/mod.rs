@@ -310,7 +310,7 @@ pub fn search_all(
     rx
 }
 
-// ---- `torlnk search` (cli/search.ts) ----------------------------------------
+// ---- `torust search` (cli/search.ts) ----------------------------------------
 
 #[derive(serde::Serialize)]
 struct Outcome {
@@ -391,7 +391,7 @@ async fn run_search(query: String, group: Option<SourceGroup>, timeout: Duration
     }
     let mut results = dedupe_results(collected);
     default_order(&mut results);
-    // A link-only row's key is torlink's own: printed empty, after the merge.
+    // A link-only row's key is torust's own: printed empty, after the merge.
     for r in &mut results {
         if r.info_hash.starts_with(LINK_KEY) {
             r.info_hash.clear();
@@ -402,13 +402,13 @@ async fn run_search(query: String, group: Option<SourceGroup>, timeout: Duration
     (doc, if any_ok { 0 } else { 1 })
 }
 
-/// `torlnk search` — print one JSON document (same shape as the TS version:
+/// `torust search` — print one JSON document (same shape as the TS version:
 /// merged/deduped results + per-source reports under "sources"). Returns the
 /// process exit code (1 only when no source answered).
 pub async fn run_search_cli(query: String, group: Option<SourceGroup>, timeout: Duration) -> anyhow::Result<i32> {
     // On stderr, so stdout stays the one JSON document.
     for problem in indexer_problems() {
-        eprintln!("torlnk: config.json: {problem}");
+        eprintln!("torust: config.json: {problem}");
     }
     let (doc, code) = run_search(query, group, timeout).await;
     use std::io::Write;

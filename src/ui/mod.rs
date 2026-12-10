@@ -66,7 +66,7 @@ impl TermGuard {
             std::io::stdout(),
             crossterm::event::EnableMouseCapture,
             crossterm::event::EnableBracketedPaste,
-            crossterm::terminal::SetTitle("torlink")
+            crossterm::terminal::SetTitle("torust")
         );
         Ok((TermGuard, term))
     }
@@ -189,7 +189,7 @@ async fn event_loop(
             let active = app.active_count();
             if active != title_active {
                 title_active = active;
-                let t = if active > 0 { format!("↓{active} · torlink") } else { "torlink".into() };
+                let t = if active > 0 { format!("↓{active} · torust") } else { "torust".into() };
                 let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(t));
             }
         }

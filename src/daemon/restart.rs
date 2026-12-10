@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn descriptors() {
-        let dir = std::env::temp_dir().join(format!("torlink-restart-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("torust-restart-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a-watch.run.json"), r#"{"name":"watch","pid":111,"argv":["watch"],"cwd":"/srv","startedAt":5}"#).unwrap();
         std::fs::write(dir.join("b-serve.run.json"), r#"{"name":"serve","pid":222,"argv":[],"cwd":"/"}"#).unwrap();

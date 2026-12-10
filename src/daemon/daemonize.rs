@@ -1,10 +1,10 @@
 //! `--daemon`: re-spawn this exact command detached (own session, stdio to a
 //! log file), write a pidfile + run descriptor, print where, exit the parent
-//! (ports daemon/daemonize.ts). The descriptor lets `torlnk update` relaunch it.
+//! (ports daemon/daemonize.ts). The descriptor lets `torust update` relaunch it.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const MARKER: &str = "TORLINK_DAEMONIZED";
+const MARKER: &str = "TORUST_DAEMONIZED";
 
 pub fn log_path_for(name: &str) -> PathBuf {
     crate::config::logs_dir().join(format!("{name}.log"))
@@ -82,7 +82,7 @@ pub fn daemonize(name: &str) {
         eprintln!("error: could not start the {name} daemon");
         std::process::exit(1);
     }
-    println!("torlink {name} daemon started (pid {pid}).");
+    println!("torust {name} daemon started (pid {pid}).");
     println!("  logs: {}", log_path_for(name).display());
     println!("  stop: kill {pid}   (or: kill $(cat {}))", pid_path_for(name).display());
     std::process::exit(0);

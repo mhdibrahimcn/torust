@@ -86,7 +86,7 @@ pub fn parse_indexers(raw: &Value) -> ParsedIndexers {
         }
         let at = parsed.unwrap();
         if !at.username().is_empty() || at.password().is_some() {
-            skip("its url carries a login (user:pass@), which torlink does not send");
+            skip("its url carries a login (user:pass@), which torust does not send");
             continue;
         }
         let groups = match categories_of(entry.get("categories")) {
@@ -146,7 +146,7 @@ mod tests {
                 "indexer \"my index\" skipped: its name is already used above",
                 "indexer \"nourl\" skipped: it needs a \"url\" starting with http:// or https://",
                 "indexer \"noslot\" skipped: its url has no {query}",
-                "indexer \"login\" skipped: its url carries a login (user:pass@), which torlink does not send",
+                "indexer \"login\" skipped: its url carries a login (user:pass@), which torust does not send",
                 "indexer \"badcat\" skipped: unknown category \"music\" (games, movies, tv, anime)",
                 "indexer #7 skipped: it needs a \"name\" with a letter or digit in it",
                 "indexer #8 skipped: it needs a \"name\" with a letter or digit in it",

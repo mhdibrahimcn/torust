@@ -51,7 +51,7 @@ fn ch(c: char) -> KeyEvent {
 }
 
 fn app() -> App {
-    let cfg = Config { download_dir: "/tmp/torlink-test".into(), ..Default::default() };
+    let cfg = Config { download_dir: "/tmp/torust-test".into(), ..Default::default() };
     let mut a = App::new(cfg, metas(), fake_parse);
     a.cols = 100;
     a.rows = 30;
@@ -515,7 +515,7 @@ fn render_prompts() {
     let s = screen(&a, 100, 30);
     assert!(s.contains("╭─ Download to"), "{s}");
     assert!(s.contains("Ubuntu Movie 2024 1080p  ·  1.86 GB"), "{s}");
-    assert!(s.contains("❯ /tmp/torlink-test"), "{s}");
+    assert!(s.contains("❯ /tmp/torust-test"), "{s}");
     assert!(s.contains("↵ download  ·  esc cancel"), "{s}");
     a.on_key(key(KeyCode::Esc));
     a.on_key(ch('t'));

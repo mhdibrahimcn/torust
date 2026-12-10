@@ -1,4 +1,4 @@
-//! `torlnk seed <path>`: make a torrent out of files you have and share them
+//! `torust seed <path>`: make a torrent out of files you have and share them
 //! (ports daemon/seed.ts). The engine's `seed_path` creates the .torrent,
 //! saves it beside the data and seeds it from the file (so data verifies
 //! locally instead of waiting on an empty swarm for metadata).
@@ -30,7 +30,7 @@ pub async fn run_seed(target: &str, mut opts: RuntimeOptions) -> anyhow::Result<
     log("seed", &format!("wrote {}", torrent_path.display()));
     let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     log("seed", &format!("seeding {name} from {}", root.display()));
-    // The magnet alone on the last line, so `torlnk seed x | tail -1` works.
+    // The magnet alone on the last line, so `torust seed x | tail -1` works.
     println!("{magnet}");
     wait_for_shutdown().await;
     shutdown_queue(&rt.queue).await;

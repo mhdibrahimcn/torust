@@ -15,9 +15,9 @@ pub struct Runtime {
     pub network: Mutex<NetworkOptions>,
 }
 
-/// TORLINK_MAX_DOWNLOADS: 0 / unset / junk = unlimited.
+/// TORUST_MAX_DOWNLOADS: 0 / unset / junk = unlimited.
 pub fn max_downloads_from_env() -> usize {
-    std::env::var("TORLINK_MAX_DOWNLOADS")
+    std::env::var("TORUST_MAX_DOWNLOADS")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -25,9 +25,9 @@ pub fn max_downloads_from_env() -> usize {
         .unwrap_or(0)
 }
 
-/// Playlist default: on unless TORLINK_NO_PLAYLIST is set non-empty.
+/// Playlist default: on unless TORUST_NO_PLAYLIST is set non-empty.
 pub fn playlist_default() -> bool {
-    std::env::var("TORLINK_NO_PLAYLIST").map(|v| v.is_empty()).unwrap_or(true)
+    std::env::var("TORUST_NO_PLAYLIST").map(|v| v.is_empty()).unwrap_or(true)
 }
 
 pub struct RuntimeOptions {
@@ -207,10 +207,10 @@ pub async fn add_input(rt: &Runtime, input: Input, opts: AddOptions) -> AddResul
     AddResult { outcome, info_hash: Some(id) }
 }
 
-/// `[torlnk <mode>] <iso time> <message>` on stdout.
+/// `[torust <mode>] <iso time> <message>` on stdout.
 pub fn log(mode: &str, message: &str) {
     let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    println!("[torlnk {mode}] {stamp} {message}");
+    println!("[torust {mode}] {stamp} {message}");
 }
 
 /// One line about the network, when an interface is configured.

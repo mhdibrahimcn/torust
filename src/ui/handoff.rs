@@ -1,5 +1,5 @@
 //! Single-window handoff (ports cli/handoff.ts): the running TUI listens on a
-//! unix socket; a later `torlnk <magnet|file.torrent>` connects, writes one
+//! unix socket; a later `torust <magnet|file.torrent>` connects, writes one
 //! JSON message (`{"magnet":..}` or `{"torrent":"/abs/path"}`) and exits.
 //! A successful connect is the liveness check, so there is no pidfile.
 use super::state::{Handoff, Msg};
@@ -130,7 +130,7 @@ mod tests {
     }
     #[tokio::test]
     async fn roundtrip_over_socket() {
-        let dir = std::env::temp_dir().join(format!("torlink-ho-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("torust-ho-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let ep = dir.join("h.sock");
         let _ = std::fs::remove_file(&ep);

@@ -80,9 +80,9 @@ pub fn lerp(a: Color, b: Color, t: f64) -> Color {
 }
 
 pub const LOGO_LINES: [&str; 3] = [
-    "      𐓏                     ",
-    " ▀█▀ █▀█ █▀█ █   █ █▄ █ █▄▀",
-    "  █  █▄█ █▀▄ █▄▄ █ █ ▀█ █ █",
+    "      ✦                 ",
+    " ▀█▀ █▀█ █▀█ █ █ █▀▀ ▀█▀",
+    "  █  █▄█ █▀▄ █▄█ ▄▄█  █ ",
 ];
 pub const SPROUT: (usize, usize) = (0, 6);
 
@@ -93,7 +93,8 @@ pub fn logo_width() -> u16 {
 /// Per-cell logo color (diagonal sheen), as in components/Logo.tsx.
 pub fn logo_color(row: usize, col: usize, line_len: usize) -> Color {
     if (row, col) == SPROUT {
-        return hex(0x5ae87a);
+        // Rust orange spark over the o.
+        return hex(0xf74c00);
     }
     let rows = LOGO_LINES.len();
     let text_row = row.saturating_sub(1) as f64;

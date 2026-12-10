@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn writes_without_overwrite() {
-        let root = std::env::temp_dir().join(format!("torlink-pl-{}-{}", std::process::id(), crate::util::format::now_unix_ms()));
+        let root = std::env::temp_dir().join(format!("torust-pl-{}-{}", std::process::id(), crate::util::format::now_unix_ms()));
         std::fs::create_dir_all(root.join("A")).unwrap();
         std::fs::create_dir_all(root.join("B")).unwrap();
         std::fs::write(root.join("B/playlist.m3u"), "mine").unwrap();

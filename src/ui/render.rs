@@ -218,7 +218,7 @@ fn splash(app: &App, buf: &mut Buffer, area: Rect) {
     if show_logo {
         draw_logo(buf, center(logo_width()), y);
     } else {
-        put(buf, center(7), y, 7, "torlink", bold(fg(ACCENT)));
+        put(buf, center(7), y, 7, "torust", bold(fg(ACCENT)));
     }
     y += logo_h + 2;
     let tag = "A curated, terminal-native torrent downloader.";
@@ -899,7 +899,7 @@ fn prompt_hints(buf: &mut Buffer, x: u16, y: u16, submit: &str) {
 
 fn prompt(app: &App, p: &Prompt, buf: &mut Buffer, x: u16, y: u16, cols: u16, sq: bool) {
     let (title, field, subject, submit, width, placeholder) = match p {
-        Prompt::Folder(f) => ("default download folder", f, None, "save", 62, "~/Downloads/torlink"),
+        Prompt::Folder(f) => ("default download folder", f, None, "save", 62, "~/Downloads/torust"),
         Prompt::Trackers(f) => (
             "extra trackers",
             f,
@@ -909,7 +909,7 @@ fn prompt(app: &App, p: &Prompt, buf: &mut Buffer, x: u16, y: u16, cols: u16, sq
             "udp://tracker.example:1337/announce, https://...",
         ),
         Prompt::DownloadTo { inputs, field, .. } => {
-            ("download to", field, Some(download_subject(inputs)), "download", 62, "~/Downloads/torlink")
+            ("download to", field, Some(download_subject(inputs)), "download", 62, "~/Downloads/torust")
         }
     };
     let w = (cols as i32 - 4).min(width).max(24) as u16;

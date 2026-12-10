@@ -36,7 +36,7 @@ pub fn dedupe_results(list: Vec<TorrentResult>) -> Vec<TorrentResult> {
     out
 }
 
-/// torlink's default order: most seeders first, then newest (stable).
+/// torust's default order: most seeders first, then newest (stable).
 pub fn default_order(list: &mut [TorrentResult]) {
     list.sort_by(|a, b| b.seeders.cmp(&a.seeders).then_with(|| b.added.unwrap_or(0).cmp(&a.added.unwrap_or(0))));
 }

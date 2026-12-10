@@ -2,7 +2,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub const USER_AGENT: &str = concat!("torlink-rs/", env!("CARGO_PKG_VERSION"), " (+https://github.com/baairon/torlink)");
+pub const USER_AGENT: &str = concat!("torust/", env!("CARGO_PKG_VERSION"));
 
 static BIND: OnceLock<Option<std::net::IpAddr>> = OnceLock::new();
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();

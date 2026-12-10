@@ -1,20 +1,25 @@
-//! `torlnk update` for the Rust build: say how to install the latest, then
+//! `torust update` for the Rust build: say how to install the latest, then
 //! bring running --daemon processes onto the installed binary. A daemon is
 //! restarted when the binary on disk is newer than the daemon, or always with
 //! --force.
 use super::restart::{is_alive, list_run_descriptors, restart_daemon};
 
-fn repo() -> &'static str {
+/// Set `repository` in Cargo.toml once torust has a home; until then the
+/// update hint points at a local checkout.
+fn repo() -> Option<&'static str> {
     match env!("CARGO_PKG_REPOSITORY") {
-        "" => "https://github.com/baairon/torlink",
-        r => r,
+        "" => None,
+        r => Some(r),
     }
 }
 
 pub async fn run_update(force: bool) -> anyhow::Result<()> {
-    println!("torlink v{}", env!("CARGO_PKG_VERSION"));
-    println!("This is the Rust build. Update it with cargo, then run torlnk update again:");
-    println!("  cargo install --locked --force --git {} torlnk", repo());
+    println!("torust v{}", env!("CARGO_PKG_VERSION"));
+    println!("This is the Rust build. Update it with cargo, then run torust update again:");
+    match repo() {
+        Some(r) => println!("  cargo install --locked --force --git {r} torust"),
+        None => println!("  cargo install --locked --force --path <your torust checkout>"),
+    }
     let exe_mtime_ms = std::env::current_exe()
         .and_then(std::fs::metadata)
         .and_then(|m| m.modified())
@@ -38,7 +43,7 @@ pub async fn run_update(force: bool) -> anyhow::Result<()> {
         println!(
             "{}",
             if res.still_running {
-                "still shutting down; skipped (stop it, then rerun torlnk update --force).".to_string()
+                "still shutting down; skipped (stop it, then rerun torust update --force).".to_string()
             } else if let Some(p) = res.new_pid {
                 format!("now pid {p}.")
             } else {

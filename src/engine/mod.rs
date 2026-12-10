@@ -59,7 +59,7 @@ const GUARD_EVERY_TICKS: u64 = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct QueueOptions {
-    /// 0 = unlimited (TORLINK_MAX_DOWNLOADS).
+    /// 0 = unlimited (TORUST_MAX_DOWNLOADS).
     pub max_downloads: usize,
     pub playlist: bool,
     pub network: NetworkOptions,
@@ -71,9 +71,9 @@ pub struct QueueOptions {
     pub restore: bool,
 }
 
-/// TORLINK_MAX_DOWNLOADS (0 / bad = unlimited).
+/// TORUST_MAX_DOWNLOADS (0 / bad = unlimited).
 pub fn max_downloads_from_env() -> usize {
-    std::env::var("TORLINK_MAX_DOWNLOADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0)
+    std::env::var("TORUST_MAX_DOWNLOADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0)
 }
 
 /// librqbit knobs. Defaults are tuned for throughput.
@@ -84,7 +84,7 @@ pub struct EngineTuning {
     pub lsd: bool,
     /// UPnP port forwarding (skipped while bound to an interface).
     pub upnp: bool,
-    /// uTP besides TCP (TORLINK_NO_UTP disables).
+    /// uTP besides TCP (TORUST_NO_UTP disables).
     pub utp: bool,
     /// Max connected peers per torrent.
     pub peer_limit: usize,
@@ -92,7 +92,7 @@ pub struct EngineTuning {
 
 impl Default for EngineTuning {
     fn default() -> Self {
-        Self { dht: true, lsd: true, upnp: true, utp: std::env::var_os("TORLINK_NO_UTP").is_none(), peer_limit: 200 }
+        Self { dht: true, lsd: true, upnp: true, utp: std::env::var_os("TORUST_NO_UTP").is_none(), peer_limit: 200 }
     }
 }
 
@@ -385,7 +385,20 @@ impl Inner {
         if let Some(h) = sess.get(key()?) {
             let info = h.with_metadata(|m| meta::parse_torrent(&m.torrent_bytes)).ok().flatten();
             let want = info.as_ref().map(|i| meta::output_folder(&spec.dir, i.name.as_deref(), i.multi_file, id));
-            if want.as_deref().is_none_or(|w| w == h.output_folder()) {
+            // A torrent restored from librqbit's saved session keeps the
+            // trackers it had back then. If the torrent file, magnet or config
+            // now list more, re-add it (files are kept) so it announces there.
+            let have: Vec<String> = h.shared().trackers.iter().map(|u| u.to_string()).collect();
+            let missing_tracker = !spec.private
+                && info
+                    .as_ref()
+                    .map(|i| i.trackers.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .chain(meta::magnet_trackers(&spec.magnet))
+                    .chain(spec.extra.iter().cloned())
+                    .any(|t| !have.iter().any(|x| x == &t || url::Url::parse(&t).is_ok_and(|u| u.as_str() == x)));
+            if !missing_tracker && want.as_deref().is_none_or(|w| w == h.output_folder()) {
                 if !self.dirs.torrent_meta(id).exists() {
                     let _ = h.with_metadata(|m| persist::save_torrent_meta(&self.dirs, id, &m.torrent_bytes));
                 }

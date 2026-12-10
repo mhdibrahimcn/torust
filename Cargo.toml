@@ -1,12 +1,12 @@
 [package]
-name = "torlnk"
-version = "1.12.0"
+name = "torust"
+version = "0.1.0"
 edition = "2021"
-description = "A sleek, zero-setup torrent finder and downloader that lives right in your terminal (Rust port)."
+description = "A sleek, zero-setup torrent finder and downloader that lives right in your terminal. Rust port of torlink."
 license = "MIT"
 
 [[bin]]
-name = "torlnk"
+name = "torust"
 path = "src/main.rs"
 
 [dependencies]

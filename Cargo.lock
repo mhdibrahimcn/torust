@@ -4541,8 +4541,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "torlnk"
-version = "1.12.0"
+name = "torust"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",

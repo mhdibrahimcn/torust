@@ -4,18 +4,18 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_NAME: &str = "torlink";
+pub const APP_NAME: &str = "torust";
 
 pub struct Paths {
     pub data: PathBuf,
     pub config: PathBuf,
 }
 
-/// TORLINK_STATE_DIR relocates everything (tests / portable).
+/// TORUST_STATE_DIR relocates everything (tests / portable).
 pub fn paths() -> &'static Paths {
     static P: OnceLock<Paths> = OnceLock::new();
     P.get_or_init(|| {
-        if let Ok(o) = std::env::var("TORLINK_STATE_DIR") {
+        if let Ok(o) = std::env::var("TORUST_STATE_DIR") {
             let o = PathBuf::from(o);
             return Paths { data: o.join("data"), config: o.join("config") };
         }

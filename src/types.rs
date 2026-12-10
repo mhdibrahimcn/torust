@@ -1,4 +1,4 @@
-//! Shared data types. JSON shape (camelCase) matches the TypeScript torlink so
+//! Shared data types. JSON shape (camelCase) matches the TypeScript torust so
 //! `search` output and the serve API stay compatible.
 use serde::{Deserialize, Serialize};
 

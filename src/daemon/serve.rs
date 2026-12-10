@@ -380,7 +380,7 @@ pub async fn run_serve(opts: ServeOptions) -> anyhow::Result<()> {
     let token: Option<Arc<str>> = opts.token.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(Arc::from);
     if !is_loopback_host(&host) && token.is_none() {
         eprintln!(
-            "error: refusing to bind {host} without a token. Pass --token <secret> (or set TORLINK_API_TOKEN), or bind 127.0.0.1."
+            "error: refusing to bind {host} without a token. Pass --token <secret> (or set TORUST_API_TOKEN), or bind 127.0.0.1."
         );
         std::process::exit(1);
     }

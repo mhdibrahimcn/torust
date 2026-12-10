@@ -1,25 +1,25 @@
 //! Help card and topic pages (ports cli/help.ts verbatim). Generated from
 //! the TS literals; keep every line within 80 columns.
 
-pub const HELP_TEXT: &str = r#"torlink, terminal-native torrent search
+pub const HELP_TEXT: &str = r#"torust, terminal-native torrent search
 
 usage
-  torlnk                   open the search TUI
-  torlnk "magnet:?xt=..."  start a download on launch (quote the link)
-  torlnk <file>.torrent    open a .torrent file on launch
-  torlnk search <query>    print search results as JSON
-  torlnk seed <path>       share files you already have
-  torlnk watch <dir>       download torrents dropped into <dir>
-  torlnk serve             HTTP add API on :9161
-  torlnk files             serve downloads over HTTP on :9160
-  torlnk attach            TUI in a persistent tmux session (ctrl-b d detaches)
-  torlnk update            update to the latest release, restart any daemon
-  torlnk --version         print the version
+  torust                   open the search TUI
+  torust "magnet:?xt=..."  start a download on launch (quote the link)
+  torust <file>.torrent    open a .torrent file on launch
+  torust search <query>    print search results as JSON
+  torust seed <path>       share files you already have
+  torust watch <dir>       download torrents dropped into <dir>
+  torust serve             HTTP add API on :9161
+  torust files             serve downloads over HTTP on :9160
+  torust attach            TUI in a persistent tmux session (ctrl-b d detaches)
+  torust update            update to the latest release, restart any daemon
+  torust --version         print the version
 
 in the TUI
   keys                     type to search every source at once, enter to run,
                            arrows to move, d to download, ? for the rest
-  already open             a magnet or .torrent passed to torlnk is added to
+  already open             a magnet or .torrent passed to torust is added to
                            that window
 
 flags
@@ -35,16 +35,16 @@ flags
   --token <secret>         serve, files: needed for a public --host
   --dir <dir>              files: folder to serve
   --no-playlist            TUI, watch, serve: no playlist.m3u for finished
-                           downloads (or TORLINK_NO_PLAYLIST=1)
+                           downloads (or TORUST_NO_PLAYLIST=1)
   --interface <name|ip>    bind every connection to one interface (a VPN)
   --peer-port <n>          fixed listen port, the one to forward
   --dht-port <n>           fixed DHT port
   --force                  update: even when already current
 
 more
-  torlnk help <command>    search, seed, watch, serve or files in detail
-  torlnk help network      binding to a VPN or interface
-  torlnk help config       your own indexers, square corners
+  torust help <command>    search, seed, watch, serve or files in detail
+  torust help network      binding to a VPN or interface
+  torust help config       your own indexers, square corners
 "#;
 
 const SEED_LIMIT: &str = r#"  --seed-time <dur>        stop seeding a torrent that long after it finishes
@@ -52,8 +52,8 @@ const SEED_LIMIT: &str = r#"  --seed-time <dur>        stop seeding a torrent th
   --delete-files           with --seed-time, also delete the downloaded data"#;
 const DAEMON: &str = r#"  --daemon                 run in the background, so you can log out and it
                            keeps running; prints the pid and log path"#;
-const NO_PLAYLIST: &str = r#"  --no-playlist            skip the playlist.m3u (or set TORLINK_NO_PLAYLIST=1)"#;
-const NETWORK_FLAGS: &str = r#"  network flags            --interface, --peer-port, --dht-port: torlnk help
+const NO_PLAYLIST: &str = r#"  --no-playlist            skip the playlist.m3u (or set TORUST_NO_PLAYLIST=1)"#;
+const NETWORK_FLAGS: &str = r#"  network flags            --interface, --peer-port, --dht-port: torust help
                            network"#;
 const PLAYLISTS: &str = r#"playlists
   playlist.m3u             written to each folder of a finished download
@@ -70,12 +70,12 @@ pub fn is_help_topic(name: &str) -> Option<&'static str> {
 
 fn topic_page(topic: &str) -> String {
     match topic {
-        "search" => r#"torlnk search <query>
+        "search" => r#"torust search <query>
 
 flags
   --category <name>        games, movies, tv or anime
   --timeout <dur>          cap the whole search (default 45s; 20s, 2m)
-  --interface <name|ip>    bind the search to one interface: torlnk help
+  --interface <name|ip>    bind the search to one interface: torust help
                            network
 
 output
@@ -86,9 +86,9 @@ output
   exit 1                   only when no source answered
 "#.to_string(),
         "seed" => format!(
-            r#"torlnk seed <path>
+            r#"torust seed <path>
 
-  torlnk seed ./album      turns the folder into a torrent, saves album.torrent
+  torust seed ./album      turns the folder into a torrent, saves album.torrent
                            next to it, prints the magnet and starts sharing
 
 flags
@@ -99,7 +99,7 @@ flags
             SEED_LIMIT = SEED_LIMIT, DAEMON = DAEMON, NETWORK_FLAGS = NETWORK_FLAGS
         ),
         "watch" => format!(
-            r#"torlnk watch <dir>
+            r#"torust watch <dir>
 
   drop into <dir>          a .torrent, or a .magnet/.txt holding a magnet, an
                            info hash or a link to a .torrent
@@ -118,7 +118,7 @@ flags
             SEED_LIMIT = SEED_LIMIT, DAEMON = DAEMON, NO_PLAYLIST = NO_PLAYLIST, NETWORK_FLAGS = NETWORK_FLAGS, PLAYLISTS = PLAYLISTS
         ),
         "serve" => format!(
-            r#"torlnk serve
+            r#"torust serve
 
 api
   POST /add                {{"magnet":"..."}}     a magnet or info hash
@@ -140,7 +140,7 @@ api
 flags
   --port <n>               default 9161
   --host <addr>            default 127.0.0.1
-  --token <secret>         needed for a public --host (or TORLINK_API_TOKEN)
+  --token <secret>         needed for a public --host (or TORUST_API_TOKEN)
   --to <dir>               where files land
 {SEED_LIMIT}
   per torrent              a "seedTime" set over the api wins over --seed-time
@@ -153,7 +153,7 @@ flags
             SEED_LIMIT = SEED_LIMIT, DAEMON = DAEMON, NO_PLAYLIST = NO_PLAYLIST, NETWORK_FLAGS = NETWORK_FLAGS, PLAYLISTS = PLAYLISTS
         ),
         "files" => format!(
-            r#"torlnk files
+            r#"torust files
 
 api (read-only)
   GET /                    list the folder (JSON)
@@ -163,7 +163,7 @@ api (read-only)
 flags
   --port <n>               default 9160
   --host <addr>            default 127.0.0.1
-  --token <secret>         needed for a public --host (or TORLINK_FILES_TOKEN)
+  --token <secret>         needed for a public --host (or TORUST_FILES_TOKEN)
   --dir <dir>              folder to serve (default: your downloads folder)
 {DAEMON}
 "#,
@@ -178,8 +178,8 @@ flags (TUI, seed, watch, serve; search takes --interface only)
   --peer-port <n>          fixed TCP/uTP listen port, the one to forward for
                            incoming peers (random otherwise)
   --dht-port <n>           fixed DHT UDP port (must differ from --peer-port)
-  environment              TORLINK_INTERFACE, TORLINK_PEER_PORT,
-                           TORLINK_DHT_PORT; flags win
+  environment              TORUST_INTERFACE, TORUST_PEER_PORT,
+                           TORUST_DHT_PORT; flags win
 
 bound to an interface
   it drops                 downloads and seeds pause instead of taking another
@@ -188,7 +188,7 @@ bound to an interface
   stays off                UPnP, NAT-PMP and WebRTC peers: whoever owns the
                            interface's gateway owns the port map
   not bound                DNS lookups (the OS resolver) and the git/npm
-                           processes torlnk update spawns
+                           processes torust update spawns
   IPv6                     no, IPv4 only
   Linux, macOS             sets the source address, so use a VPN that routes
                            all traffic (a full tunnel, the usual default)
@@ -196,19 +196,19 @@ bound to an interface
   loopback indexers        one of yours at 127.0.0.1 or localhost is reached
                            directly while the interface is up; nothing sent
                            there leaves this machine
-  torlnk update            a daemon it restarts keeps its flags, not its
+  torust update            a daemon it restarts keeps its flags, not its
                            environment
-  torlnk serve             GET /network reads the state, POST /network changes
-                           it in place: torlnk help serve
+  torust serve             GET /network reads the state, POST /network changes
+                           it in place: torust help serve
 "#.to_string(),
         "config" => format!(
-            r#"config, torlink's config file
+            r#"config, torust's config file
 
   {config_file}
   edits                    apply on the next start
   "corners": "square"      square box corners in the TUI, in place of round
   "indexers": [...]        your own search feeds, beside the built-in sources
-                           in the TUI and torlnk search
+                           in the TUI and torust search
 
 indexers
   {{"indexers": [{{"name": "mine", "url": "https://host/search?q={{query}}",
@@ -228,15 +228,16 @@ indexers
   private torrents         keep to their own trackers, with no DHT, peer
                            exchange or local discovery; a tracker's refusal
                            shows on the row
-  client lists             torlink announces as WebTorrent, and a tracker that
-                           only lets listed clients in will refuse it
+  client lists             torust announces as rqbit (librqbit), and a
+                           tracker that only lets listed clients in will
+                           refuse it
   keys                     an indexer's url, a row's "link" and a private
-                           magnet can hold yours; torlnk search prints them,
+                           magnet can hold yours; torust search prints them,
                            so keep its output to yourself
-  logins                   torlink never signs in: a site that needs one goes
+  logins                   torust never signs in: a site that needs one goes
                            behind something of yours that holds it and answers
                            at a URL, on this machine or another
-  torlnk search            reports each indexer's rows as "read" and "skipped",
+  torust search            reports each indexer's rows as "read" and "skipped",
                            prints why an entry was left out, and gives a row
                            added through its .torrent file a "link" where the
                            magnet would be

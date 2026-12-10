@@ -11,14 +11,14 @@ use crate::types::NetworkOptions;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// TORLINK_INTERFACE / TORLINK_PEER_PORT / TORLINK_DHT_PORT; junk ignored.
+/// TORUST_INTERFACE / TORUST_PEER_PORT / TORUST_DHT_PORT; junk ignored.
 fn network_from_env() -> NetworkOptions {
     let port = |k: &str| {
         std::env::var(k).ok().and_then(|v| v.trim().parse::<u16>().ok()).filter(|p| *p > 0)
     };
-    let interface = std::env::var("TORLINK_INTERFACE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let peer_port = port("TORLINK_PEER_PORT");
-    let dht_port = port("TORLINK_DHT_PORT").filter(|d| Some(*d) != peer_port);
+    let interface = std::env::var("TORUST_INTERFACE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let peer_port = port("TORUST_PEER_PORT");
+    let dht_port = port("TORUST_DHT_PORT").filter(|d| Some(*d) != peer_port);
     NetworkOptions { interface, peer_port, dht_port }
 }
 
@@ -52,7 +52,7 @@ pub async fn main() -> anyhow::Result<()> {
             std::process::exit(0);
         }
         CliCommand::Version => {
-            println!("torlink v{}", env!("CARGO_PKG_VERSION"));
+            println!("torust v{}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
         }
         CliCommand::Invalid(arg) => {
@@ -120,7 +120,7 @@ pub async fn main() -> anyhow::Result<()> {
             let opts = daemon::serve::ServeOptions {
                 port: c.port,
                 host: c.host,
-                token: c.token.or_else(|| std::env::var("TORLINK_API_TOKEN").ok()),
+                token: c.token.or_else(|| std::env::var("TORUST_API_TOKEN").ok()),
                 runtime: rt_opts(c.download_dir, c.playlist, c.seed_time_ms, c.delete_files),
             };
             exit(daemon::serve::run_serve(opts).await)
@@ -132,7 +132,7 @@ pub async fn main() -> anyhow::Result<()> {
             let opts = daemon::files::FilesOptions {
                 port: c.port,
                 host: c.host,
-                token: c.token.or_else(|| std::env::var("TORLINK_FILES_TOKEN").ok()),
+                token: c.token.or_else(|| std::env::var("TORUST_FILES_TOKEN").ok()),
                 dir: c.dir,
             };
             exit(daemon::files::run_files(opts).await)
@@ -160,7 +160,7 @@ pub async fn main() -> anyhow::Result<()> {
 }
 
 async fn run_tui(c: args::RunCmd, network: NetworkOptions) -> anyhow::Result<()> {
-    // A magnet or .torrent given while torlink is already open goes to that
+    // A magnet or .torrent given while torust is already open goes to that
     // window; the path is made absolute because that window has its own cwd.
     let handoff = if let Some(m) = &c.initial_magnet {
         Some(m.clone())
@@ -172,7 +172,7 @@ async fn run_tui(c: args::RunCmd, network: NetworkOptions) -> anyhow::Result<()>
     };
     if let Some(input) = &handoff {
         if crate::ui::handoff_send(input).await {
-            println!("Sent to the running torlink.");
+            println!("Sent to the running torust.");
             std::process::exit(0);
         }
     }

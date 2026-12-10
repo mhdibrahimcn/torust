@@ -26,7 +26,7 @@ pub fn install(echo: bool) {
         let bt = std::backtrace::Backtrace::force_capture();
         log_crash("panic", &format!("{info}\n{bt}"));
         if echo {
-            eprintln!("[torlnk] {info}");
+            eprintln!("[torust] {info}");
         }
         prev(info);
     }));

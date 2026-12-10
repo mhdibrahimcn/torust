@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub const HISTORY_CAP: usize = 500;
 
 /// Where one queue keeps its state. `from_config()` is the normal app layout;
-/// `under(root)` mirrors TORLINK_STATE_DIR for tests / several queues per process.
+/// `under(root)` mirrors TORUST_STATE_DIR for tests / several queues per process.
 #[derive(Debug, Clone)]
 pub struct StateDirs {
     pub queue_file: PathBuf,
@@ -193,7 +193,7 @@ mod tests {
     use crate::types::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("torlink-persist-{tag}-{}-{}", std::process::id(), crate::util::format::now_unix_ms()));
+        let d = std::env::temp_dir().join(format!("torust-persist-{tag}-{}-{}", std::process::id(), crate::util::format::now_unix_ms()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

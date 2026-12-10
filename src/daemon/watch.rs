@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn empty_text_file_goes_to_failed() {
-        let dir = std::env::temp_dir().join(format!("torlink-watch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("torust-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("junk.txt"), "# nothing here\n").unwrap();
         assert!(resolve_input(&dir, "junk.txt").is_none());

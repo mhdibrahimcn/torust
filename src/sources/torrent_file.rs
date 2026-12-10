@@ -240,7 +240,7 @@ async fn follow(link: &str) -> anyhow::Result<TorrentFileInfo> {
     for _hop in 0..=MAX_HOPS {
         let at = url::Url::parse(&url).map_err(|_| silent())?;
         if !at.username().is_empty() || at.password().is_some() {
-            anyhow::bail!("the torrent link carries a login, which torlink does not send");
+            anyhow::bail!("the torrent link carries a login, which torust does not send");
         }
         let res = link_client(is_loopback(&url)).get(at.clone()).send().await.map_err(|_| silent())?;
         let status = res.status();

@@ -78,11 +78,11 @@ fn port_env(name: &str) -> Option<u16> {
     std::env::var(name).ok()?.trim().parse::<u16>().ok().filter(|p| *p > 0)
 }
 
-/// TORLINK_INTERFACE / TORLINK_PEER_PORT / TORLINK_DHT_PORT (bad values ignored).
+/// TORUST_INTERFACE / TORUST_PEER_PORT / TORUST_DHT_PORT (bad values ignored).
 pub fn network_from_env() -> NetworkOptions {
-    let interface = std::env::var("TORLINK_INTERFACE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let peer_port = port_env("TORLINK_PEER_PORT");
-    let dht_port = port_env("TORLINK_DHT_PORT").filter(|d| Some(*d) != peer_port);
+    let interface = std::env::var("TORUST_INTERFACE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let peer_port = port_env("TORUST_PEER_PORT");
+    let dht_port = port_env("TORUST_DHT_PORT").filter(|d| Some(*d) != peer_port);
     NetworkOptions { interface, peer_port, dht_port }
 }
 
