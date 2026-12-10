@@ -1,0 +1,4 @@
+# Native libs come from scripts/build-android.sh (cargo-ndk); never commit them.
+jniLibs/
+*.so
+out/

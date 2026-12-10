@@ -11,23 +11,51 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
+static PATHS: OnceLock<Paths> = OnceLock::new();
+static DOWNLOAD_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+impl Paths {
+    /// `<base>/data` + `<base>/config` (TORUST_STATE_DIR / set_base_dir layout).
+    pub fn under(base: &Path) -> Self {
+        Paths { data: base.join("data"), config: base.join("config") }
+    }
+}
+
 /// TORUST_STATE_DIR relocates everything (tests / portable).
 pub fn paths() -> &'static Paths {
-    static P: OnceLock<Paths> = OnceLock::new();
-    P.get_or_init(|| {
+    PATHS.get_or_init(|| {
         if let Ok(o) = std::env::var("TORUST_STATE_DIR") {
-            let o = PathBuf::from(o);
-            return Paths { data: o.join("data"), config: o.join("config") };
+            return Paths::under(&PathBuf::from(o));
         }
         let d = directories::ProjectDirs::from("", "", APP_NAME).expect("home dir");
         Paths { data: d.data_dir().to_path_buf(), config: d.config_dir().to_path_buf() }
     })
 }
 
+/// Put state + config under `base` (embedders without a home dir, e.g.
+/// Android). Must run before the first `paths()` call; returns false when the
+/// layout was already fixed somewhere else.
+pub fn set_base_dir(base: PathBuf) -> bool {
+    let want = Paths::under(&base);
+    let got = PATHS.get_or_init(|| Paths::under(&base));
+    got.data == want.data && got.config == want.config
+}
+
+/// Override the default download dir (used when config.json names none).
+/// First call wins; returns false when a different dir was already set.
+pub fn set_download_dir(dir: PathBuf) -> bool {
+    DOWNLOAD_DIR.get_or_init(|| dir.clone()) == &dir
+}
+
 pub fn home() -> PathBuf {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
 }
-pub fn default_download_dir() -> PathBuf { home().join("Downloads").join(APP_NAME) }
+pub fn default_download_dir() -> PathBuf {
+    match DOWNLOAD_DIR.get() {
+        Some(d) => d.clone(),
+        None => home().join("Downloads").join(APP_NAME),
+    }
+}
 pub fn config_file() -> PathBuf { paths().config.join("config.json") }
 pub fn queue_file() -> PathBuf { paths().data.join("queue.json") }
 pub fn history_file() -> PathBuf { paths().data.join("history.json") }
@@ -92,7 +120,12 @@ pub fn normalize_dir(input: &str) -> PathBuf {
 }
 
 pub fn load_config() -> Config {
-    let Ok(bytes) = std::fs::read(config_file()) else { return Config::default() };
+    load_config_from(&config_file())
+}
+
+/// `load_config` for an explicit config.json path.
+pub fn load_config_from(file: &Path) -> Config {
+    let Ok(bytes) = std::fs::read(file) else { return Config::default() };
     let Ok(raw) = serde_json::from_str::<RawConfig>(&decode_text(&bytes)) else { return Config::default() };
     let mut cfg = Config::default();
     if let Some(serde_json::Value::String(d)) = raw.download_dir {
@@ -110,8 +143,12 @@ pub fn load_config() -> Config {
 
 /// Lay known fields over whatever the file has (keeps hand-written keys).
 pub fn save_config(cfg: &Config) -> anyhow::Result<()> {
-    let file = config_file();
-    let mut obj = match std::fs::read(&file) {
+    save_config_to(&config_file(), cfg)
+}
+
+/// `save_config` for an explicit config.json path.
+pub fn save_config_to(file: &Path, cfg: &Config) -> anyhow::Result<()> {
+    let mut obj = match std::fs::read(file) {
         Ok(b) => {
             let text = decode_text(&b);
             match serde_json::from_str::<serde_json::Value>(&text) {
@@ -128,7 +165,7 @@ pub fn save_config(cfg: &Config) -> anyhow::Result<()> {
     obj.insert("downloadDir".into(), cfg.download_dir.to_string_lossy().into());
     obj.insert("trackers".into(), cfg.trackers.clone().into());
     if cfg.corners == Corners::Square { obj.insert("corners".into(), "square".into()); }
-    write_json_atomic(&file, &serde_json::Value::Object(obj))
+    write_json_atomic(file, &serde_json::Value::Object(obj))
 }
 
 /// Write via temp file + rename, owner-only perms.
