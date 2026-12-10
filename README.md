@@ -80,6 +80,28 @@ Add `--daemon` to keep `seed`, `watch`, `serve` or `files` running after you log
 
 Settings use `TORUST_*` environment variables (`TORUST_MAX_DOWNLOADS`, `TORUST_INTERFACE`, `TORUST_PEER_PORT`, `TORUST_STATE_DIR`, …).
 
+## Direct downloads
+
+```
+torust get <url> [--dir D] [--connections N] [--out NAME] [--sha256 HEX] [--limit 5MB]
+```
+
+`torust get` downloads a plain HTTP or HTTPS link. When the server accepts byte ranges, the file is split over up to 8 connections (16 at most). A connection that finishes early takes over half of the largest piece still left. Progress is saved next to the file in `<name>.part.torust`. After Ctrl-C, a crash or a restart, the same command carries on where each piece stopped. If the file changed on the server (new ETag or Last-Modified), the download starts over from the beginning.
+
+An existing file is never replaced: the new one is saved as `name (1).ext`. Set `"httpConnections"` and `"httpSpeedLimit"` in `config.json` to change the defaults (`torust help get`).
+
+## Browser integration
+
+```
+torust browser install [--chrome] [--chromium] [--edge] [--brave] [--firefox]
+torust browser status
+torust browser uninstall
+```
+
+`install` registers torust as the browser's native messaging host (`dev.mhdibrahimcn.torust`). The torust extension then hands each download to `torust native-host`, which puts it in torust's inbox. The running app downloads it with the referrer and cookies of the site the link came from. These are sent only to that site and to redirects within the same domain.
+
+When no app is running, the host starts `torust-gui` if it is installed. Otherwise the link waits in the inbox. On Windows, `install` prints the `reg add` lines to run.
+
 ## Known gaps
 
 - `--daemon` is not supported on Windows yet.

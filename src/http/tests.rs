@@ -1,0 +1,554 @@
+use super::download::{self, DlError, DownloadOptions, Progress, Sidecar};
+use super::testserver::{temp_dir, Body, Cfg, Server};
+use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const MIB: u64 = 1024 * 1024;
+
+fn pattern_body(len: u64, seed: u8) -> Body {
+    Body::Pattern { len, seed }
+}
+
+async fn fetch(req: &DownloadRequest, opts: &DownloadOptions) -> Result<std::path::PathBuf, DlError> {
+    download::run(req, opts, &Progress::new(), &CancellationToken::new()).await
+}
+
+fn opts(dir: &std::path::Path, conns: usize) -> DownloadOptions {
+    let mut o = DownloadOptions::new(dir);
+    o.connections = conns;
+    o
+}
+
+fn range_starts(s: &Server) -> Vec<u64> {
+    s.log
+        .lock()
+        .iter()
+        .filter_map(|l| l.headers.get("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split('-').next()?.parse().ok()))
+        .collect()
+}
+
+#[tokio::test]
+async fn ranged_multi_segment_matches_bytes() {
+    let body = pattern_body(20 * MIB + 12345, 1);
+    let s = Server::start(Cfg { body: body.clone(), ..Default::default() }).await;
+    let dir = temp_dir("ranged");
+    let p = fetch(&DownloadRequest::new(s.url("/files/data.bin")), &opts(&dir, 8)).await.unwrap();
+    assert_eq!(p, dir.join("data.bin"));
+    assert!(std::fs::read(&p).unwrap() == body.to_vec(), "bytes differ");
+    let starts = range_starts(&s);
+    assert!(starts.len() >= 8, "expected 8 ranged requests, got {starts:?}");
+    assert!(!dir.join("data.bin.part").exists() && !dir.join("data.bin.part.torust").exists());
+    // Every segment request carried If-Range with the ETag.
+    let with_if_range = s.log.lock().iter().filter(|l| l.headers.get("if-range").map(String::as_str) == Some("\"v1\"")).count();
+    assert_eq!(with_if_range, starts.len() - 1);
+}
+
+#[tokio::test]
+async fn server_without_ranges_single_stream() {
+    let body = pattern_body(3 * MIB + 7, 2);
+    let s = Server::start(Cfg { body: body.clone(), ranges: false, etag: None, ..Default::default() }).await;
+    let dir = temp_dir("norange");
+    let progress = Progress::new();
+    let p = download::run(&DownloadRequest::new(s.url("/x/plain.iso")), &opts(&dir, 8), &progress, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(std::fs::read(&p).unwrap() == body.to_vec());
+    assert_eq!(s.log.lock().len(), 1, "one request only");
+    assert!(!progress.resumable());
+}
+
+#[tokio::test]
+async fn retries_cut_connections_and_503() {
+    let body = pattern_body(6 * MIB, 3);
+    let s = Server::start(Cfg { body: body.clone(), cut_next: 3, ..Default::default() }).await;
+    let dir = temp_dir("retry");
+    let p = fetch(&DownloadRequest::new(s.url("/r.bin")), &opts(&dir, 4)).await.unwrap();
+    assert!(std::fs::read(&p).unwrap() == body.to_vec());
+
+    s.set(|c| c.fail_next = Some((503, 2)));
+    let p = fetch(&DownloadRequest::new(s.url("/r.bin")), &opts(&dir, 4)).await.unwrap();
+    assert_eq!(p, dir.join("r (1).bin"));
+    assert!(std::fs::read(&p).unwrap() == body.to_vec());
+
+    s.set(|c| c.fail_next = Some((404, 1)));
+    let e = fetch(&DownloadRequest::new(s.url("/r.bin")), &opts(&dir, 4)).await.unwrap_err();
+    assert_eq!(e.to_string(), "server answered HTTP 404 (Not Found)");
+}
+
+async fn wait_for(m: &Arc<HttpManager>, id: &str, f: impl Fn(&HttpItem) -> bool, secs: u64) -> HttpItem {
+    let t0 = std::time::Instant::now();
+    loop {
+        let it = m.item(id).unwrap();
+        if f(&it) {
+            return it;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(secs), "timed out waiting: {:?} {:?}", it.status, it.error);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Download part way, shut the manager down (as on quit), then start a new
+/// one from the saved queue. Returns (server, dir, sidecar at stop, final path).
+async fn interrupted(change_file: bool) -> (Arc<Server>, std::path::PathBuf, Sidecar, std::path::PathBuf, Body) {
+    let body = pattern_body(32 * MIB, 4);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(4 * MIB), ..Default::default() }).await;
+    let root = temp_dir(if change_file { "etag" } else { "resume" });
+    let mut cfg = HttpConfig::under(&root);
+    cfg.connections = 4;
+    let m = HttpManager::start(cfg.clone());
+    let id = m.add(DownloadRequest::new(s.url("/big.bin"))).unwrap();
+    wait_for(&m, &id, |i| i.downloaded >= 10 * MIB, 20).await;
+    m.shutdown().await;
+    let dir = root.join("downloads");
+    let side = Sidecar::load(&dir.join("big.bin.part.torust")).expect("sidecar written");
+    assert!(side.done_bytes() >= 10 * MIB, "sidecar has the progress");
+    assert_eq!(side.segments.len(), 4);
+    let saved: Vec<HttpItem> = serde_json::from_slice(&std::fs::read(&cfg.state_file).unwrap()).unwrap();
+    assert_eq!(saved[0].status, HttpStatus::Running, "left running, comes back queued");
+
+    let new_body = if change_file {
+        let b = pattern_body(32 * MIB, 99);
+        s.set(|c| {
+            c.body = b.clone();
+            c.etag = Some("\"v2\"".into());
+        });
+        b
+    } else {
+        body
+    };
+    s.set(|c| c.per_conn_rate = None);
+    s.log.lock().clear();
+    let m2 = HttpManager::start(cfg);
+    let done = wait_for(&m2, &id, |i| matches!(i.status, HttpStatus::Completed | HttpStatus::Failed), 30).await;
+    assert_eq!(done.status, HttpStatus::Completed, "{:?}", done.error);
+    (s, dir, side, done.path.unwrap(), new_body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_after_interruption_from_sidecar() {
+    let (s, dir, side, path, body) = interrupted(false).await;
+    assert_eq!(path, dir.join("big.bin"));
+    assert!(std::fs::read(&path).unwrap() == body.to_vec());
+    // The second run asked for each unfinished segment from where it stopped.
+    let starts = range_starts(&s);
+    for seg in side.segments.iter().filter(|g| g.pos < g.end) {
+        assert!(starts.contains(&seg.pos), "no request resumed at {} ({starts:?})", seg.pos);
+    }
+    assert!(!dir.join("big.bin.part.torust").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn etag_change_restarts_cleanly() {
+    let (s, _dir, _side, path, body) = interrupted(true).await;
+    assert!(std::fs::read(&path).unwrap() == body.to_vec(), "must be the new file, not a mix");
+    let starts = range_starts(&s);
+    assert!(starts.contains(&0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn if_range_200_mid_download_restarts() {
+    // Probe sees v1, then the file changes before the segment requests.
+    let body = pattern_body(8 * MIB, 5);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(8 * MIB), ..Default::default() }).await;
+    let dir = temp_dir("ifrange");
+    let s2 = s.clone();
+    let new = pattern_body(8 * MIB, 6);
+    let new2 = new.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        s2.set(|c| {
+            c.body = new2;
+            c.etag = Some("\"v2\"".into());
+            c.per_conn_rate = None;
+        });
+    });
+    let p = fetch(&DownloadRequest::new(s.url("/c.bin")), &opts(&dir, 4)).await.unwrap();
+    assert!(std::fs::read(&p).unwrap() == new.to_vec());
+}
+
+#[tokio::test]
+async fn manager_pause_resume_cancel_remove() {
+    let body = pattern_body(4 * MIB, 7);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(MIB), ..Default::default() }).await;
+    let root = temp_dir("mgr");
+    let mut cfg = HttpConfig::under(&root);
+    cfg.max_downloads = 1;
+    let m = HttpManager::start(cfg);
+    let mut rx = m.subscribe();
+    let a = m.add(DownloadRequest::new(s.url("/a.bin"))).unwrap();
+    let b = m.add(DownloadRequest::new(s.url("/b.bin"))).unwrap();
+    assert_eq!(m.item(&b).unwrap().status, HttpStatus::Queued, "max_downloads 1 queues the second");
+    wait_for(&m, &a, |i| i.downloaded > 0, 10).await;
+    assert!(m.pause(&a));
+    wait_for(&m, &b, |i| i.status == HttpStatus::Running, 10).await;
+    assert!(m.cancel(&b));
+    assert_eq!(m.item(&b).unwrap().error.as_deref(), Some("cancelled"));
+    s.set(|c| c.per_conn_rate = None);
+    assert!(m.resume(&a));
+    let it = wait_for(&m, &a, |i| i.status == HttpStatus::Completed, 20).await;
+    assert!(std::fs::read(it.path.as_ref().unwrap()).unwrap() == body.to_vec());
+    assert!(m.remove(&a, true));
+    assert!(!it.path.unwrap().exists());
+    assert!(m.item(&a).is_none());
+    let mut seen = vec![];
+    while let Ok(e) = rx.try_recv() {
+        seen.push(match e {
+            HttpEvent::Added { .. } => "added",
+            HttpEvent::Progress { .. } => continue,
+            HttpEvent::Completed { .. } => "completed",
+            HttpEvent::Failed { .. } => "failed",
+            HttpEvent::Paused { .. } => "paused",
+            HttpEvent::Resumed { .. } => "resumed",
+            HttpEvent::Removed { .. } => "removed",
+        });
+    }
+    assert_eq!(seen, ["added", "added", "paused", "failed", "resumed", "completed", "removed"]);
+    // b's partial data is gone.
+    let left: Vec<_> = std::fs::read_dir(root.join("downloads")).unwrap().filter_map(|e| e.ok()).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
+async fn checksum_from_fragment() {
+    use sha2::Digest;
+    let body = pattern_body(MIB + 3, 8);
+    let s = Server::start(Cfg { body: body.clone(), ..Default::default() }).await;
+    let dir = temp_dir("sha");
+    let good = hex::encode(sha2::Sha256::digest(body.to_vec()));
+    let p = fetch(&DownloadRequest::new(format!("{}#sha256={good}", s.url("/s.bin"))), &opts(&dir, 2)).await.unwrap();
+    assert!(p.exists());
+    let mut req = DownloadRequest::new(s.url("/s.bin"));
+    req.sha256 = Some("0".repeat(64));
+    let e = fetch(&req, &opts(&dir, 2)).await.unwrap_err();
+    assert!(matches!(e, DlError::Checksum { .. }), "{e}");
+    assert!(!dir.join("s (1).bin.part").exists());
+}
+
+#[tokio::test]
+async fn content_disposition_names_the_file() {
+    let body = pattern_body(1000, 9);
+    let s = Server::start(Cfg {
+        body,
+        disposition: Some("attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC%20rates%20%C3%A9t%C3%A9.pdf".into()),
+        ..Default::default()
+    })
+    .await;
+    let dir = temp_dir("cd");
+    let p = fetch(&DownloadRequest::new(s.url("/download?id=3")), &opts(&dir, 8)).await.unwrap();
+    assert_eq!(p, dir.join("€ rates été.pdf"));
+    // The browser's own name wins, sanitized.
+    let mut req = DownloadRequest::new(s.url("/download?id=3"));
+    req.filename = Some("../../etc/passwd".into());
+    let p = fetch(&req, &opts(&dir, 8)).await.unwrap();
+    assert_eq!(p, dir.join("passwd"));
+}
+
+#[test]
+fn content_disposition_parsing() {
+    let p = |s: &str| names::parse_content_disposition(s.as_bytes());
+    assert_eq!(p("attachment; filename=\"a b.zip\""), Some("a b.zip".into()));
+    assert_eq!(p("attachment; filename=plain.txt"), Some("plain.txt".into()));
+    assert_eq!(p("attachment; filename=\"semi;colon \\\"q\\\".txt\""), Some("semi;colon \"q\".txt".into()));
+    assert_eq!(p("attachment; filename*=UTF-8''na%C3%AFve%20file.txt; filename=\"naive.txt\""), Some("naïve file.txt".into()));
+    assert_eq!(p("attachment; filename*=iso-8859-1'en'%A3%20rates.txt"), Some("£ rates.txt".into()));
+    assert_eq!(p("INLINE; FILENAME= \"up.png\""), Some("up.png".into()));
+    assert_eq!(p("attachment"), None);
+    assert_eq!(p("attachment; filename=\"%E6%96%87.txt\""), Some("文.txt".into()));
+    // Raw UTF-8 bytes.
+    assert_eq!(names::parse_content_disposition("attachment; filename=\"日本.txt\"".as_bytes()), Some("日本.txt".into()));
+    // Raw Latin-1 bytes.
+    assert_eq!(names::parse_content_disposition(b"attachment; filename=\"caf\xe9.txt\""), Some("café.txt".into()));
+}
+
+#[test]
+fn filename_sanitizing() {
+    use names::sanitize_filename as s;
+    assert_eq!(s("../../etc/passwd"), "passwd");
+    assert_eq!(s("..\\..\\win.ini"), "win.ini");
+    assert_eq!(s("C:evil.exe"), "evil.exe");
+    assert_eq!(s(".."), "download");
+    assert_eq!(s(""), "download");
+    assert_eq!(s("a<b>c:d\"e|f?g*h.txt"), "abcdefgh.txt");
+    assert_eq!(s("bell\u{7}\u{0}name.txt"), "bellname.txt");
+    assert_eq!(s("CON"), "_CON");
+    assert_eq!(s("nul.txt"), "_nul.txt");
+    assert_eq!(s("com1.tar.gz"), "_com1.tar.gz");
+    assert_eq!(s("trailing... "), "trailing");
+    assert_eq!(s(".hidden"), "hidden");
+    let long = format!("{}.mkv", "é".repeat(300));
+    let out = s(&long);
+    assert!(out.len() <= names::MAX_NAME_BYTES && out.ends_with(".mkv"));
+    assert_eq!(names::choose_name(None, None, Some(&url::Url::parse("https://h/a/My%20File").unwrap()), Some("application/pdf")), "My File.pdf");
+    assert_eq!(names::choose_name(None, None, Some(&url::Url::parse("https://host.example/").unwrap()), None), "host.example");
+    assert!(names::safe_join(std::path::Path::new("/d"), "../x").is_err());
+}
+
+#[test]
+fn filename_collisions() {
+    let dir = temp_dir("collide");
+    std::fs::write(dir.join("a.tar.gz"), b"x").unwrap();
+    std::fs::write(dir.join("a (1).tar.gz.part"), b"x").unwrap();
+    assert_eq!(names::unique_name(&dir, "a.tar.gz", |_| false), "a (2).tar.gz");
+    assert_eq!(names::numbered("README", 3), "README (3)");
+    // finalize_rename never replaces a file.
+    std::fs::write(dir.join("f.bin"), b"old").unwrap();
+    std::fs::write(dir.join("f.bin.part"), b"new").unwrap();
+    let p = names::finalize_rename(&dir.join("f.bin.part"), &dir, "f.bin").unwrap();
+    assert_eq!(p, dir.join("f (1).bin"));
+    assert_eq!(std::fs::read(dir.join("f.bin")).unwrap(), b"old");
+    assert_eq!(std::fs::read(&p).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn same_name_downloads_do_not_collide() {
+    let body = pattern_body(2 * MIB, 10);
+    let s = Server::start(Cfg { body: body.clone(), ..Default::default() }).await;
+    let dir = temp_dir("twice");
+    let (ra, rb, o) = (DownloadRequest::new(s.url("/same.bin")), DownloadRequest::new(s.url("/x/same.bin")), opts(&dir, 2));
+    let (a, b) = tokio::join!(fetch(&ra, &o), fetch(&rb, &o));
+    let mut names: Vec<_> = [a.unwrap(), b.unwrap()].iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["same (1).bin", "same.bin"]);
+}
+
+#[tokio::test]
+async fn redirect_cookie_scoping() {
+    let body = pattern_body(1000, 11);
+    let s = Server::start(Cfg { body, ..Default::default() }).await;
+    let port = s.port;
+    s.set(|c| {
+        c.redirects.insert("/same".into(), "/final-same".into());
+        c.redirects.insert("/cross".into(), format!("http://localhost:{port}/final-cross"));
+    });
+    let dir = temp_dir("cookies");
+    let mk = |path: &str| {
+        let mut r = DownloadRequest::new(s.url(path));
+        r.cookies = Some("sid=SECRET".into());
+        r.referrer = Some("http://127.0.0.1/page".into());
+        r.user_agent = Some("BrowserUA/1".into());
+        r
+    };
+    fetch(&mk("/same"), &opts(&dir, 1)).await.unwrap();
+    fetch(&mk("/cross"), &opts(&dir, 1)).await.unwrap();
+    let log = s.log.lock().clone();
+    let get = |p: &str| log.iter().filter(|l| l.path == p).cloned().collect::<Vec<_>>();
+    for l in get("/same").iter().chain(get("/final-same").iter()).chain(get("/cross").iter()) {
+        assert_eq!(l.headers.get("cookie").map(String::as_str), Some("sid=SECRET"), "{}", l.path);
+        assert_eq!(l.headers.get("user-agent").map(String::as_str), Some("BrowserUA/1"));
+        assert!(l.headers.contains_key("referer"));
+    }
+    let cross = get("/final-cross");
+    assert!(!cross.is_empty());
+    for l in cross {
+        assert!(l.host.as_deref().unwrap().starts_with("localhost"));
+        assert!(!l.headers.contains_key("cookie"), "cookie leaked across sites");
+        assert!(!l.headers.contains_key("referer"));
+        assert_ne!(l.headers.get("user-agent").map(String::as_str), Some("BrowserUA/1"));
+    }
+    // Debug output never shows cookies.
+    assert!(!format!("{:?}", mk("/x")).contains("SECRET"));
+}
+
+#[test]
+fn site_rules() {
+    use scope::{registrable_domain as rd, same_site};
+    assert_eq!(rd("dl.cdn.example.com"), "example.com");
+    assert_eq!(rd("a.b.example.co.uk"), "example.co.uk");
+    assert_eq!(rd("user.github.io"), "user.github.io");
+    assert_eq!(rd("127.0.0.1"), "127.0.0.1");
+    let u = |s: &str| url::Url::parse(s).unwrap();
+    assert!(same_site(&u("https://www.example.com/a"), &u("https://dl.example.com/b")));
+    assert!(!same_site(&u("https://example.com/a"), &u("https://example.net/b")));
+    assert!(!same_site(&u("https://a.github.io/"), &u("https://b.github.io/")));
+    assert!(!same_site(&u("https://www.example.com/"), &u("http://dl.example.com/")));
+}
+
+#[test]
+fn ranges_and_segments() {
+    use download::{parse_content_range as cr, pick_steal, plan_segments};
+    assert_eq!(cr("bytes 0-99/100"), Some((0, 99, Some(100))));
+    assert_eq!(cr("bytes 5-9/*"), Some((5, 9, None)));
+    assert_eq!(cr("bytes 0-100/100"), None);
+    assert_eq!(cr("bytes 9-5/100"), None);
+    assert_eq!(cr("items 0-1/2"), None);
+    assert_eq!(plan_segments(0, 8), vec![]);
+    assert_eq!(plan_segments(MIB / 2, 8), vec![(0, MIB / 2)]);
+    let p = plan_segments(10 * MIB + 1, 8);
+    assert_eq!(p.len(), 8);
+    assert_eq!(p.last().unwrap().1, 10 * MIB + 1);
+    assert!(p.windows(2).all(|w| w[0].1 == w[1].0));
+    assert_eq!(plan_segments(3 * MIB, 8).len(), 3);
+    assert_eq!(pick_steal(&[(0, MIB), (5 * MIB, 9 * MIB)]), Some((1, 7 * MIB)));
+    assert_eq!(pick_steal(&[(0, MIB / 2)]), None);
+    assert_eq!(download::parse_retry_after("7"), Some(Duration::from_secs(7)));
+    assert_eq!(limiter::parse_rate("5MB"), Some(5 * MIB));
+    assert_eq!(limiter::parse_rate("off"), None);
+}
+
+#[tokio::test]
+async fn speed_limit_caps_rate() {
+    let body = pattern_body(2 * MIB, 12);
+    let s = Server::start(Cfg { body, ..Default::default() }).await;
+    let dir = temp_dir("limit");
+    let mut o = opts(&dir, 4);
+    o.limiter = Arc::new(limiter::Limiter::new(Some(2 * MIB)));
+    let t0 = std::time::Instant::now();
+    fetch(&DownloadRequest::new(s.url("/l.bin")), &o).await.unwrap();
+    assert!(t0.elapsed() >= Duration::from_millis(700), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn native_messaging_framing_round_trip() {
+    let msgs = [r#"{"v":1,"type":"ping"}"#.to_string(), format!(r#"{{"x":"{}"}}"#, "é".repeat(5000))];
+    let mut wire = Vec::new();
+    for m in &msgs {
+        native::write_frame(&mut wire, m.as_bytes()).unwrap();
+    }
+    assert_eq!(&wire[..4], &(msgs[0].len() as u32).to_ne_bytes());
+    let mut r = std::io::Cursor::new(wire);
+    for m in &msgs {
+        assert_eq!(native::read_frame(&mut r).unwrap().unwrap(), m.as_bytes());
+    }
+    assert!(native::read_frame(&mut r).unwrap().is_none());
+    // Oversized length is refused before allocating.
+    let mut big = std::io::Cursor::new((u32::MAX).to_ne_bytes().to_vec());
+    assert!(native::read_frame(&mut big).is_err());
+}
+
+#[test]
+fn native_host_messages() {
+    let dir = temp_dir("native");
+    let launched = std::sync::atomic::AtomicUsize::new(0);
+    let launch = || {
+        launched.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    };
+    let h = |s: &str| native::handle_message(s.as_bytes(), &dir, &launch);
+    let pong = h(r#"{"v":1,"type":"ping"}"#);
+    assert_eq!(pong["ok"], true);
+    assert_eq!(pong["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(pong["app_running"], false);
+    let ok = h(r#"{"v":1,"type":"download","url":"https://example.com/a.zip","filename":"../a.zip","cookies":"k=v","size":12,"source":"chrome"}"#);
+    assert_eq!(ok["ok"], true, "{ok}");
+    let id = ok["id"].as_str().unwrap().to_string();
+    assert_eq!(launched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    for bad in [
+        r#"{"v":1,"type":"download","url":"javascript:alert(1)"}"#,
+        r#"{"v":1,"type":"download","url":"file:///etc/passwd"}"#,
+        r#"{"v":1,"type":"download","url":"data:text/plain,hi"}"#,
+        r#"{"v":1,"type":"download","url":"ftp://x/y"}"#,
+        r#"{"v":1,"type":"download"}"#,
+        r#"{"v":1,"type":"exec","cmd":"rm"}"#,
+        r#"{"v":2,"type":"ping"}"#,
+        r#"[1,2]"#,
+    ] {
+        let r = h(bad);
+        assert_eq!(r["ok"], false, "{bad}");
+        assert!(r["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+    let long = format!(r#"{{"v":1,"type":"download","url":"https://e.com/{}"}}"#, "a".repeat(9000));
+    assert_eq!(h(&long)["ok"], false);
+    let got = inbox::drain_in(&dir);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id.as_deref(), Some(id.as_str()));
+    assert_eq!(got[0].filename.as_deref(), Some("a.zip"));
+    assert_eq!(got[0].cookies.as_deref(), Some("k=v"));
+    assert_eq!(got[0].size, Some(12));
+}
+
+#[test]
+fn inbox_push_drain_atomic() {
+    let dir = temp_dir("inbox");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drainers: Vec<_> = (0..3)
+        .map(|_| {
+            let (d, stop) = (dir.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut got = vec![];
+                loop {
+                    let done = stop.load(std::sync::atomic::Ordering::SeqCst);
+                    got.extend(inbox::drain_in(&d));
+                    if done {
+                        return got;
+                    }
+                }
+            })
+        })
+        .collect();
+    let pushers: Vec<_> = (0..4)
+        .map(|t| {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                for i in 0..50 {
+                    let mut r = DownloadRequest::new(format!("https://example.com/{t}/{i}"));
+                    r.cookies = Some("x".repeat(2000));
+                    inbox::push_in(&d, &r).unwrap();
+                }
+            })
+        })
+        .collect();
+    for p in pushers {
+        p.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut all: Vec<String> = drainers.into_iter().flat_map(|d| d.join().unwrap()).map(|r| r.url).collect();
+    all.extend(inbox::drain_in(&dir).into_iter().map(|r| r.url));
+    let n = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!(n, 200, "every request exactly once");
+    assert_eq!(all.len(), 200);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no temp or claim files left");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = inbox::push_in(&dir, &DownloadRequest::new("https://e.com/")).unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn inbox_watch_feeds_requests() {
+    let dir = temp_dir("watch");
+    let mut rx = inbox::watch_in(dir.clone());
+    inbox::push_in(&dir, &DownloadRequest::new("https://example.com/w")).unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(r.url, "https://example.com/w");
+    assert!(inbox::app_running_in(&dir));
+}
+
+#[test]
+fn browser_manifests() {
+    let id = browser::extension_id_from_key(browser::EXTENSION_PUBLIC_KEY).unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|b| (b'a'..=b'p').contains(&b)));
+    let launcher = std::path::Path::new("/opt/torust-native-host");
+    let c = browser::manifest_json(browser::Browser::Chrome, launcher, &id);
+    assert_eq!(c["name"], NATIVE_HOST_NAME);
+    assert_eq!(c["type"], "stdio");
+    assert_eq!(c["allowed_origins"][0], format!("chrome-extension://{id}/"));
+    let f = browser::manifest_json(browser::Browser::Firefox, launcher, &id);
+    assert_eq!(f["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
+    assert!(f.get("allowed_origins").is_none());
+}
+
+/// cargo test --release -p torust bench_512mb -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn bench_512mb() {
+    let len = 512 * MIB;
+    for (label, rate) in [("unthrottled", None), ("25 MB/s per connection", Some(25 * MIB))] {
+        let s = Server::start(Cfg { body: pattern_body(len, 13), per_conn_rate: rate, ..Default::default() }).await;
+        for conns in [1usize, 8] {
+            let dir = temp_dir("bench");
+            let t0 = std::time::Instant::now();
+            let p = fetch(&DownloadRequest::new(s.url("/bench.bin")), &opts(&dir, conns)).await.unwrap();
+            let secs = t0.elapsed().as_secs_f64();
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), len);
+            println!("bench {label}: {conns} connection(s): {:.0} MB/s ({secs:.2} s)", len as f64 / MIB as f64 / secs);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

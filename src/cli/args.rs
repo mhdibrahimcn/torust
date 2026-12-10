@@ -62,6 +62,32 @@ pub struct SearchCmd {
     pub network: Option<NetworkOptions>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GetCmd {
+    pub url: String,
+    pub dir: Option<String>,
+    pub connections: Option<usize>,
+    pub out: Option<String>,
+    pub sha256: Option<String>,
+    /// Bytes per second.
+    pub limit: Option<u64>,
+    pub network: Option<NetworkOptions>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserAction {
+    Install,
+    Uninstall,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserCmd {
+    pub action: BrowserAction,
+    /// Flags without the dashes ("chrome", "firefox", ...); empty = all.
+    pub browsers: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     Version,
@@ -74,6 +100,10 @@ pub enum CliCommand {
     Attach,
     Update { force: bool },
     Search(SearchCmd),
+    Get(GetCmd),
+    Browser(BrowserCmd),
+    /// The browser extension's native messaging host (stdio).
+    NativeHost,
     Invalid(String),
 }
 
@@ -276,8 +306,15 @@ fn with_network(cmd: CliCommand, network: Option<NetworkOptions>) -> CliCommand 
             c.network = Some(network);
             CliCommand::Search(c)
         }
+        CliCommand::Get(mut c) => {
+            if network.peer_port.is_some() || network.dht_port.is_some() {
+                return invalid("--peer-port / --dht-port (use with the TUI, watch, serve, or seed)");
+            }
+            c.network = Some(network);
+            CliCommand::Get(c)
+        }
         CliCommand::Invalid(_) | CliCommand::Help(_) | CliCommand::Version => cmd,
-        _ => invalid("--interface (use with the TUI, watch, serve, seed, or search)"),
+        _ => invalid("--interface (use with the TUI, watch, serve, seed, search, or get)"),
     }
 }
 
@@ -288,6 +325,11 @@ fn parse_command(argv: &[String]) -> CliCommand {
     };
     if a == "--version" || a == "-v" {
         return CliCommand::Version;
+    }
+    // Browsers start the host with their own arguments (Chrome: the caller
+    // origin; Firefox: manifest path + extension id); accept and ignore them.
+    if a == "native-host" || a.starts_with("chrome-extension://") {
+        return CliCommand::NativeHost;
     }
     if a == "help" {
         return match args.get(1) {
@@ -307,6 +349,8 @@ fn parse_command(argv: &[String]) -> CliCommand {
         "attach" => return CliCommand::Attach,
         "update" => return CliCommand::Update { force: tail.iter().any(|x| x == "--force") },
         "search" => return parse_search(tail),
+        "get" => return parse_get(tail),
+        "browser" => return parse_browser(tail),
         "watch" => {
             let (bools, r0) = split_booleans(tail);
             let f = read_flags(&r0);
@@ -369,6 +413,66 @@ fn parse_command(argv: &[String]) -> CliCommand {
         return CliCommand::Run(RunCmd { initial_torrent: Some(a.to_string()), ..Default::default() });
     }
     invalid(a)
+}
+
+fn parse_get(tail: &[String]) -> CliCommand {
+    let f = read_flags(tail);
+    if let Some((k, _)) = f.pairs.iter().find(|(k, _)| !matches!(k.as_str(), "dir" | "to" | "connections" | "out" | "sha256" | "limit")) {
+        return invalid(format!("get (unknown --{k})"));
+    }
+    if let Some(d) = f.rest.iter().find(|a| a.starts_with("--")) {
+        return invalid(format!("get (invalid {d})"));
+    }
+    let url = match f.rest.as_slice() {
+        [u] => u.trim().to_string(),
+        [] => return invalid("get (missing url)"),
+        _ => return invalid("get (one url at a time)"),
+    };
+    let connections = match f.get("connections") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if (1..=16).contains(&n) => Some(n),
+            _ => return invalid(format!("get (invalid connections '{raw}', 1-16)")),
+        },
+    };
+    let limit = match f.get("limit") {
+        None => None,
+        Some(raw) => match crate::http::limiter::parse_rate(raw) {
+            Some(n) => Some(n),
+            None => return invalid(format!("get (invalid limit '{raw}')")),
+        },
+    };
+    let sha256 = match f.get("sha256") {
+        None => None,
+        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(h.to_ascii_lowercase()),
+        Some(h) => return invalid(format!("get (invalid sha256 '{h}')")),
+    };
+    CliCommand::Get(GetCmd {
+        url,
+        dir: f.owned("dir").or_else(|| f.owned("to")),
+        connections,
+        out: f.owned("out"),
+        sha256,
+        limit,
+        network: None,
+    })
+}
+
+fn parse_browser(tail: &[String]) -> CliCommand {
+    let action = match tail.first().map(String::as_str) {
+        Some("install") => BrowserAction::Install,
+        Some("uninstall") => BrowserAction::Uninstall,
+        Some("status") | None => BrowserAction::Status,
+        Some(o) => return invalid(format!("browser (unknown action '{o}')")),
+    };
+    let mut browsers = vec![];
+    for a in tail.iter().skip(1) {
+        match a.strip_prefix("--").filter(|b| crate::http::browser::Browser::from_flag(b).is_some()) {
+            Some(b) if action != BrowserAction::Status => browsers.push(b.to_string()),
+            _ => return invalid(format!("browser (invalid {a})")),
+        }
+    }
+    CliCommand::Browser(BrowserCmd { action, browsers })
 }
 
 fn parse_search(tail: &[String]) -> CliCommand {
@@ -617,6 +721,41 @@ mod tests {
         assert_eq!(p(&["serve", "--peer-port", "0"]), inv("--peer-port (invalid port '0')"));
         assert_eq!(p(&["serve", "--peer-port", "51413", "--dht-port", "51413"]), inv("--dht-port (must differ from --peer-port)"));
         assert_eq!(p(&["serve"]), CliCommand::Serve(ServeCmd::default()));
+    }
+
+    #[test]
+    fn get_browser_native() {
+        let g = |url: &str| GetCmd { url: url.into(), ..Default::default() };
+        assert_eq!(p(&["get", "https://e.com/a.iso"]), CliCommand::Get(g("https://e.com/a.iso")));
+        assert_eq!(
+            p(&["get", "--dir", "/tmp/d", "https://e.com/a.iso", "--connections", "4", "--out", "x.iso"]),
+            CliCommand::Get(GetCmd {
+                dir: Some("/tmp/d".into()),
+                connections: Some(4),
+                out: Some("x.iso".into()),
+                ..g("https://e.com/a.iso")
+            })
+        );
+        assert_eq!(p(&["get", "https://e.com/a", "--limit", "2MB"]), CliCommand::Get(GetCmd { limit: Some(2 * 1024 * 1024), ..g("https://e.com/a") }));
+        assert_eq!(p(&["get"]), inv("get (missing url)"));
+        assert_eq!(p(&["get", "u", "--connections", "17"]), inv("get (invalid connections '17', 1-16)"));
+        assert_eq!(p(&["get", "u", "--nope", "1"]), inv("get (unknown --nope)"));
+        match p(&["get", "https://e.com/a", "--interface", "wg0"]) {
+            CliCommand::Get(c) => assert_eq!(c.network.unwrap().interface.as_deref(), Some("wg0")),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(p(&["browser"]), CliCommand::Browser(BrowserCmd { action: BrowserAction::Status, browsers: vec![] }));
+        assert_eq!(
+            p(&["browser", "install", "--chrome", "--firefox"]),
+            CliCommand::Browser(BrowserCmd { action: BrowserAction::Install, browsers: vec!["chrome".into(), "firefox".into()] })
+        );
+        assert_eq!(p(&["browser", "install", "--opera"]), inv("browser (invalid --opera)"));
+        assert_eq!(p(&["native-host"]), CliCommand::NativeHost);
+        assert_eq!(p(&["native-host", "chrome-extension://abc/"]), CliCommand::NativeHost);
+        assert_eq!(p(&["chrome-extension://abc/"]), CliCommand::NativeHost);
+        assert_eq!(p(&["native-host", "/path/manifest.json", "torust@mhdibrahimcn.dev"]), CliCommand::NativeHost);
+        assert_eq!(p(&["get", "--help"]), CliCommand::Help(Some("get")));
+        assert_eq!(p(&["browser", "-h"]), CliCommand::Help(Some("browser")));
     }
 
     #[test]
