@@ -4,13 +4,28 @@
 //!   - `Source` trait, `registry()`, `search_all()`, `SourceReport`
 //!   - `magnet::{parse_input, ParsedMagnet, build_magnet, normalize_info_hash}`
 //!   - `torrent_file::{magnet_from_torrent_bytes, read_torrent_link}`
+//!
+//! Also: `dedupe::{dedupe_results, default_order}`, `resolve_torrent_path`,
+//! `registry_by_group`, `get_source`, `indexer_problems`, `cached_search`.
+pub mod builtins;
+pub mod custom;
+pub mod dedupe;
+pub mod eztv;
+pub mod feed;
 pub mod magnet;
+pub mod net;
+pub mod rss;
 pub mod torrent_file;
+pub mod torrent_path;
 
-use crate::types::{SourceGroup, SourceId, TorrentResult};
+pub use dedupe::{dedupe_results, default_order};
+pub use feed::FeedReport;
+pub use torrent_path::resolve_torrent_path;
+
+use crate::types::{SourceGroup, SourceId, TorrentResult, LINK_KEY};
 use async_trait_free::BoxFut;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Avoid an async-trait dependency: sources return boxed futures.
 pub mod async_trait_free {
@@ -25,12 +40,148 @@ pub trait Source: Send + Sync {
     /// False when the feed has no swarm counts (seeders 0 = unknown).
     fn reports_health(&self) -> bool;
     fn search<'a>(&'a self, query: &'a str) -> BoxFut<'a, anyhow::Result<Vec<TorrentResult>>>;
+    /// The search plus, for a custom feed, how many rows it read and skipped.
+    fn search_with_report<'a>(&'a self, query: &'a str) -> BoxFut<'a, anyhow::Result<(Vec<TorrentResult>, Option<FeedReport>)>> {
+        Box::pin(async move { self.search(query).await.map(|r| (r, None)) })
+    }
 }
 
-/// Built-ins followed by custom indexers from config.json.
-pub fn registry() -> Vec<Arc<dyn Source>> {
-    todo!("sources agent")
+type SearchFn = for<'a> fn(&'a str) -> BoxFut<'a, anyhow::Result<Vec<TorrentResult>>>;
+
+/// A built-in source: fixed metadata plus its search function.
+pub struct Builtin {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub groups: &'static [SourceGroup],
+    pub homepage: &'static str,
+    pub reports_health: bool,
+    search: SearchFn,
 }
+
+impl Source for Builtin {
+    fn id(&self) -> SourceId {
+        self.id.into()
+    }
+    fn label(&self) -> String {
+        self.label.into()
+    }
+    fn groups(&self) -> &[SourceGroup] {
+        self.groups
+    }
+    fn homepage(&self) -> String {
+        self.homepage.into()
+    }
+    fn reports_health(&self) -> bool {
+        self.reports_health
+    }
+    fn search<'a>(&'a self, query: &'a str) -> BoxFut<'a, anyhow::Result<Vec<TorrentResult>>> {
+        (self.search)(query)
+    }
+}
+
+use SourceGroup::*;
+
+pub fn built_ins() -> Vec<Arc<dyn Source>> {
+    let b = |id, label, groups, homepage, reports_health, search: SearchFn| -> Arc<dyn Source> {
+        Arc::new(Builtin { id, label, groups, homepage, reports_health, search })
+    };
+    vec![
+        // WordPress RSS carries no swarm data.
+        b("fitgirl", "FitGirl", &[Games], rss::FITGIRL_HOME, false, rss::fitgirl_search),
+        b("yts", "YTS", &[Movies], "https://yts.mx", true, builtins::yts_search),
+        b("tpb-movies", "TPB", &[Movies], "https://thepiratebay.org", true, builtins::tpb_movies_search),
+        b("eztv", "EZTV", &[TV], "https://eztvx.to", true, eztv::eztv_search),
+        b("tpb-tv", "TPB", &[TV], "https://thepiratebay.org", true, builtins::tpb_tv_search),
+        b("nyaa", "Nyaa", &[Anime], "https://nyaa.si", true, builtins::nyaa_search),
+        // The SubsPlease API has no swarm data.
+        b("subsplease", "SubsPlease", &[Anime], "https://subsplease.org", false, builtins::subsplease_search),
+        b("bittorrented", "BitTorrented", &[Movies, TV], builtins::BITTORRENTED, true, builtins::bittorrented_search),
+    ]
+}
+
+struct Registry {
+    sources: Vec<Arc<dyn Source>>,
+    problems: Vec<String>,
+}
+
+fn reg() -> &'static Registry {
+    static R: OnceLock<Registry> = OnceLock::new();
+    R.get_or_init(|| {
+        let mut sources = built_ins();
+        let custom = custom::load_indexers();
+        sources.extend(custom.sources.into_iter().map(|s| Arc::new(s) as Arc<dyn Source>));
+        Registry { sources, problems: custom.problems }
+    })
+}
+
+/// Built-ins followed by custom indexers from config.json (read once).
+pub fn registry() -> Vec<Arc<dyn Source>> {
+    reg().sources.clone()
+}
+
+/// What config.json's "indexers" had that could not be used (shown once).
+pub fn indexer_problems() -> Vec<String> {
+    reg().problems.clone()
+}
+
+/// getSource: the source with this id, else the first built-in.
+pub fn get_source(id: &str) -> Arc<dyn Source> {
+    let r = &reg().sources;
+    r.iter().find(|s| s.id() == id).cloned().unwrap_or_else(|| r[0].clone())
+}
+
+/// sourcesByGroup: each group in tab order with its sources; empty groups left out.
+pub fn registry_by_group() -> Vec<(SourceGroup, Vec<Arc<dyn Source>>)> {
+    let all = registry();
+    SourceGroup::ORDER
+        .iter()
+        .map(|g| (*g, all.iter().filter(|s| s.groups().contains(g)).cloned().collect::<Vec<_>>()))
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
+}
+
+fn select_sources(group: Option<SourceGroup>) -> Vec<Arc<dyn Source>> {
+    match group {
+        None => registry(),
+        Some(g) => registry_by_group().into_iter().find(|(x, _)| *x == g).map(|(_, v)| v).unwrap_or_default(),
+    }
+}
+
+// ---- cache (sources/cache.ts) ---------------------------------------------
+
+const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const CACHE_MAX: usize = 100;
+
+type CacheEntry = (Instant, u64, Vec<TorrentResult>, Option<FeedReport>);
+
+static CACHE: parking_lot::Mutex<Option<std::collections::HashMap<String, CacheEntry>>> = parking_lot::Mutex::new(None);
+static CACHE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cache_key(id: &str, query: &str) -> String {
+    format!("{id}::{}", query.trim().to_lowercase())
+}
+
+/// One source's search through the 5-minute per-query cache (last 100 kept).
+pub async fn cached_search(source: &dyn Source, query: &str) -> anyhow::Result<(Vec<TorrentResult>, Option<FeedReport>)> {
+    let k = cache_key(&source.id(), query);
+    if let Some((at, _, r, rep)) = CACHE.lock().get_or_insert_with(Default::default).get(&k) {
+        if at.elapsed() < CACHE_TTL {
+            return Ok((r.clone(), *rep));
+        }
+    }
+    let (results, report) = source.search_with_report(query).await?;
+    let mut guard = CACHE.lock();
+    let map = guard.get_or_insert_with(Default::default);
+    let seq = CACHE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    map.insert(k, (Instant::now(), seq, results.clone(), report));
+    while map.len() > CACHE_MAX {
+        let Some(oldest) = map.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| k.clone()) else { break };
+        map.remove(&oldest);
+    }
+    Ok((results, report))
+}
+
+// ---- concurrent search -----------------------------------------------------
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +205,70 @@ pub enum SearchEvent {
     Finished,
 }
 
+/// One source's answer, with what both the stream and the CLI document need.
+struct Attempt {
+    id: SourceId,
+    label: String,
+    results: Vec<TorrentResult>,
+    ok: bool,
+    timed_out: bool,
+    error: Option<String>,
+    /// "HTTP 503" / "no response" / "timeout"; None when ok.
+    http_code: Option<String>,
+    report: Option<FeedReport>,
+    ms: u64,
+}
+
+fn secs_label(d: Duration) -> String {
+    format!("{}", d.as_millis() as f64 / 1000.0)
+}
+
+async fn attempt(source: Arc<dyn Source>, query: String, timeout: Duration) -> Attempt {
+    let started = Instant::now();
+    let out = tokio::time::timeout(timeout, cached_search(source.as_ref(), &query)).await;
+    let mut a = Attempt {
+        id: source.id(),
+        label: source.label(),
+        results: Vec::new(),
+        ok: false,
+        timed_out: false,
+        error: None,
+        http_code: None,
+        report: None,
+        ms: started.elapsed().as_millis() as u64,
+    };
+    match out {
+        Ok(Ok((results, report))) => {
+            a.ok = true;
+            a.results = results;
+            a.report = report;
+        }
+        Ok(Err(e)) => {
+            a.error = Some(net::error_message(&e));
+            a.http_code = Some(net::error_code(&e));
+        }
+        Err(_) => {
+            a.timed_out = true;
+            a.error = Some(format!("timed out after {}s", secs_label(timeout)));
+            a.http_code = Some("timeout".into());
+        }
+    }
+    a
+}
+
+impl Attempt {
+    fn report(&self) -> SourceReport {
+        SourceReport {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            code: if self.ok { "ok" } else if self.timed_out { "timeout" } else { "error" }.into(),
+            error: self.error.clone(),
+            count: self.results.len(),
+            ms: self.ms,
+        }
+    }
+}
+
 /// Query every source (optionally only those in `group`) concurrently and
 /// stream results as each answers. Uses the per-query cache. Cancel by dropping
 /// the receiver. Empty query = browse the curated library (sources' latest).
@@ -62,14 +277,194 @@ pub fn search_all(
     group: Option<SourceGroup>,
     timeout: Duration,
 ) -> tokio::sync::mpsc::UnboundedReceiver<SearchEvent> {
-    let _ = (query, group, timeout);
-    todo!("sources agent")
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let sources = select_sources(group);
+    tokio::spawn(async move {
+        let mut set = tokio::task::JoinSet::new();
+        for s in sources {
+            set.spawn(attempt(s, query.clone(), timeout));
+        }
+        loop {
+            tokio::select! {
+                // Receiver dropped: dropping the JoinSet aborts every search.
+                _ = tx.closed() => return,
+                next = set.join_next() => match next {
+                    None => {
+                        let _ = tx.send(SearchEvent::Finished);
+                        return;
+                    }
+                    Some(Ok(a)) => {
+                        let report = a.report();
+                        if a.ok && tx.send(SearchEvent::Results { source: a.id.clone(), results: a.results }).is_err() {
+                            return;
+                        }
+                        if tx.send(SearchEvent::Done(report)).is_err() {
+                            return;
+                        }
+                    }
+                    Some(Err(_)) => {} // a panicked source task
+                }
+            }
+        }
+    });
+    rx
+}
+
+// ---- `torlnk search` (cli/search.ts) ----------------------------------------
+
+#[derive(serde::Serialize)]
+struct Outcome {
+    ok: bool,
+    count: usize,
+    error: Option<String>,
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<usize>,
+}
+
+/// Source outcomes keyed by id, in selection order.
+struct Outcomes(Vec<(SourceId, Outcome)>);
+
+impl serde::Serialize for Outcomes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            m.serialize_entry(k, v)?;
+        }
+        m.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SearchDocument {
+    query: String,
+    category: String,
+    count: usize,
+    sources: Outcomes,
+    results: Vec<TorrentResult>,
+}
+
+/// runSearch: the document and exit code (1 only when no source answered).
+async fn run_search(query: String, group: Option<SourceGroup>, timeout: Duration) -> (SearchDocument, i32) {
+    let sources = select_sources(group);
+    let attempts = futures::future::join_all(sources.into_iter().map(|s| {
+        let q = query.clone();
+        // Spawned so sources parse in parallel; a panic reads as no answer.
+        let id = s.id();
+        let label = s.label();
+        async move {
+            tokio::spawn(attempt(s, q, timeout)).await.unwrap_or_else(|_| Attempt {
+                id,
+                label,
+                results: Vec::new(),
+                ok: false,
+                timed_out: false,
+                error: Some("the source failed".into()),
+                http_code: Some("no response".into()),
+                report: None,
+                ms: 0,
+            })
+        }
+    }))
+    .await;
+
+    let mut outcomes = Vec::new();
+    let mut collected = Vec::new();
+    let mut any_ok = false;
+    for a in attempts {
+        any_ok |= a.ok;
+        outcomes.push((
+            a.id.clone(),
+            Outcome {
+                ok: a.ok,
+                count: a.results.len(),
+                error: a.error.clone(),
+                code: a.http_code.clone(),
+                read: a.report.map(|r| r.read),
+                skipped: a.report.map(|r| r.skipped),
+            },
+        ));
+        collected.extend(a.results);
+    }
+    let mut results = dedupe_results(collected);
+    default_order(&mut results);
+    // A link-only row's key is torlink's own: printed empty, after the merge.
+    for r in &mut results {
+        if r.info_hash.starts_with(LINK_KEY) {
+            r.info_hash.clear();
+        }
+    }
+    let category = group.map(|g| g.label().to_ascii_lowercase()).unwrap_or_else(|| "all".into());
+    let doc = SearchDocument { query, category, count: results.len(), sources: Outcomes(outcomes), results };
+    (doc, if any_ok { 0 } else { 1 })
 }
 
 /// `torlnk search` — print one JSON document (same shape as the TS version:
 /// merged/deduped results + per-source reports under "sources"). Returns the
 /// process exit code (1 only when no source answered).
 pub async fn run_search_cli(query: String, group: Option<SourceGroup>, timeout: Duration) -> anyhow::Result<i32> {
-    let _ = (query, group, timeout);
-    todo!("sources agent")
+    // On stderr, so stdout stays the one JSON document.
+    for problem in indexer_problems() {
+        eprintln!("torlnk: config.json: {problem}");
+    }
+    let (doc, code) = run_search(query, group, timeout).await;
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &doc)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_shape() {
+        let ids: Vec<String> = built_ins().iter().map(|s| s.id()).collect();
+        assert_eq!(ids, ["fitgirl", "yts", "tpb-movies", "eztv", "tpb-tv", "nyaa", "subsplease", "bittorrented"]);
+        let groups = registry_by_group();
+        let movies = groups.iter().find(|(g, _)| *g == Movies).unwrap();
+        assert_eq!(movies.1.iter().map(|s| s.id()).take(3).collect::<Vec<_>>(), ["yts", "tpb-movies", "bittorrented"]);
+        assert_eq!(secs_label(Duration::from_millis(45_000)), "45");
+        assert_eq!(secs_label(Duration::from_millis(2_500)), "2.5");
+    }
+
+    #[test]
+    fn document_shape() {
+        let doc = SearchDocument {
+            query: "q".into(),
+            category: "all".into(),
+            count: 0,
+            sources: Outcomes(vec![
+                ("yts".into(), Outcome { ok: true, count: 0, error: None, code: None, read: None, skipped: None }),
+                ("custom:x".into(), Outcome { ok: false, count: 0, error: Some("x".into()), code: Some("HTTP 503".into()), read: Some(2), skipped: Some(1) }),
+            ]),
+            results: vec![],
+        };
+        assert_eq!(
+            serde_json::to_string(&doc).unwrap(),
+            r#"{"query":"q","category":"all","count":0,"sources":{"yts":{"ok":true,"count":0,"error":null,"code":null},"custom:x":{"ok":false,"count":0,"error":"x","code":"HTTP 503","read":2,"skipped":1}},"results":[]}"#
+        );
+    }
+
+    /// Hits the network: `cargo test sources::tests::live -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live() {
+        for q in ["ubuntu", "", "one piece", "elden ring"] {
+            let mut rx = search_all(q.to_string(), None, Duration::from_secs(45));
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    SearchEvent::Done(r) => println!("{q:>12} | {:<14} {:<8} {:>4} rows {:>6}ms {}", r.id, r.code, r.count, r.ms, r.error.unwrap_or_default()),
+                    SearchEvent::Finished => break,
+                    SearchEvent::Results { .. } => {}
+                }
+            }
+        }
+    }
 }
