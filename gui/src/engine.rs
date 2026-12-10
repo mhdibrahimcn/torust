@@ -1,0 +1,533 @@
+//! Bridge to the torust core: starting the Queue, streaming its events as
+//! snapshots, and running `Effect`s as background tasks. Nothing here blocks
+//! the UI thread: engine calls are async tasks, disk work goes to
+//! `spawn_blocking`.
+use crate::prefs::Prefs;
+use crate::state::*;
+use iced::futures::{SinkExt, Stream};
+use iced::Task;
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use torust::engine::{AddOutcome, Queue, QueueOptions};
+use torust::types::*;
+
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The Queue plus the event receiver taken right after it started, so no
+/// Completed / Failed notice is lost before the subscription runs.
+#[derive(Clone)]
+pub struct QueueHandle(pub Queue, pub Arc<Mutex<Option<broadcast::Receiver<QueueEvent>>>>);
+
+impl QueueHandle {
+    pub fn new(q: Queue) -> Self {
+        let rx = q.subscribe();
+        Self(q, Arc::new(Mutex::new(Some(rx))))
+    }
+}
+
+impl std::fmt::Debug for QueueHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QueueHandle")
+    }
+}
+
+/// One Queue per process: the subscription identity is constant.
+impl Hash for QueueHandle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        "torust-queue".hash(state);
+    }
+}
+
+/// TORUST_MAX_DOWNLOADS overrides the saved value for this run only (it is
+/// never written back to gui.json).
+pub fn effective_max_downloads(saved: usize, env: usize) -> usize {
+    if env > 0 {
+        env
+    } else {
+        saved
+    }
+}
+
+pub fn start(prefs: &Prefs) -> Task<Message> {
+    let opts = QueueOptions {
+        max_downloads: effective_max_downloads(prefs.max_downloads, torust::engine::max_downloads_from_env()),
+        playlist: std::env::var("TORUST_NO_PLAYLIST").map(|v| v.is_empty()).unwrap_or(true),
+        network: NetworkOptions { interface: prefs.vpn_interface.clone(), ..Default::default() },
+        seed_time_ms: prefs.seed_time_ms,
+        delete_files_on_reap: false,
+        restore: true,
+    };
+    let trackers = prefs.trackers.clone();
+    Task::future(async move {
+        match Queue::start(opts).await {
+            Ok(q) => {
+                let h = QueueHandle::new(q);
+                h.0.set_trackers(trackers);
+                Message::EngineReady(h)
+            }
+            Err(e) => Message::EngineFailed(format!("{e:#}")),
+        }
+    })
+}
+
+/// `at` is taken before reading, so a snapshot whose `at` is later than an
+/// effect's completion is known to include that effect.
+pub fn snapshot(q: &Queue) -> Snapshot {
+    let at = Instant::now();
+    Snapshot { items: q.items(), seeds: q.seeds(), history: q.history(), net: q.network_status(), at }
+}
+
+/// Queue events -> snapshots. Bursts are coalesced (one snapshot per ~120ms)
+/// so a busy engine never floods the UI; the engine itself ticks every second.
+pub fn queue_events(h: &QueueHandle) -> impl Stream<Item = Message> + use<> {
+    let q = h.0.clone();
+    let early = h.1.lock().unwrap_or_else(|e| e.into_inner()).take();
+    iced::stream::channel(32, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
+        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+        let mut rx = early.unwrap_or_else(|| q.subscribe());
+        let first = snapshot(&q);
+        let mut prev = first.items.clone();
+        let _ = out.send(Message::Snapshot(Box::new(first))).await;
+        // ids already announced in this burst (so a lag diff does not repeat them)
+        let mut seen: Vec<String> = Vec::new();
+        let notice = |ev: QueueEvent, seen: &mut Vec<String>| match ev {
+            QueueEvent::Completed { id, name } => {
+                seen.push(id);
+                Some(Message::Notice(Notice::Completed { name }))
+            }
+            QueueEvent::Failed { id, name, error } => {
+                seen.push(id);
+                Some(Message::Notice(Notice::Failed { name, error }))
+            }
+            QueueEvent::Changed => None,
+        };
+        loop {
+            let mut lagged = false;
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Some(m) = notice(ev, &mut seen) {
+                        let _ = out.send(m).await;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => lagged = true,
+                Err(RecvError::Closed) => break,
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        if let Some(m) = notice(ev, &mut seen) {
+                            let _ = out.send(m).await;
+                        }
+                    }
+                    Err(TryRecvError::Lagged(_)) => lagged = true,
+                    Err(_) => break,
+                }
+            }
+            let snap = snapshot(&q);
+            if lagged {
+                // Dropped events: recover Completed / Failed from the status change.
+                for n in missed_notices(&prev, &snap, &seen) {
+                    let _ = out.send(Message::Notice(n)).await;
+                }
+            }
+            seen.clear();
+            prev = snap.items.clone();
+            if out.send(Message::Snapshot(Box::new(snap))).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Streaming search; dropping the task drops the receiver, which cancels
+/// every source still running.
+pub fn search(generation: u64, query: String, demo: bool) -> Task<Message> {
+    if demo {
+        let rows = crate::demo::search(&query);
+        return Task::batch([
+            Task::done(Message::Search(generation, SearchUpdate::Results(rows))),
+            Task::done(Message::Search(generation, SearchUpdate::Finished)),
+        ]);
+    }
+    let rx = torust::sources::search_all(query, None, SEARCH_TIMEOUT);
+    let stream = iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) });
+    Task::run(stream, move |e| {
+        let upd = match e {
+            torust::sources::SearchEvent::Results { results, .. } => SearchUpdate::Results(results),
+            torust::sources::SearchEvent::Done(r) => SearchUpdate::Done(r),
+            torust::sources::SearchEvent::Finished => SearchUpdate::Finished,
+        };
+        Message::Search(generation, upd)
+    })
+}
+
+fn outcome(name: String, o: AddOutcome) -> Message {
+    let result = match o {
+        AddOutcome::Added => AddResult::Added,
+        AddOutcome::Duplicate => AddResult::Duplicate,
+        AddOutcome::Invalid => AddResult::Invalid,
+    };
+    Message::Added { name, result }
+}
+
+fn loaded(info: torust::sources::torrent_file::TorrentFileInfo) -> LoadedTorrent {
+    let p = info.parsed;
+    LoadedTorrent {
+        name: p.name.clone().filter(|n| *n != p.info_hash).unwrap_or_default(),
+        info_hash: p.info_hash,
+        magnet: p.magnet,
+        bytes: info.bytes,
+        size: info.size_bytes,
+        private: info.private,
+    }
+}
+
+async fn add_loaded(q: Queue, t: LoadedTorrent, prefs: Prefs) -> Message {
+    let label = if t.name.is_empty() { t.info_hash.clone() } else { t.name.clone() };
+    let input = AddInput {
+        id: t.info_hash,
+        name: t.name,
+        magnet: t.magnet,
+        torrent_bytes: (!t.bytes.is_empty()).then_some(t.bytes),
+        source: None,
+        size_bytes: (t.size > 0).then_some(t.size),
+        seed_time_ms: prefs.seed_time_ms,
+        private: Some(t.private),
+    };
+    outcome(label, q.add(input, prefs.download_dir).await)
+}
+
+/// Bytes free / total on the volume holding `path` (nearest existing ancestor).
+#[cfg(unix)]
+pub fn disk_free(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let mut p = path.to_path_buf();
+    while !p.exists() {
+        p = p.parent()?.to_path_buf();
+    }
+    let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a valid NUL-terminated path and st a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let frsize = st.f_frsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    Some((st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize))
+}
+
+#[cfg(not(unix))]
+pub fn disk_free(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn open_path(p: PathBuf) {
+    let mut target = p;
+    while !target.exists() {
+        match target.parent() {
+            Some(parent) => target = parent.to_path_buf(),
+            None => return,
+        }
+    }
+    let _ = open::that_detached(target);
+}
+
+struct Lane {
+    next: u64,
+    done: tokio::sync::watch::Sender<u64>,
+}
+
+static LANES: LazyLock<Mutex<HashMap<String, Lane>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Per-torrent ordering for engine calls. The ticket is taken now (in update
+/// order); the future runs only after every earlier call for `key` finished,
+/// so Pause then Resume can never interleave inside the Queue.
+pub fn in_lane<T>(key: String, fut: impl Future<Output = T>) -> impl Future<Output = T> {
+    let (n, mut rx) = {
+        let mut m = LANES.lock().unwrap_or_else(|e| e.into_inner());
+        let lane = m.entry(key.clone()).or_insert_with(|| Lane { next: 0, done: tokio::sync::watch::channel(0).0 });
+        let n = lane.next;
+        lane.next += 1;
+        (n, lane.done.subscribe())
+    };
+    async move {
+        let _ = rx.wait_for(|d| *d >= n).await;
+        let _turn = Turn { key, n };
+        fut.await
+    }
+}
+
+/// Passes the lane on when the call ends (or is dropped mid-way).
+struct Turn {
+    key: String,
+    n: u64,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut m = LANES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = m.get_mut(&self.key) {
+            l.done.send_replace(self.n + 1);
+            if l.next == self.n + 1 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Saves run one at a time and a save older than the last one written is
+/// skipped, so parallel saves never race on the temp file or go back in time.
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
+
+pub fn save_in_order<E>(seq: u64, lock: &Mutex<u64>, write: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *last >= seq {
+        return Ok(());
+    }
+    write()?;
+    *last = seq;
+    Ok(())
+}
+
+/// Run one effect. `queue` is None while the engine starts, after it failed,
+/// or in demo mode.
+pub fn run(effect: Effect, queue: Option<Queue>, prefs: &Prefs, state: &EngineState) -> Task<Message> {
+    let prefs = prefs.clone();
+    let demo = *state == EngineState::Demo;
+    let failed = match state {
+        EngineState::Failed(e) => Some(e.clone()),
+        _ => None,
+    };
+    let engine = |f: fn(Queue, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>, id: String| match queue.clone() {
+        Some(q) => {
+            let key = id.clone();
+            Task::future(in_lane(key, async move {
+                f(q, id.clone()).await;
+                Message::EngineDone(id, Instant::now())
+            }))
+        }
+        None if failed.is_some() => not_ready(false, failed.as_deref()),
+        None => Task::none(),
+    };
+    match effect {
+        Effect::Pause(id) => engine(|q, id| Box::pin(async move { q.pause(&id).await }), id),
+        Effect::Resume(id) => engine(|q, id| Box::pin(async move { q.resume(&id).await }), id),
+        Effect::Retry(id) => engine(|q, id| Box::pin(async move { q.retry(&id).await }), id),
+        Effect::ToggleSeed(id) => engine(|q, id| Box::pin(async move { q.toggle_seeding(&id).await }), id),
+        Effect::StartSeed(id) => engine(|q, id| Box::pin(async move { q.start_seeding(&id).await }), id),
+        Effect::RemoveHistory(id) => engine(|q, id| Box::pin(async move { q.remove_history(&id) }), id),
+        Effect::ClearHistory => engine(|q, _| Box::pin(async move { q.clear_history() }), String::new()),
+        Effect::Remove { id, delete_files } => match queue {
+            Some(q) => Task::future(in_lane(id.clone(), async move {
+                q.remove(&id, delete_files).await;
+                Message::EngineDone(id, Instant::now())
+            })),
+            None if failed.is_some() => not_ready(false, failed.as_deref()),
+            None => Task::none(),
+        },
+        Effect::Search { generation, query } => search(generation, query, demo),
+        Effect::AddMagnet { magnet, source, size } => {
+            let Some(q) = queue else { return not_ready(demo, failed.as_deref()) };
+            let name = magnet.name.clone().filter(|n| *n != magnet.info_hash).unwrap_or_default();
+            let label = if name.is_empty() { magnet.info_hash.clone() } else { name.clone() };
+            let input = AddInput {
+                id: magnet.info_hash.clone(),
+                name,
+                magnet: magnet.magnet.clone(),
+                torrent_bytes: None,
+                source,
+                size_bytes: size,
+                seed_time_ms: prefs.seed_time_ms,
+                private: None,
+            };
+            Task::future(async move { outcome(label, q.add(input, prefs.download_dir).await) })
+        }
+        Effect::AddResult(r) => {
+            let Some(q) = queue else { return not_ready(demo, failed.as_deref()) };
+            Task::future(async move {
+                let name = r.name.clone();
+                if r.magnet.is_empty() {
+                    let Some(link) = r.link.clone() else {
+                        return Message::Added { name, result: AddResult::Invalid };
+                    };
+                    return match torust::sources::torrent_file::read_torrent_link(&link).await {
+                        Ok(info) => {
+                            let mut t = loaded(info);
+                            if t.name.is_empty() {
+                                t.name = name;
+                            }
+                            add_loaded(q, t, prefs).await
+                        }
+                        Err(e) => Message::Added { name, result: AddResult::Error(torust::sources::net::error_message(&e)) },
+                    };
+                }
+                let input = AddInput {
+                    id: if r.info_hash.starts_with(LINK_KEY) { String::new() } else { r.info_hash.clone() },
+                    name: r.name.clone(),
+                    magnet: r.magnet.clone(),
+                    torrent_bytes: None,
+                    source: Some(r.source.clone()),
+                    size_bytes: (r.size_bytes > 0).then_some(r.size_bytes),
+                    seed_time_ms: prefs.seed_time_ms,
+                    private: None,
+                };
+                outcome(name, q.add(input, prefs.download_dir).await)
+            })
+        }
+        Effect::AddTorrent(t) => {
+            let Some(q) = queue else { return not_ready(demo, failed.as_deref()) };
+            Task::future(add_loaded(q, t.0, prefs))
+        }
+        Effect::LoadTorrentFile(path) => Task::future(async move {
+            let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let res = tokio::task::spawn_blocking(move || torust::sources::torrent_file::magnet_from_torrent_file(&path)).await.ok().flatten();
+            Message::TorrentLoaded(res.map(loaded).ok_or_else(|| format!("Not a readable .torrent: {shown}")))
+        }),
+        Effect::LoadTorrentLink(url) => Task::future(async move {
+            match torust::sources::torrent_file::read_torrent_link(&url).await {
+                Ok(info) => Message::TorrentLoaded(Ok(loaded(info))),
+                Err(e) => Message::TorrentLoaded(Err(format!("Link failed: {}", torust::sources::net::error_message(&e)))),
+            }
+        }),
+        Effect::ReadClipboard => iced::clipboard::read().map(Message::Pasted),
+        Effect::WriteClipboard(s) => iced::clipboard::write(s),
+        Effect::OpenPath(p) => Task::future(async move {
+            let _ = tokio::task::spawn_blocking(move || open_path(p)).await;
+            Message::Noop
+        }),
+        Effect::PickTorrent => Task::future(async move {
+            let f = rfd::AsyncFileDialog::new().add_filter("Torrent", &["torrent"]).set_title("Add a .torrent").pick_file().await;
+            match f {
+                Some(h) => Message::FileDropped(h.path().to_path_buf()),
+                None => Message::Noop,
+            }
+        }),
+        Effect::PickDir => Task::future(async move {
+            let f = rfd::AsyncFileDialog::new().set_title("Download folder").pick_folder().await;
+            Message::DirPicked(f.map(|h| h.path().to_path_buf()))
+        }),
+        Effect::SavePrefs(p) => {
+            if demo {
+                return Task::none();
+            }
+            let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Task::future(async move {
+                let r = tokio::task::spawn_blocking(move || {
+                    save_in_order(seq, &SAVE_LOCK, || crate::prefs::save(&p)).map_err(|e| format!("{e:#}"))
+                })
+                .await;
+                Message::Saved(r.unwrap_or_else(|e| Err(e.to_string())))
+            })
+        }
+        Effect::SetTrackers(t) => {
+            if let Some(q) = queue {
+                q.set_trackers(t);
+            }
+            Task::none()
+        }
+        Effect::ApplyNetwork(iface) => match queue {
+            Some(q) => Task::future(async move {
+                let patch = NetworkOptions { interface: Some(iface.unwrap_or_default()), ..Default::default() };
+                Message::NetApplied(q.reconfigure_network(patch).await)
+            }),
+            None => Task::none(),
+        },
+        Effect::DismissLater(id) => Task::future(async move {
+            tokio::time::sleep(Duration::from_millis(TOAST_MS)).await;
+            Message::DismissToast(id)
+        }),
+        Effect::CheckDisk(p) => {
+            if demo {
+                return Task::none();
+            }
+            Task::future(async move { Message::DiskFree(tokio::task::spawn_blocking(move || disk_free(&p)).await.ok().flatten()) })
+        }
+    }
+}
+
+fn not_ready(demo: bool, failed: Option<&str>) -> Task<Message> {
+    Task::done(Message::Toast(not_ready_text(demo, failed), !demo))
+}
+
+pub fn not_ready_text(demo: bool, failed: Option<&str>) -> String {
+    match (demo, failed) {
+        (true, _) => "Demo mode: nothing is downloaded".into(),
+        (false, Some(e)) => format!("Download engine failed to start: {e}. Restart the app to try again"),
+        (false, None) => "The download engine is still starting, try again in a moment".into(),
+    }
+}
+
+/// Snapshot stream as a subscription (one per process).
+pub fn subscription(h: &QueueHandle) -> iced::Subscription<Message> {
+    iced::Subscription::run_with(h.clone(), queue_events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lane_runs_calls_for_one_id_in_order() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (l1, l2, l3) = (log.clone(), log.clone(), log.clone());
+        // Created in order Pause, Resume; polled in reverse.
+        let pause = in_lane("lane-test".into(), async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            l1.lock().unwrap().push("pause");
+        });
+        let resume = in_lane("lane-test".into(), async move { l2.lock().unwrap().push("resume") });
+        let other = in_lane("lane-other".into(), async move { l3.lock().unwrap().push("other") });
+        let r = tokio::spawn(resume);
+        let o = tokio::spawn(other);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let p = tokio::spawn(pause);
+        r.await.unwrap();
+        p.await.unwrap();
+        o.await.unwrap();
+        let log = log.lock().unwrap().clone();
+        // another id is not held back; the same id keeps creation order
+        assert_eq!(log, vec!["other", "pause", "resume"]);
+        assert!(!LANES.lock().unwrap().contains_key("lane-test"));
+    }
+
+    #[test]
+    fn saves_are_serialized_and_never_go_back() {
+        let lock = Mutex::new(0);
+        let mut written = Vec::new();
+        save_in_order::<()>(2, &lock, || {
+            written.push(2);
+            Ok(())
+        })
+        .unwrap();
+        // an older save finishing later is dropped
+        save_in_order::<()>(1, &lock, || {
+            written.push(1);
+            Ok(())
+        })
+        .unwrap();
+        save_in_order::<()>(3, &lock, || {
+            written.push(3);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written, vec![2, 3]);
+        // a failed write does not mark the sequence as written
+        assert!(save_in_order(4, &lock, || Err("disk full")).is_err());
+        assert_eq!(*lock.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn failed_engine_says_so() {
+        assert!(not_ready_text(false, Some("port in use")).contains("failed to start: port in use"));
+        assert!(not_ready_text(false, None).contains("still starting"));
+        assert!(not_ready_text(true, Some("x")).starts_with("Demo mode"));
+    }
+}

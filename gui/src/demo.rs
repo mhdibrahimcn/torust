@@ -1,0 +1,244 @@
+//! Fake data for `--demo` and the screenshot test. No network, no engine.
+use crate::prefs::Prefs;
+use crate::state::*;
+use std::collections::VecDeque;
+use std::time::Instant;
+use torust::types::*;
+use torust::util::format::{now_unix_ms, now_unix_secs};
+
+const MB: u64 = 1024 * 1024;
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+fn gb(x: f64) -> u64 {
+    (x * GB) as u64
+}
+
+fn hash(seed: u32) -> String {
+    let mut out = String::new();
+    let mut v = seed.wrapping_mul(2654435761);
+    for _ in 0..40 {
+        v ^= v << 13;
+        v ^= v >> 17;
+        v ^= v << 5;
+        out.push(char::from_digit(v % 16, 16).unwrap());
+    }
+    out
+}
+
+fn magnet(h: &str, name: &str) -> String {
+    torust::sources::magnet::build_magnet(h, Some(name), &[])
+}
+
+pub fn sources() -> Vec<SourceInfo> {
+    torust::sources::built_ins()
+        .into_iter()
+        .map(|s| SourceInfo { id: s.id(), label: s.label(), groups: s.groups().to_vec() })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item(n: u32, name: &str, src: &str, st: DownloadStatus, p: f64, total: u64, speed: u64, peers: u32, mins_ago: i64) -> QueueItem {
+    let id = hash(n);
+    let downloaded = (total as f64 * p) as u64;
+    let eta = (st == DownloadStatus::Downloading && speed > 0).then(|| (total - downloaded) / speed);
+    QueueItem {
+        magnet: magnet(&id, name),
+        id,
+        name: name.into(),
+        source: Some(src.into()),
+        dir: torust::config::default_download_dir().to_string_lossy().into_owned(),
+        status: st,
+        progress: p,
+        total_bytes: total,
+        downloaded_bytes: downloaded,
+        speed,
+        peers,
+        eta,
+        files: Some(if name.contains("Bunny") { 3 } else { 1 }),
+        error: None,
+        added_at: now_unix_ms() - mins_ago * 60_000,
+        seed_time_ms: None,
+        private: None,
+        tracker_error: None,
+    }
+}
+
+fn seed(n: u32, name: &str, src: &str, st: SeedStatus, size: u64, up: u64, uploaded: u64, peers: u32) -> SeedItem {
+    let id = hash(n);
+    SeedItem {
+        magnet: magnet(&id, name),
+        id,
+        name: name.into(),
+        source: Some(src.into()),
+        dir: torust::config::default_download_dir().to_string_lossy().into_owned(),
+        size_bytes: size,
+        status: st,
+        upload_speed: up,
+        uploaded,
+        peers,
+        tracker_error: None,
+    }
+}
+
+fn hist(n: u32, name: &str, src: &str, size: u64, mins_ago: i64) -> HistoryItem {
+    let id = hash(n);
+    HistoryItem {
+        magnet: magnet(&id, name),
+        id,
+        name: name.into(),
+        source: Some(src.into()),
+        dir: torust::config::default_download_dir().to_string_lossy().into_owned(),
+        size_bytes: size,
+        files: Some(1),
+        completed_at: now_unix_ms() - mins_ago * 60_000,
+        seed_time_ms: None,
+        private: None,
+    }
+}
+
+fn result(n: u32, name: &str, src: &str, size: f64, seeders: u32, leechers: u32, days: i64) -> TorrentResult {
+    let h = hash(n);
+    TorrentResult {
+        magnet: magnet(&h, name),
+        info_hash: h,
+        name: name.into(),
+        size_bytes: if size < 1.0 { (size * 1024.0 * MB as f64) as u64 } else { gb(size) },
+        seeders,
+        leechers,
+        source: src.into(),
+        added: Some(now_unix_secs() - days * 86_400),
+        ..Default::default()
+    }
+}
+
+/// Every demo search result (the demo "search" filters these by query).
+pub fn results() -> Vec<TorrentResult> {
+    let mut v = vec![
+        result(101, "ubuntu-26.04-desktop-amd64.iso", "tpb-movies", 5.91, 1204, 88, 2),
+        result(102, "ubuntu-26.04-live-server-amd64.iso", "nyaa", 2.14, 311, 12, 2),
+        result(103, "ubuntu-24.04.3-desktop-amd64.iso", "tpb-movies", 6.10, 896, 40, 120),
+        result(104, "kubuntu-26.04-desktop-amd64.iso", "tpb-movies", 4.30, 140, 9, 2),
+        result(105, "Free as in Freedom: The Ubuntu Story (2009) 1080p", "yts", 1.21, 46, 7, 400),
+        result(106, "Ubuntu 26.04 LTS Desktop arm64", "tpb-movies", 5.42, 42, 3, 3),
+        result(107, "Linux Weekly S03E12 Ubuntu 26.04 Review 720p", "eztv", 0.40, 22, 5, 6),
+        result(108, "ubuntustudio-26.04-dvd-amd64.iso", "nyaa", 4.82, 18, 2, 6),
+        result(109, "ubuntu-18.04-desktop-amd64.iso", "tpb-movies", 1.95, 0, 1, 2600),
+        result(110, "Big Buck Bunny (2008) 2160p 60fps", "yts", 4.23, 512, 31, 900),
+        result(111, "Sintel (2010) 1080p", "yts", 1.12, 288, 14, 1200),
+        result(112, "Tears of Steel (2012) 4K", "tpb-movies", 6.70, 97, 11, 1500),
+        result(113, "fedora-workstation-43-x86_64.iso", "tpb-movies", 2.31, 640, 22, 30),
+        result(114, "debian-13.2.0-amd64-DVD-1.iso", "tpb-movies", 3.98, 233, 8, 20),
+    ];
+    // the same Ubuntu ISO also listed on two more sources (merged by dedupe)
+    let mut dup = v[0].clone();
+    dup.source = "nyaa".into();
+    dup.seeders = 640;
+    v.push(dup);
+    let mut dup = v[0].clone();
+    dup.source = "bittorrented".into();
+    dup.seeders = 210;
+    v.push(dup);
+    v
+}
+
+fn wave(n: usize, base: f32, amp: f32, seed: f32, end: f32) -> VecDeque<f32> {
+    (0..n)
+        .map(|i| {
+            let x = i as f32;
+            let v = base + amp * ((x / 23.0 + seed).sin() * 0.6 + (x / 7.3 + seed * 2.0).sin() * 0.3 + (x / 3.1).cos() * 0.1);
+            if i == n - 1 { end } else { v.max(0.0) }
+        })
+        .collect()
+}
+
+pub fn state() -> State {
+    let prefs = Prefs {
+        recent: vec!["fedora 43".into(), "sintel".into(), "debian dvd".into(), "public domain noir".into()],
+        vpn_interface: Some("wg0".into()),
+        ..Prefs::default()
+    };
+    let mut s = State::new(prefs, sources(), EngineState::Demo);
+    let items = vec![
+        item(1, "ubuntu-26.04-desktop-amd64.iso", "tpb-movies", DownloadStatus::Downloading, 0.64, gb(5.91), 18 * MB, 38, 4),
+        item(2, "Big Buck Bunny (2008) 2160p 60fps", "yts", DownloadStatus::Downloading, 0.87, gb(4.23), 4 * MB + 100 * 1024, 21, 9),
+        item(3, "debian-13.2.0-amd64-DVD-1.iso", "tpb-movies", DownloadStatus::Queued, 0.0, gb(3.98), 0, 0, 12),
+        item(4, "Night of the Living Dead (1968) 1080p", "yts", DownloadStatus::Paused, 0.31, gb(1.67), 0, 0, 20),
+        {
+            let mut f = item(5, "archlinux-2026.12.01-x86_64.iso", "tpb-movies", DownloadStatus::Failed, 0.41, gb(1.38), 0, 0, 40);
+            f.error = Some("Disk full: 410 MB short on Media".into());
+            f
+        },
+    ];
+    let seeds = vec![
+        seed(20, "Sintel (2010) 1080p", "yts", SeedStatus::Seeding, gb(1.12), 1100 * 1024, gb(1.59), 9),
+        seed(21, "Fedora-Workstation-Live-x86_64-43.iso", "tpb-movies", SeedStatus::Seeding, gb(2.31), 820 * 1024, gb(2.03), 14),
+        seed(22, "Tears of Steel (2012) 4K", "tpb-movies", SeedStatus::Paused, gb(6.70), 0, gb(3.1), 0),
+    ];
+    let history = vec![
+        hist(20, "Sintel (2010) 1080p", "yts", gb(1.12), 12),
+        hist(21, "Fedora-Workstation-Live-x86_64-43.iso", "tpb-movies", gb(2.31), 64),
+        hist(22, "Tears of Steel (2012) 4K", "tpb-movies", gb(6.70), 60 * 26),
+        hist(23, "Elephants Dream (2006) 1080p", "yts", gb(0.81), 60 * 50),
+        hist(24, "linuxmint-22.2-cinnamon-64bit.iso", "tpb-movies", gb(2.89), 60 * 24 * 6),
+    ];
+    s.apply_snapshot(Snapshot {
+        items,
+        seeds,
+        history,
+        net: NetworkStatus {
+            interface: Some("wg0".into()),
+            address: Some("10.64.0.2".into()),
+            online: true,
+            listen_port: Some(6881),
+            dht_port: Some(6881),
+            incoming_peers: 0,
+        },
+        at: Instant::now(),
+    });
+    let ubuntu = s.items[0].id.clone();
+    let bunny = s.items[1].id.clone();
+    s.samples.insert(ubuntu.clone(), wave(600, 14.5 * MB as f32, 4.0 * MB as f32, 0.3, 18.0 * MB as f32));
+    s.samples.insert(bunny, wave(600, 3.6 * MB as f32, 1.2 * MB as f32, 1.7, 4.1 * MB as f32));
+    s.selected = Some(ubuntu);
+    s.disk = Some((gb(218.0), gb(500.0)));
+
+    // a finished "ubuntu" search with two rows picked for batch download
+    s.query = "ubuntu".into();
+    s.searched = Some("ubuntu".into());
+    s.generation = 1;
+    let all = results();
+    let ubuntu_rows: Vec<TorrentResult> = all.into_iter().filter(|r| r.name.to_lowercase().contains("ubuntu")).collect();
+    s.update(Message::Search(1, SearchUpdate::Results(ubuntu_rows)));
+    s.sources = vec![
+        SourceState { id: "tpb-movies".into(), label: "TPB".into(), status: SourceStatus::Ok(14) },
+        SourceState { id: "nyaa".into(), label: "Nyaa".into(), status: SourceStatus::Ok(3) },
+        SourceState { id: "yts".into(), label: "YTS".into(), status: SourceStatus::Ok(2) },
+        SourceState { id: "eztv".into(), label: "EZTV".into(), status: SourceStatus::Ok(1) },
+        SourceState { id: "fitgirl".into(), label: "FitGirl".into(), status: SourceStatus::Offline("HTTP 503".into()) },
+    ];
+    let first: Vec<String> = s.visible_results().iter().take(2).map(|r| r.info_hash.clone()).collect();
+    for k in first {
+        s.update(Message::ToggleMark(k));
+    }
+    s
+}
+
+/// The demo's answer to a search: rows whose name contains every word.
+pub fn search(query: &str) -> Vec<TorrentResult> {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+    results().into_iter().filter(|r| words.iter().all(|w| r.name.to_lowercase().contains(w))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn demo_state_is_consistent() {
+        let s = super::state();
+        assert_eq!(s.items.len(), 5);
+        assert_eq!(s.items[0].progress, 0.64);
+        assert_eq!(s.marked.len(), 2);
+        assert!(s.selected_item().is_some());
+        assert_eq!(s.also.values().copied().max(), Some(2));
+        assert_eq!(super::search("sintel").len(), 1);
+    }
+}
