@@ -98,6 +98,22 @@ fn ell<'a>(s: String, size: f32, color: Color, font: Font) -> El<'a> {
     .into()
 }
 
+/// Rough width of one line of Inter (digits and capitals run wider than
+/// `ell`'s average, so this leans high: better to fall back early than clip).
+fn est_w(s: &str, size: f32) -> f32 {
+    s.chars().count() as f32 * size * 0.58
+}
+
+/// A row that needs about `need` px: shown whole when it fits, otherwise
+/// `narrow` (usually one `ell` line) so nothing is cut mid-word.
+fn adapt<'a>(need: f32, h: f32, full: impl Fn() -> El<'a> + 'a, narrow: impl Fn() -> El<'a> + 'a) -> El<'a> {
+    container(responsive(move |avail| if avail.width >= need { full() } else { narrow() }))
+        .width(FILL)
+        .height(h)
+        .clip(true)
+        .into()
+}
+
 /// Clip an element to the space it is given (no overflow into neighbours).
 fn fit<'a>(e: impl Into<El<'a>>) -> El<'a> {
     container(e).width(FILL).clip(true).into()
@@ -770,15 +786,34 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
             meta = meta.push(ell(format!("{}  ·  Paused{src}", of_size(it.downloaded_bytes, it.total_bytes)), 12.5, TEXT2, INTER));
         }
         _ => {
-            meta = meta
-                .push(one_line(if it.total_bytes > 0 { of_size(it.downloaded_bytes, it.total_bytes) } else { "Fetching metadata…".into() }, 12.5, TEXT2, INTER))
-                .push(dot())
-                .push(health_bars(it.peers))
-                .push(one_line(format!("{} peers", it.peers), 12.5, TEXT2, INTER));
+            let done = if it.total_bytes > 0 { of_size(it.downloaded_bytes, it.total_bytes) } else { "Fetching metadata…".into() };
+            let peers = format!("{} peers", it.peers);
+            let src = source.filter(|_| it.status == DownloadStatus::Downloading || it.status == DownloadStatus::Completed);
+            // text + dot + bars (14) + text [+ dot + source], 8 px between each
+            let mut need = est_w(&done, 12.5) + est_w(&peers, 12.5) + 3.0 + 14.0 + 3.0 * 8.0;
+            if let Some(x) = &src {
+                need += 3.0 + est_w(x, 12.5) + 2.0 * 8.0;
+            }
+            let compact = [Some(done.clone()), Some(peers.clone()), src.clone()].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+            meta = meta.push(adapt(
+                need,
+                18.0,
+                move || {
+                    let mut r = Row::new()
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(one_line(done.clone(), 12.5, TEXT2, INTER))
+                        .push(dot())
+                        .push(health_bars(it.peers))
+                        .push(one_line(peers.clone(), 12.5, TEXT2, INTER));
+                    if let Some(x) = &src {
+                        r = r.push(dot()).push(one_line(x.clone(), 12.5, TEXT2, INTER));
+                    }
+                    r.into()
+                },
+                move || ell(compact.clone(), 12.5, TEXT2, INTER),
+            ));
         }
-    }
-    if let Some(src) = source.filter(|_| it.status == DownloadStatus::Downloading || it.status == DownloadStatus::Completed) {
-        meta = meta.push(dot()).push(one_line(src, 12.5, TEXT2, INTER));
     }
     let meta = fit(meta);
 
@@ -1214,7 +1249,8 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
     } else {
         space().into()
     };
-    let meta = row![chips, hfill(), count].spacing(8).align_y(Alignment::Center);
+    // chips wrap onto a second line rather than push the count off the edge
+    let meta = row![container(chips.wrap().vertical_spacing(6.0)).width(FILL), count].spacing(12).align_y(Alignment::Center);
 
     let table: El<'_> = if s.searched.is_none() {
         let action: El<'_> = if s.prefs.recent.is_empty() {
@@ -1340,8 +1376,6 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>) -> El<'a> {
         let marked = s.is_marked(&r.info_hash);
         let reports = !matches!(r.source.as_str(), "fitgirl" | "subsplease");
         let dead = reports && r.seeders == 0;
-        // iced has no text-overflow: shorten to the room the name gets
-        let budget = if dead { 10 } else { 22 };
         let (rest, hit) = if dead { (TEXT3, TEXT2) } else { (TEXT2, TEXT) };
         let mut name = Row::new()
             .spacing(10)
@@ -1351,7 +1385,18 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>) -> El<'a> {
                     .padding([2, 8])
                     .style(theme::outline_chip(TAN, RAISED)),
             )
-            .push(fit(highlight(&clip(&r.name, budget), &query, rest, hit)));
+            .push({
+                // iced has no text-overflow: shorten to the width the name
+                // really gets (semibold hits run wider, hence 0.56 em)
+                let (nm, q) = (r.name.clone(), query.clone());
+                container(responsive(move |avail| {
+                    let max = ((avail.width / (13.5 * 0.56)).floor() as usize).max(4);
+                    highlight(&clip(&nm, max), &q, rest, hit)
+                }))
+                .width(FILL)
+                .height(19)
+                .clip(true)
+            });
         if dead {
             name = name.push(chip("No seeders", RED_TEXT, None));
         }

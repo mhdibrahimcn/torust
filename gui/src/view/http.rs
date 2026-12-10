@@ -72,13 +72,28 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
             meta = meta.push(tag(src, from_browser(it))).push(one_line(size(it.total.unwrap_or(it.downloaded)), 12.5, TEXT2, INTER));
         }
         HttpStatus::Running => {
-            // The tag leads so a narrow card clips numbers, not the source.
-            meta = meta
-                .push(tag(src, from_browser(it)))
-                .push(one_line(done_text(it), 12.5, TEXT2, INTER))
-                .push(dot())
-                .push(icon_w(Icon::Link, 13.0, TEXT2, 2.0))
-                .push(one_line(format!("{} conn", it.connections), 12.5, TEXT2, INTER));
+            // The tag leads and always stays; the numbers after it fold into
+            // one "…" line when the card is too narrow for all of them.
+            let done = done_text(it);
+            let conn = format!("{} conn", it.connections);
+            let need = est_w(&done, 12.5) + 3.0 + 13.0 + est_w(&conn, 12.5) + 3.0 * 8.0;
+            let compact = format!("{done}  ·  {conn}");
+            meta = meta.push(tag(src, from_browser(it))).push(adapt(
+                need,
+                18.0,
+                move || {
+                    row![
+                        one_line(done.clone(), 12.5, TEXT2, INTER),
+                        dot(),
+                        icon_w(Icon::Link, 13.0, TEXT2, 2.0),
+                        one_line(conn.clone(), 12.5, TEXT2, INTER)
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                },
+                move || ell(compact.clone(), 12.5, TEXT2, INTER),
+            ));
         }
     }
     let meta = fit(meta);
