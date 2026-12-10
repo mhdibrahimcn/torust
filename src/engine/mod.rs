@@ -2,8 +2,60 @@
 //!
 //! Contract used by ui/ and daemon/ (keep these signatures). `Queue` is cheap
 //! to clone (Arc inside) and every method is safe from any task.
+//!
+//! Ports download/{queue,engine,persist,history,playlist,create,delete-data,
+//! reconcile,bootguard,network}.ts and daemon/seed-reaper.ts.
+//!
+//! One librqbit `Session` serves every torrent across its life (download ->
+//! seed -> missing). Magnets are resolved with a `list_only` add first, so the
+//! .torrent is cached in `torrents_dir()` before any data is written and the
+//! real add always starts from metadata (correct output folder, private flag
+//! known, fast re-seed). Session persistence + fastresume live in
+//! `session_dir()` so restarts skip the full re-hash.
+//!
+//! librqbit gaps (documented, not worked around): tracker refusals are only
+//! logged by librqbit (no `tracker_error`), incoming-vs-outgoing peer counts
+//! are not exposed (`incoming_peers` = 0), private torrents use only their
+//! first tracker (librqbit limitation), and the HTTP search client's bind
+//! address (`util::http::set_bind_address`) is fixed at first start.
+pub mod meta;
+pub mod net;
+pub mod persist;
+pub mod playlist;
+pub mod reaper;
+pub mod reconcile;
+#[cfg(test)]
+mod tests;
+
 use crate::types::*;
-use std::path::PathBuf;
+use anyhow::Context;
+use librqbit::api::TorrentIdOrHash;
+use librqbit::dht::DhtPersistenceConfig;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, DhtSessionConfig, ListenerMode,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStats,
+    TorrentStatsState,
+};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub use persist::StateDirs;
+
+const POLL: Duration = Duration::from_secs(1);
+const HISTORY_MAX: usize = persist::HISTORY_CAP;
+/// Consecutive stray polls before a seed is flagged missing.
+const STRAY_TICKS: u32 = 2;
+/// Grace after a seed's on-disk check ends before stray detection applies.
+const SEED_GRACE: Duration = Duration::from_secs(10);
+const REAP_EVERY_TICKS: u64 = reaper::CHECK_MS / 1000;
+const GUARD_EVERY_TICKS: u64 = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct QueueOptions {
@@ -19,9 +71,42 @@ pub struct QueueOptions {
     pub restore: bool,
 }
 
+/// TORLINK_MAX_DOWNLOADS (0 / bad = unlimited).
+pub fn max_downloads_from_env() -> usize {
+    std::env::var("TORLINK_MAX_DOWNLOADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0)
+}
+
+/// librqbit knobs. Defaults are tuned for throughput.
+#[derive(Debug, Clone)]
+pub struct EngineTuning {
+    pub dht: bool,
+    /// Local service discovery (multicast).
+    pub lsd: bool,
+    /// UPnP port forwarding (skipped while bound to an interface).
+    pub upnp: bool,
+    /// uTP besides TCP (TORLINK_NO_UTP disables).
+    pub utp: bool,
+    /// Max connected peers per torrent.
+    pub peer_limit: usize,
+}
+
+impl Default for EngineTuning {
+    fn default() -> Self {
+        Self { dht: true, lsd: true, upnp: true, utp: std::env::var_os("TORLINK_NO_UTP").is_none(), peer_limit: 200 }
+    }
+}
+
+/// Extra start knobs (tests, several queues in one process).
+#[derive(Debug, Clone, Default)]
+pub struct StartConfig {
+    /// None = the config::paths() layout.
+    pub dirs: Option<StateDirs>,
+    pub tuning: EngineTuning,
+}
+
 #[derive(Clone)]
 pub struct Queue {
-    _p: (),
+    inner: Arc<Inner>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,38 +116,1475 @@ pub enum AddOutcome {
     Invalid,
 }
 
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct State {
+    items: HashMap<String, QueueItem>,
+    history: Vec<HistoryItem>,
+    seeds: Vec<SeedItem>,
+    handles: HashMap<String, Arc<ManagedTorrent>>,
+    tasks: HashMap<String, JoinHandle<()>>,
+    gens: HashMap<String, u64>,
+    stray_hits: HashMap<String, u32>,
+    /// None while a (re)started seed is still checking its files.
+    seed_started: HashMap<String, Option<Instant>>,
+    files: HashMap<String, Vec<String>>,
+    no_playlist: HashSet<String>,
+    trackers: Vec<String>,
+}
+
+impl State {
+    fn active_count(&self) -> usize {
+        self.items.values().filter(|i| i.status == DownloadStatus::Downloading).count()
+    }
+    fn has_slot(&self, max: usize) -> bool {
+        max == 0 || self.active_count() < max
+    }
+    fn seed(&self, id: &str) -> Option<&SeedItem> {
+        self.seeds.iter().find(|s| s.id == id)
+    }
+    fn seed_mut(&mut self, id: &str) -> Option<&mut SeedItem> {
+        self.seeds.iter_mut().find(|s| s.id == id)
+    }
+    fn hist(&self, id: &str) -> Option<&HistoryItem> {
+        self.history.iter().find(|h| h.id == id)
+    }
+    fn wanted(&self, id: &str) -> bool {
+        self.items.get(id).is_some_and(|i| i.status == DownloadStatus::Downloading)
+            || self.seed(id).is_some_and(|s| s.status == SeedStatus::Seeding)
+    }
+    fn tracked(&self, id: &str) -> bool {
+        self.items.contains_key(id) || self.seed(id).is_some()
+    }
+    fn gen(&self, id: &str) -> u64 {
+        self.gens.get(id).copied().unwrap_or(0)
+    }
+    fn bump(&mut self, id: &str) -> u64 {
+        let g = self.gens.entry(id.to_string()).or_insert(0);
+        *g += 1;
+        *g
+    }
+    /// Stop tracking the live torrent (abort a pending attach).
+    fn take_handle(&mut self, id: &str) -> Option<Arc<ManagedTorrent>> {
+        self.bump(id);
+        if let Some(t) = self.tasks.remove(id) {
+            t.abort();
+        }
+        self.handles.remove(id)
+    }
+    fn sorted_items(&self) -> Vec<QueueItem> {
+        let mut v: Vec<QueueItem> = self.items.values().cloned().collect();
+        v.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.id.cmp(&b.id)));
+        v
+    }
+    fn seed_records(&self) -> Vec<persist::SeedRecord> {
+        self.seeds
+            .iter()
+            .map(|s| persist::SeedRecord {
+                id: s.id.clone(),
+                status: if s.status == SeedStatus::Seeding {
+                    persist::PersistedSeedStatus::Seeding
+                } else {
+                    persist::PersistedSeedStatus::Paused
+                },
+            })
+            .collect()
+    }
+    fn zero_live_stats(&mut self) {
+        for it in self.items.values_mut() {
+            if it.status == DownloadStatus::Downloading {
+                it.speed = 0;
+                it.peers = 0;
+                it.eta = None;
+            }
+            it.tracker_error = None;
+        }
+        for sd in &mut self.seeds {
+            if sd.status == SeedStatus::Seeding {
+                sd.upload_speed = 0;
+                sd.peers = 0;
+            }
+            sd.tracker_error = None;
+        }
+    }
+    fn record_history(&mut self, it: &QueueItem) {
+        let rec = HistoryItem {
+            id: it.id.clone(),
+            name: it.name.clone(),
+            source: it.source.clone(),
+            magnet: it.magnet.clone(),
+            dir: it.dir.clone(),
+            size_bytes: it.total_bytes,
+            files: it.files,
+            completed_at: crate::util::format::now_unix_ms(),
+            seed_time_ms: it.seed_time_ms,
+            private: it.private.filter(|p| *p),
+        };
+        self.history.retain(|h| h.id != it.id);
+        self.history.insert(0, rec);
+        self.history.truncate(HISTORY_MAX);
+    }
+    fn seed_from_history(h: &HistoryItem, status: SeedStatus) -> SeedItem {
+        SeedItem {
+            id: h.id.clone(),
+            name: h.name.clone(),
+            source: h.source.clone(),
+            magnet: h.magnet.clone(),
+            dir: h.dir.clone(),
+            size_bytes: h.size_bytes,
+            status,
+            upload_speed: 0,
+            uploaded: 0,
+            peers: 0,
+            tracker_error: None,
+        }
+    }
+    fn upsert_seed(&mut self, seed: SeedItem) {
+        match self.seed_mut(&seed.id) {
+            Some(s) => *s = seed,
+            None => self.seeds.push(seed),
+        }
+    }
+    fn drop_seed(&mut self, id: &str) -> bool {
+        let before = self.seeds.len();
+        self.seeds.retain(|s| s.id != id);
+        self.stray_hits.remove(id);
+        self.seed_started.remove(id);
+        before != self.seeds.len()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct NetState {
+    opts: NetworkOptions,
+    bound: Option<net::BoundAddress>,
+    online: bool,
+}
+
+struct Inner {
+    opts: QueueOptions,
+    dirs: StateDirs,
+    tuning: EngineTuning,
+    lib_persistence: bool,
+    tx: broadcast::Sender<QueueEvent>,
+    st: Mutex<State>,
+    session: Mutex<Option<Arc<Session>>>,
+    net: Mutex<NetState>,
+    rebuild: tokio::sync::Mutex<()>,
+    cancel: CancellationToken,
+    write_lock: Mutex<()>,
+}
+
+struct Spec {
+    magnet: String,
+    dir: PathBuf,
+    private: bool,
+    extra: Vec<String>,
+}
+
+fn spec_for(s: &State, id: &str) -> Option<Spec> {
+    if let Some(it) = s.items.get(id) {
+        if it.status != DownloadStatus::Downloading {
+            return None;
+        }
+        return Some(Spec {
+            magnet: it.magnet.clone(),
+            dir: PathBuf::from(&it.dir),
+            private: it.private == Some(true),
+            extra: s.trackers.clone(),
+        });
+    }
+    let sd = s.seed(id).filter(|s| s.status == SeedStatus::Seeding)?;
+    Some(Spec {
+        magnet: sd.magnet.clone(),
+        dir: PathBuf::from(&sd.dir),
+        private: s.hist(id).and_then(|h| h.private) == Some(true),
+        extra: s.trackers.clone(),
+    })
+}
+
+fn hash_of(id: &str) -> Option<TorrentIdOrHash> {
+    meta::id20(id).map(TorrentIdOrHash::Hash)
+}
+
+impl Inner {
+    fn emit(&self, ev: QueueEvent) {
+        let _ = self.tx.send(ev);
+    }
+    fn changed(&self) {
+        self.emit(QueueEvent::Changed);
+    }
+    fn session(&self) -> Option<Arc<Session>> {
+        self.session.lock().clone()
+    }
+
+    fn persist(&self) {
+        let (items, history, seeds) = {
+            let s = self.st.lock();
+            (s.sorted_items(), s.history.clone(), s.seed_records())
+        };
+        let _w = self.write_lock.lock();
+        if let Err(e) = persist::save_queue(&self.dirs.queue_file, &items) {
+            tracing::warn!("saving queue: {e:#}");
+        }
+        let _ = persist::save_history(&self.dirs.history_file, &history);
+        let _ = persist::save_seeds(&self.dirs.seeds_file, &seeds);
+    }
+
+    fn spawn_attach(self: &Arc<Self>, s: &mut State, id: &str) {
+        let gen = s.bump(id);
+        if let Some(t) = s.tasks.remove(id) {
+            t.abort();
+        }
+        let me = self.clone();
+        let idc = id.to_string();
+        let t = tokio::spawn(async move { me.attach(idc, gen).await });
+        s.tasks.insert(id.to_string(), t);
+    }
+
+    /// Pause (or with `forget`, drop from the session; files stay) a torrent.
+    async fn release(&self, id: &str, handle: Option<Arc<ManagedTorrent>>, forget: bool) {
+        let Some(sess) = self.session() else { return };
+        let Some(key) = hash_of(id) else { return };
+        let Some(h) = handle.or_else(|| sess.get(key)) else { return };
+        if !forget {
+            if h.is_paused() || sess.pause(&h).await.is_ok() {
+                return;
+            }
+        }
+        if let Some(key) = hash_of(id) {
+            let _ = sess.delete(key, false).await;
+        }
+    }
+
+    fn spawn_release(self: &Arc<Self>, id: String, handle: Option<Arc<ManagedTorrent>>, forget: bool) {
+        let me = self.clone();
+        tokio::spawn(async move { me.release(&id, handle, forget).await });
+    }
+
+    async fn attach(self: Arc<Self>, id: String, gen: u64) {
+        let res = self.attach_inner(&id, gen).await;
+        {
+            let mut s = self.st.lock();
+            if s.gen(&id) == gen {
+                s.tasks.remove(&id);
+            }
+        }
+        if let Err(e) = res {
+            self.attach_failed(&id, gen, format!("{e:#}"));
+        }
+    }
+
+    async fn attach_inner(self: &Arc<Self>, id: &str, gen: u64) -> anyhow::Result<()> {
+        let Some(sess) = self.session() else { return Ok(()) };
+        let Some(spec) = spec_for(&self.st.lock(), id) else { return Ok(()) };
+        let key = || hash_of(id).context("invalid info hash");
+
+        // Already in the session (restored by librqbit persistence, or paused).
+        if let Some(h) = sess.get(key()?) {
+            let info = h.with_metadata(|m| meta::parse_torrent(&m.torrent_bytes)).ok().flatten();
+            let want = info.as_ref().map(|i| meta::output_folder(&spec.dir, i.name.as_deref(), i.multi_file, id));
+            if want.as_deref().is_none_or(|w| w == h.output_folder()) {
+                if !self.dirs.torrent_meta(id).exists() {
+                    let _ = h.with_metadata(|m| persist::save_torrent_meta(&self.dirs, id, &m.torrent_bytes));
+                }
+                if let Some(i) = &info {
+                    self.learned(id, i);
+                }
+                let errored = matches!(h.stats().state, TorrentStatsState::Error);
+                if h.is_paused() || errored {
+                    sess.unpause(&h).await?;
+                }
+                self.attached(id, gen, h, info);
+                return Ok(());
+            }
+            // Re-added to another folder: start over there.
+            let _ = sess.delete(key()?, false).await;
+        }
+
+        let stored = std::fs::read(self.dirs.torrent_meta(id))
+            .ok()
+            .filter(|b| meta::parse_torrent(b).is_some_and(|i| i.info_hash == id));
+        let mut seen: Vec<SocketAddr> = Vec::new();
+        let bytes = match stored {
+            Some(b) => b,
+            None => {
+                let mut magnet =
+                    if spec.magnet.is_empty() { meta::build_magnet(id, None, &[]) } else { spec.magnet.clone() };
+                if !spec.private {
+                    magnet = meta::append_trackers(&magnet, &spec.extra);
+                }
+                let peers = meta::magnet_peers(&magnet);
+                let resp = sess
+                    .add_torrent(
+                        AddTorrent::from_url(magnet),
+                        Some(AddTorrentOptions {
+                            list_only: true,
+                            initial_peers: (!peers.is_empty()).then_some(peers),
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                let AddTorrentResponse::ListOnly(r) = resp else { anyhow::bail!("unexpected add response") };
+                seen = r.seen_peers;
+                let b = r.torrent_bytes.to_vec();
+                persist::save_torrent_meta(&self.dirs, id, &b);
+                b
+            }
+        };
+        let info = meta::parse_torrent(&bytes).context("invalid torrent metadata")?;
+        self.learned(id, &info);
+        let private = spec.private || info.private;
+        // BEP 27: a private torrent is announced to its own trackers only.
+        let mut trackers: Vec<String> = Vec::new();
+        if !private {
+            for t in meta::magnet_trackers(&spec.magnet).into_iter().chain(spec.extra.iter().cloned()) {
+                if !trackers.contains(&t) && !info.trackers.contains(&t) {
+                    trackers.push(t);
+                }
+            }
+        }
+        let folder = meta::output_folder(&spec.dir, info.name.as_deref(), info.multi_file, id);
+        let mut peers = meta::magnet_peers(&spec.magnet);
+        peers.extend(seen);
+        let opts = AddTorrentOptions {
+            overwrite: true,
+            output_folder: Some(folder.to_string_lossy().into_owned()),
+            trackers: (!trackers.is_empty()).then_some(trackers),
+            initial_peers: (!peers.is_empty()).then_some(peers),
+            ..Default::default()
+        };
+        let h = sess
+            .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
+            .await?
+            .into_handle()
+            .context("torrent was not added")?;
+        if h.is_paused() {
+            sess.unpause(&h).await?;
+        }
+        self.attached(id, gen, h, Some(info));
+        Ok(())
+    }
+
+    /// Metadata arrived: name / size / files / private flag.
+    fn learned(&self, id: &str, info: &meta::TorrentInfo) {
+        let mut dirty = false;
+        {
+            let mut s = self.st.lock();
+            s.files.insert(id.to_string(), info.files.clone());
+            if let Some(it) = s.items.get_mut(id) {
+                if let Some(n) = &info.name {
+                    if it.name != *n {
+                        it.name = n.clone();
+                        dirty = true;
+                    }
+                }
+                if info.total_bytes > 0 && it.total_bytes != info.total_bytes {
+                    it.total_bytes = info.total_bytes;
+                    dirty = true;
+                }
+                let files = Some(info.files.len() as u32);
+                if it.files != files {
+                    it.files = files;
+                    dirty = true;
+                }
+                if info.private && it.private != Some(true) {
+                    it.private = Some(true);
+                    dirty = true;
+                }
+            }
+            if info.private {
+                if let Some(h) = s.history.iter_mut().find(|h| h.id == id) {
+                    if h.private != Some(true) {
+                        h.private = Some(true);
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if dirty {
+            self.persist();
+            self.changed();
+        }
+    }
+
+    fn attached(self: &Arc<Self>, id: &str, gen: u64, h: Arc<ManagedTorrent>, info: Option<meta::TorrentInfo>) {
+        let (wanted, current, tracked) = {
+            let mut s = self.st.lock();
+            let wanted = s.wanted(id);
+            let current = s.gen(id) == gen;
+            if wanted && current {
+                s.handles.insert(id.to_string(), h);
+                if let Some(i) = info {
+                    s.files.insert(id.to_string(), i.files);
+                }
+                return;
+            }
+            (wanted, current, s.tracked(id))
+        };
+        if !wanted {
+            self.spawn_release(id.to_string(), Some(h), !tracked);
+        }
+        let _ = current;
+    }
+
+    fn attach_failed(self: &Arc<Self>, id: &str, gen: u64, err: String) {
+        let mut events = Vec::new();
+        {
+            let mut s = self.st.lock();
+            if s.gen(id) != gen {
+                return;
+            }
+            if let Some(it) = s.items.get_mut(id) {
+                if it.status != DownloadStatus::Downloading {
+                    return;
+                }
+                it.status = DownloadStatus::Failed;
+                it.error = Some(err.clone());
+                it.speed = 0;
+                it.peers = 0;
+                it.eta = None;
+                events.push(QueueEvent::Failed { id: id.to_string(), name: it.name.clone(), error: err });
+                self.promote(&mut s);
+            } else if let Some(sd) = s.seed_mut(id) {
+                if sd.status != SeedStatus::Seeding {
+                    return;
+                }
+                sd.status = SeedStatus::Missing;
+                sd.upload_speed = 0;
+                sd.peers = 0;
+                s.seed_started.remove(id);
+            } else {
+                return;
+            }
+        }
+        for e in events {
+            self.emit(e);
+        }
+        self.persist();
+        self.changed();
+    }
+
+    /// Start queued items (oldest first) while slots are free.
+    fn promote(self: &Arc<Self>, s: &mut State) -> bool {
+        let max = self.opts.max_downloads;
+        let mut started = false;
+        while max == 0 || s.active_count() < max {
+            let next = s
+                .items
+                .values()
+                .filter(|i| i.status == DownloadStatus::Queued)
+                .min_by(|a, b| a.added_at.cmp(&b.added_at).then_with(|| a.id.cmp(&b.id)))
+                .map(|i| i.id.clone());
+            let Some(id) = next else { break };
+            if let Some(it) = s.items.get_mut(&id) {
+                it.status = DownloadStatus::Downloading;
+                it.speed = 0;
+            }
+            self.spawn_attach(s, &id);
+            started = true;
+        }
+        started
+    }
+
+    /// Download finished: history + keep seeding (+ playlist).
+    fn complete(&self, s: &mut State, id: &str) -> Option<(QueueEvent, Option<(PathBuf, Vec<String>)>)> {
+        let mut it = s.items.remove(id)?;
+        if it.total_bytes > 0 {
+            it.downloaded_bytes = it.total_bytes;
+        }
+        it.progress = 1.0;
+        s.record_history(&it);
+        s.upsert_seed(SeedItem {
+            id: it.id.clone(),
+            name: it.name.clone(),
+            source: it.source.clone(),
+            magnet: it.magnet.clone(),
+            dir: it.dir.clone(),
+            size_bytes: it.total_bytes,
+            status: SeedStatus::Seeding,
+            upload_speed: 0,
+            uploaded: 0,
+            peers: 0,
+            tracker_error: None,
+        });
+        s.stray_hits.insert(id.to_string(), 0);
+        s.seed_started.insert(id.to_string(), Some(Instant::now()));
+        let playlist = (self.opts.playlist && !s.no_playlist.contains(id))
+            .then(|| s.files.get(id).cloned().map(|f| (PathBuf::from(&it.dir), f)))
+            .flatten();
+        Some((QueueEvent::Completed { id: it.id.clone(), name: it.name.clone() }, playlist))
+    }
+
+    async fn tick(self: &Arc<Self>, n: u64) {
+        let snap: Vec<(String, Arc<ManagedTorrent>)> =
+            self.st.lock().handles.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let stats: Vec<(String, TorrentStats)> = snap.into_iter().map(|(id, h)| (id, h.stats())).collect();
+        let now = Instant::now();
+        let mut any = false;
+        let mut dirty = false;
+        let mut events = Vec::new();
+        let mut playlists = Vec::new();
+        let mut releases = Vec::new();
+        {
+            let mut guard = self.st.lock();
+            let s = &mut *guard;
+            let mut completed = Vec::new();
+            let mut failed = Vec::new();
+            for (id, st) in &stats {
+                let (down, up, peers) = st
+                    .live
+                    .as_ref()
+                    .map(|l| (l.download_speed.as_bytes(), l.upload_speed.as_bytes(), l.snapshot.peer_stats.live))
+                    .unwrap_or((0, 0, 0));
+                let errored = matches!(st.state, TorrentStatsState::Error);
+                if let Some(it) = s.items.get_mut(id) {
+                    if it.status != DownloadStatus::Downloading {
+                        continue;
+                    }
+                    any = true;
+                    if errored {
+                        failed.push((id.clone(), st.error.clone().unwrap_or_else(|| "torrent error".into())));
+                        continue;
+                    }
+                    let total = st.total_bytes;
+                    if total > 0 {
+                        it.total_bytes = total;
+                        it.progress = (st.progress_bytes as f64 / total as f64).clamp(0.0, 1.0);
+                        it.downloaded_bytes = st.progress_bytes;
+                    }
+                    it.speed = down;
+                    it.peers = peers;
+                    it.eta = (down > 0 && total > st.progress_bytes).then(|| (total - st.progress_bytes) / down);
+                    if st.finished && total > 0 && matches!(st.state, TorrentStatsState::Live | TorrentStatsState::Paused)
+                    {
+                        completed.push(id.clone());
+                    }
+                    continue;
+                }
+                let started = s.seed_started.get(id).copied();
+                let Some(sd) = s.seeds.iter_mut().find(|x| x.id == *id) else { continue };
+                if sd.status != SeedStatus::Seeding {
+                    continue;
+                }
+                any = true;
+                if errored {
+                    sd.status = SeedStatus::Missing;
+                    sd.upload_speed = 0;
+                    sd.peers = 0;
+                    s.seed_started.remove(id);
+                    s.handles.remove(id);
+                    dirty = true;
+                    continue;
+                }
+                if !matches!(st.state, TorrentStatsState::Live) {
+                    continue;
+                }
+                // Its on-disk check just ended: the grace clock starts now.
+                let started = match started {
+                    Some(None) => {
+                        s.seed_started.insert(id.clone(), Some(now));
+                        Some(now)
+                    }
+                    Some(Some(t)) => Some(t),
+                    None => None,
+                };
+                let age = started.map(|t| now.duration_since(t)).unwrap_or(Duration::MAX);
+                let stray = st.total_bytes > 0 && st.progress_bytes < st.total_bytes && down > 0;
+                if age > SEED_GRACE && stray {
+                    let hits = s.stray_hits.entry(id.clone()).or_insert(0);
+                    *hits += 1;
+                    if *hits >= STRAY_TICKS {
+                        sd.status = SeedStatus::Missing;
+                        sd.upload_speed = 0;
+                        sd.peers = 0;
+                        s.stray_hits.remove(id);
+                        s.seed_started.remove(id);
+                        releases.push((id.clone(), s.handles.remove(id)));
+                        s.bump(id);
+                        dirty = true;
+                    }
+                    continue;
+                }
+                s.stray_hits.insert(id.clone(), 0);
+                if st.finished && started.is_some() && age > SEED_GRACE {
+                    s.seed_started.remove(id);
+                }
+                sd.upload_speed = up;
+                sd.uploaded = st.uploaded_bytes;
+                sd.peers = peers;
+            }
+            for (id, err) in failed {
+                if let Some(it) = s.items.get_mut(&id) {
+                    it.status = DownloadStatus::Failed;
+                    it.error = Some(err.clone());
+                    it.speed = 0;
+                    it.peers = 0;
+                    it.eta = None;
+                    events.push(QueueEvent::Failed { id: id.clone(), name: it.name.clone(), error: err });
+                }
+                s.handles.remove(&id);
+                dirty = true;
+            }
+            for id in completed {
+                if let Some((ev, pl)) = self.complete(s, &id) {
+                    events.push(ev);
+                    if let Some(p) = pl {
+                        playlists.push(p);
+                    }
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.promote(s);
+            }
+        }
+        for (id, h) in releases {
+            self.spawn_release(id, h, false);
+        }
+        for (dir, files) in playlists {
+            tokio::task::spawn_blocking(move || playlist::write_playlists(&dir, &files));
+        }
+        for e in events {
+            self.emit(e);
+        }
+        if dirty {
+            self.persist();
+        }
+        if any || dirty {
+            self.changed();
+        }
+
+        if n % REAP_EVERY_TICKS == 0 {
+            self.reap().await;
+        }
+        if n % GUARD_EVERY_TICKS == 0 {
+            self.guard().await;
+        }
+    }
+
+    async fn reap(self: &Arc<Self>) {
+        let due = {
+            let s = self.st.lock();
+            reaper::due_seeds(&s.seeds, &s.history, self.opts.seed_time_ms, crate::util::format::now_unix_ms())
+        };
+        for d in due {
+            self.stop_seeding(&d.id).await;
+            if self.opts.delete_files_on_reap {
+                let (dir, name) = (PathBuf::from(&d.dir), d.name.clone());
+                let _ = tokio::task::spawn_blocking(move || persist::delete_seed_data(&dir, &name)).await;
+                tracing::info!("seed time reached, stopped seeding + deleted files: {}", d.name);
+            } else {
+                tracing::info!("seed time reached, stopped seeding (files kept): {}", d.name);
+            }
+        }
+    }
+
+    /// Watch a bound interface; rebuild the session when its address changes.
+    async fn guard(self: &Arc<Self>) {
+        let (spec, prev) = {
+            let n = self.net.lock();
+            (n.opts.interface.clone(), n.bound.clone())
+        };
+        let Some(spec) = spec else { return };
+        let table = net::interface_table();
+        let now = net::resolve_interface(&spec, &table);
+        if now == prev {
+            return;
+        }
+        {
+            let mut n = self.net.lock();
+            n.online = now.is_some();
+            n.bound = now;
+        }
+        if let Err(e) = self.restart_session().await {
+            tracing::warn!("network: rebuilding the session failed: {e}");
+        }
+    }
+
+    async fn stop_seeding(self: &Arc<Self>, id: &str) {
+        let h = {
+            let mut s = self.st.lock();
+            if s.seed(id).is_none() {
+                return;
+            }
+            let h = s.take_handle(id);
+            s.stray_hits.remove(id);
+            s.seed_started.remove(id);
+            if let Some(sd) = s.seed_mut(id) {
+                if sd.status == SeedStatus::Seeding {
+                    sd.status = SeedStatus::Paused;
+                    sd.upload_speed = 0;
+                    sd.peers = 0;
+                }
+            }
+            h
+        };
+        self.release(id, h, false).await;
+        self.persist();
+        self.changed();
+    }
+
+    fn start_seeding_locked(self: &Arc<Self>, s: &mut State, id: &str) {
+        let Some(h) = s.hist(id).cloned() else { return };
+        if s.seed(id).is_some_and(|x| x.status == SeedStatus::Seeding) || s.items.contains_key(id) {
+            return;
+        }
+        if h.magnet.is_empty() && !self.dirs.torrent_meta(id).exists() {
+            s.upsert_seed(State::seed_from_history(&h, SeedStatus::Missing));
+            return;
+        }
+        s.upsert_seed(State::seed_from_history(&h, SeedStatus::Seeding));
+        s.stray_hits.insert(id.to_string(), 0);
+        s.seed_started.insert(id.to_string(), None);
+        self.spawn_attach(s, id);
+    }
+
+    async fn build_session(&self) -> anyhow::Result<Arc<Session>> {
+        let n = self.net.lock().clone();
+        let t = &self.tuning;
+        let bound_ip = n.bound.as_ref().map(|b| IpAddr::V4(b.address));
+        let mut so = SessionOptions::default();
+        let dht_port = n.opts.dht_port.filter(|p| !(t.utp && Some(*p) == n.opts.peer_port));
+        so.dht = t.dht.then(|| DhtSessionConfig {
+            bootstrap_addrs: None,
+            port: dht_port,
+            persistence: Some(DhtPersistenceConfig {
+                dump_interval: None,
+                config_filename: Some(self.dirs.session_dir.join("dht.json")),
+            }),
+        });
+        if self.lib_persistence {
+            so.persistence = Some(SessionPersistenceConfig::Json { folder: Some(self.dirs.session_dir.clone()) });
+            so.fastresume = true;
+        }
+        so.bind_device_name = n.bound.as_ref().map(|b| b.iface.clone());
+        so.ipv4_only = bound_ip.is_some();
+        so.listen = Some(ListenerOptions {
+            mode: if t.utp { ListenerMode::TcpAndUtp } else { ListenerMode::TcpOnly },
+            listen_addr: SocketAddr::new(bound_ip.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), n.opts.peer_port.unwrap_or(0)),
+            enable_upnp_port_forwarding: t.upnp && bound_ip.is_none(),
+            ipv4_only: bound_ip.is_some(),
+            ..Default::default()
+        });
+        so.peer_limit = Some(t.peer_limit);
+        so.concurrent_init_limit = Some(3);
+        so.disable_local_service_discovery = !t.lsd;
+        so.cancellation_token = Some(self.cancel.child_token());
+        std::fs::create_dir_all(&self.dirs.session_dir).ok();
+        Session::new_with_opts(self.dirs.session_dir.clone(), so).await
+    }
+
+    /// Tear the session down and bring it back with the current network
+    /// options, re-attaching everything that should be running.
+    async fn restart_session(self: &Arc<Self>) -> Result<(), String> {
+        let _g = self.rebuild.lock().await;
+        let old = self.session.lock().take();
+        {
+            let mut s = self.st.lock();
+            let ids: Vec<String> = s.handles.keys().chain(s.tasks.keys()).cloned().collect();
+            for id in ids {
+                s.take_handle(&id);
+            }
+            let seeding: Vec<String> =
+                s.seeds.iter().filter(|x| x.status == SeedStatus::Seeding).map(|x| x.id.clone()).collect();
+            for id in seeding {
+                s.seed_started.insert(id, None);
+            }
+            s.zero_live_stats();
+        }
+        if let Some(o) = old {
+            o.stop().await;
+        }
+        let online = self.net.lock().online;
+        if !online {
+            self.changed();
+            return Ok(());
+        }
+        let mut last = String::new();
+        let mut built = None;
+        for _ in 0..5 {
+            match self.build_session().await {
+                Ok(sess) => {
+                    built = Some(sess);
+                    break;
+                }
+                Err(e) => {
+                    last = format!("{e:#}");
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+        let Some(sess) = built else { return Err(last) };
+        *self.session.lock() = Some(sess);
+        self.attach_all_wanted();
+        self.prune_session().await;
+        self.changed();
+        Ok(())
+    }
+
+    fn attach_all_wanted(self: &Arc<Self>) {
+        let mut s = self.st.lock();
+        let ids: Vec<String> = s
+            .items
+            .values()
+            .filter(|i| i.status == DownloadStatus::Downloading)
+            .map(|i| i.id.clone())
+            .chain(s.seeds.iter().filter(|x| x.status == SeedStatus::Seeding).map(|x| x.id.clone()))
+            .collect();
+        for id in ids {
+            self.spawn_attach(&mut s, &id);
+        }
+    }
+
+    /// Pause / forget torrents librqbit restored that we don't want running.
+    async fn prune_session(&self) {
+        let Some(sess) = self.session() else { return };
+        let ids: Vec<String> = sess.with_torrents(|it| it.map(|(_, h)| h.info_hash().as_string()).collect());
+        for id in ids {
+            let (wanted, tracked) = {
+                let s = self.st.lock();
+                (s.wanted(&id), s.tracked(&id))
+            };
+            if !wanted {
+                self.release(&id, None, !tracked).await;
+            }
+        }
+    }
+
+    fn restore(self: &Arc<Self>, safe: bool) {
+        let history = persist::load_history(&self.dirs.history_file);
+        let items = reconcile::reconcile_queue(persist::load_queue(&self.dirs.queue_file));
+        let seeds = persist::load_seeds(&self.dirs.seeds_file);
+        {
+            let mut s = self.st.lock();
+            s.history = history;
+            if safe {
+                for mut it in items {
+                    if matches!(it.status, DownloadStatus::Downloading | DownloadStatus::Queued) {
+                        it.status = DownloadStatus::Paused;
+                    }
+                    s.items.insert(it.id.clone(), it);
+                }
+            } else {
+                let max = self.opts.max_downloads;
+                let mut active = 0;
+                for mut it in items {
+                    let id = it.id.clone();
+                    let start = it.status == DownloadStatus::Downloading;
+                    if start && max != 0 && active >= max {
+                        it.status = DownloadStatus::Queued;
+                    }
+                    let go = it.status == DownloadStatus::Downloading;
+                    s.items.insert(id.clone(), it);
+                    if go {
+                        active += 1;
+                        self.spawn_attach(&mut s, &id);
+                    }
+                }
+                self.promote(&mut s);
+            }
+            for rec in seeds {
+                let Some(h) = s.hist(&rec.id).cloned() else { continue };
+                if rec.status == persist::PersistedSeedStatus::Seeding && !safe {
+                    self.start_seeding_locked(&mut s, &h.id);
+                } else if s.seed(&h.id).is_none() {
+                    s.seeds.push(State::seed_from_history(&h, SeedStatus::Paused));
+                }
+            }
+        }
+        self.persist();
+        self.changed();
+    }
+}
+
 impl Queue {
-    pub async fn start(opts: QueueOptions) -> anyhow::Result<Self> { let _ = opts; todo!() }
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<QueueEvent> { todo!() }
-    pub fn items(&self) -> Vec<QueueItem> { todo!() }
-    pub fn seeds(&self) -> Vec<SeedItem> { todo!() }
-    pub fn history(&self) -> Vec<HistoryItem> { todo!() }
-    pub fn has(&self, id: &str) -> bool { let _ = id; todo!() }
-    pub async fn add(&self, input: AddInput, dir: PathBuf) -> AddOutcome { let _ = (input, dir); todo!() }
-    pub async fn pause(&self, id: &str) { let _ = id; todo!() }
-    pub async fn resume(&self, id: &str) { let _ = id; todo!() }
-    pub async fn toggle_pause(&self, id: &str) { let _ = id; todo!() }
-    pub async fn retry(&self, id: &str) { let _ = id; todo!() }
-    pub async fn retry_failed(&self) { todo!() }
+    pub async fn start(opts: QueueOptions) -> anyhow::Result<Self> {
+        Self::start_with(opts, StartConfig::default()).await
+    }
+
+    /// `start` with explicit state dirs / librqbit tuning.
+    pub async fn start_with(opts: QueueOptions, cfg: StartConfig) -> anyhow::Result<Self> {
+        let dirs = cfg.dirs.unwrap_or_else(StateDirs::from_config);
+        std::fs::create_dir_all(&dirs.session_dir).ok();
+        std::fs::create_dir_all(&dirs.torrents_dir).ok();
+        let safe = opts.restore && persist::was_boot_interrupted(&dirs);
+        if safe {
+            tracing::warn!("previous start died while restoring: restoring everything paused (safe mode)");
+        }
+
+        let mut netst = NetState { opts: opts.network.clone(), bound: None, online: true };
+        if let Some(spec) = &opts.network.interface {
+            let table = net::interface_table();
+            netst.bound = net::resolve_interface(spec, &table);
+            netst.online = netst.bound.is_some();
+            let ip = netst.bound.as_ref().map(|b| IpAddr::V4(b.address)).unwrap_or_else(|| net::unroutable_address(&table));
+            crate::util::http::set_bind_address(Some(ip));
+        }
+
+        let (tx, _) = broadcast::channel(256);
+        let inner = Arc::new(Inner {
+            lib_persistence: opts.restore && !safe,
+            opts,
+            dirs,
+            tuning: cfg.tuning,
+            tx,
+            st: Mutex::new(State::default()),
+            session: Mutex::new(None),
+            net: Mutex::new(netst.clone()),
+            rebuild: tokio::sync::Mutex::new(()),
+            cancel: CancellationToken::new(),
+            write_lock: Mutex::new(()),
+        });
+        if netst.online {
+            let sess = inner.build_session().await.context("starting the torrent session")?;
+            *inner.session.lock() = Some(sess);
+        }
+        if inner.opts.restore {
+            persist::arm_boot_marker(&inner.dirs);
+            inner.restore(safe);
+            let weak = Arc::downgrade(&inner);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(persist::BOOT_SETTLE_MS)).await;
+                if let Some(i) = weak.upgrade() {
+                    persist::disarm_boot_marker(&i.dirs);
+                }
+            });
+        }
+        inner.prune_session().await;
+
+        let weak: Weak<Inner> = Arc::downgrade(&inner);
+        let cancel = inner.cancel.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(POLL);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut n: u64 = 0;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = iv.tick() => {}
+                }
+                n += 1;
+                let Some(i) = weak.upgrade() else { break };
+                i.tick(n).await;
+            }
+        });
+        Ok(Self { inner })
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<QueueEvent> {
+        self.inner.tx.subscribe()
+    }
+
+    /// Newest first.
+    pub fn items(&self) -> Vec<QueueItem> {
+        self.inner.st.lock().sorted_items()
+    }
+
+    pub fn seeds(&self) -> Vec<SeedItem> {
+        self.inner.st.lock().seeds.clone()
+    }
+
+    /// Newest first, capped at 500.
+    pub fn history(&self) -> Vec<HistoryItem> {
+        self.inner.st.lock().history.clone()
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.inner.st.lock().items.contains_key(id)
+    }
+
+    pub async fn add(&self, input: AddInput, dir: PathBuf) -> AddOutcome {
+        let i = &self.inner;
+        let tinfo = match input.torrent_bytes.as_deref() {
+            Some(b) => match meta::parse_torrent(b) {
+                Some(t) => Some(t),
+                None => return AddOutcome::Invalid,
+            },
+            None => None,
+        };
+        let id = match &tinfo {
+            Some(t) => t.info_hash.clone(),
+            None => match meta::normalize_hash(&input.id).or_else(|| meta::magnet_hash(&input.magnet)) {
+                Some(id) => id,
+                None => return AddOutcome::Invalid,
+            },
+        };
+        let name = if !input.name.trim().is_empty() {
+            input.name.clone()
+        } else {
+            tinfo.as_ref().and_then(|t| t.name.clone()).unwrap_or_else(|| id.clone())
+        };
+        let magnet = if !input.magnet.trim().is_empty() {
+            input.magnet.clone()
+        } else {
+            let trackers = tinfo.as_ref().map(|t| t.trackers.clone()).unwrap_or_default();
+            meta::build_magnet(&id, Some(&name), &trackers)
+        };
+        if let Some(b) = &input.torrent_bytes {
+            persist::save_torrent_meta(&i.dirs, &id, b);
+        }
+        let private_in = input.private == Some(true) || tinfo.as_ref().is_some_and(|t| t.private);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let mut release = None;
+        {
+            let mut s = i.st.lock();
+            let had_seed = s.seed(&id).is_some();
+            let existing = s.items.get(&id).cloned();
+            if existing.as_ref().is_some_and(|e| e.status != DownloadStatus::Failed) {
+                return AddOutcome::Duplicate;
+            }
+            let seed_handle = if had_seed {
+                let h = s.take_handle(&id);
+                s.drop_seed(&id);
+                Some(h)
+            } else {
+                None
+            };
+            let is_private = private_in
+                || existing.as_ref().is_some_and(|e| e.private == Some(true))
+                || s.hist(&id).is_some_and(|h| h.private == Some(true));
+            let mut item = match existing {
+                Some(mut e) => {
+                    if e.dir != dir_s {
+                        e.progress = 0.0;
+                        e.downloaded_bytes = 0;
+                        e.eta = None;
+                    }
+                    e.dir = dir_s;
+                    e.error = None;
+                    e.speed = 0;
+                    if input.seed_time_ms.is_some() {
+                        e.seed_time_ms = input.seed_time_ms;
+                    }
+                    e
+                }
+                None => QueueItem {
+                    id: id.clone(),
+                    name,
+                    source: input.source.clone(),
+                    magnet,
+                    dir: dir_s,
+                    status: DownloadStatus::Downloading,
+                    progress: 0.0,
+                    total_bytes: input.size_bytes.or(tinfo.as_ref().map(|t| t.total_bytes)).unwrap_or(0),
+                    downloaded_bytes: 0,
+                    speed: 0,
+                    peers: 0,
+                    eta: None,
+                    files: tinfo.as_ref().map(|t| t.files.len() as u32),
+                    error: None,
+                    added_at: crate::util::format::now_unix_ms(),
+                    seed_time_ms: input.seed_time_ms,
+                    private: None,
+                    tracker_error: None,
+                },
+            };
+            if is_private {
+                item.private = Some(true);
+            }
+            let start = s.has_slot(i.opts.max_downloads);
+            item.status = if start { DownloadStatus::Downloading } else { DownloadStatus::Queued };
+            s.items.insert(id.clone(), item);
+            if let Some(t) = &tinfo {
+                s.files.insert(id.clone(), t.files.clone());
+            }
+            if start {
+                i.spawn_attach(&mut s, &id);
+            } else if let Some(h) = seed_handle {
+                release = Some(h);
+            }
+        }
+        if let Some(h) = release {
+            i.release(&id, h, false).await;
+        }
+        i.persist();
+        i.changed();
+        AddOutcome::Added
+    }
+
+    pub async fn pause(&self, id: &str) {
+        let i = &self.inner;
+        let h = {
+            let mut s = i.st.lock();
+            let Some(it) = s.items.get_mut(id) else { return };
+            if !matches!(it.status, DownloadStatus::Downloading | DownloadStatus::Queued) {
+                return;
+            }
+            let was_dl = it.status == DownloadStatus::Downloading;
+            it.status = DownloadStatus::Paused;
+            it.speed = 0;
+            it.peers = 0;
+            it.eta = None;
+            it.tracker_error = None;
+            if was_dl {
+                let h = s.take_handle(id);
+                i.promote(&mut s);
+                Some(h)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = h {
+            i.release(id, h, false).await;
+        }
+        i.persist();
+        i.changed();
+    }
+
+    pub async fn resume(&self, id: &str) {
+        let i = &self.inner;
+        {
+            let mut s = i.st.lock();
+            let start = s.has_slot(i.opts.max_downloads);
+            let Some(it) = s.items.get_mut(id) else { return };
+            if it.status != DownloadStatus::Paused {
+                return;
+            }
+            it.status = if start { DownloadStatus::Downloading } else { DownloadStatus::Queued };
+            if start {
+                i.spawn_attach(&mut s, id);
+            }
+        }
+        i.persist();
+        i.changed();
+    }
+
+    pub async fn toggle_pause(&self, id: &str) {
+        let status = self.inner.st.lock().items.get(id).map(|i| i.status);
+        match status {
+            Some(DownloadStatus::Downloading | DownloadStatus::Queued) => self.pause(id).await,
+            Some(DownloadStatus::Paused) => self.resume(id).await,
+            _ => {}
+        }
+    }
+
+    pub async fn retry(&self, id: &str) {
+        let i = &self.inner;
+        {
+            let mut s = i.st.lock();
+            let start = s.has_slot(i.opts.max_downloads);
+            let Some(it) = s.items.get_mut(id) else { return };
+            if it.status != DownloadStatus::Failed {
+                return;
+            }
+            it.error = None;
+            it.status = if start { DownloadStatus::Downloading } else { DownloadStatus::Queued };
+            if start {
+                i.spawn_attach(&mut s, id);
+            }
+        }
+        i.persist();
+        i.changed();
+    }
+
+    pub async fn retry_failed(&self) {
+        let ids: Vec<String> = self
+            .inner
+            .st
+            .lock()
+            .items
+            .values()
+            .filter(|i| i.status == DownloadStatus::Failed)
+            .map(|i| i.id.clone())
+            .collect();
+        for id in ids {
+            self.retry(&id).await;
+        }
+    }
+
     /// Cancel an active download (keeps files).
-    pub async fn cancel(&self, id: &str) { let _ = id; todo!() }
+    pub async fn cancel(&self, id: &str) {
+        let i = &self.inner;
+        let h = {
+            let mut s = i.st.lock();
+            if !s.items.contains_key(id) {
+                return;
+            }
+            let h = s.take_handle(id);
+            s.items.remove(id);
+            s.files.remove(id);
+            i.promote(&mut s);
+            h
+        };
+        persist::delete_torrent_meta(&i.dirs, id);
+        i.release(id, h, true).await;
+        i.persist();
+        i.changed();
+    }
+
     /// Remove from any list; optionally delete data on disk.
-    pub async fn remove(&self, id: &str, delete_files: bool) -> bool { let _ = (id, delete_files); todo!() }
-    pub async fn start_seeding(&self, id: &str) { let _ = id; todo!() }
-    pub async fn stop_seeding(&self, id: &str) { let _ = id; todo!() }
-    pub async fn toggle_seeding(&self, id: &str) { let _ = id; todo!() }
+    pub async fn remove(&self, id: &str, delete_files: bool) -> bool {
+        let i = &self.inner;
+        let (h, live, dir, name) = {
+            let mut s = i.st.lock();
+            let it = s.items.get(id).map(|x| (x.dir.clone(), x.name.clone()));
+            let sd = s.seed(id).map(|x| (x.dir.clone(), x.name.clone()));
+            let hi = s.hist(id).map(|x| (x.dir.clone(), x.name.clone()));
+            let had_item = it.is_some();
+            let live = it.is_some() || sd.is_some();
+            let Some((dir, name)) = it.or(sd).or(hi) else { return false };
+            let h = s.take_handle(id);
+            s.items.remove(id);
+            s.drop_seed(id);
+            s.history.retain(|x| x.id != id);
+            s.files.remove(id);
+            s.no_playlist.remove(id);
+            if had_item {
+                i.promote(&mut s);
+            }
+            (h, live, dir, name)
+        };
+        persist::delete_torrent_meta(&i.dirs, id);
+        if live {
+            i.release(id, h, true).await;
+        }
+        if delete_files {
+            let d = PathBuf::from(dir);
+            let _ = tokio::task::spawn_blocking(move || persist::delete_seed_data(&d, &name)).await;
+        }
+        i.persist();
+        i.changed();
+        true
+    }
+
+    pub async fn start_seeding(&self, id: &str) {
+        let i = &self.inner;
+        {
+            let mut s = i.st.lock();
+            i.start_seeding_locked(&mut s, id);
+        }
+        i.persist();
+        i.changed();
+    }
+
+    pub async fn stop_seeding(&self, id: &str) {
+        self.inner.stop_seeding(id).await;
+    }
+
+    pub async fn toggle_seeding(&self, id: &str) {
+        let seeding = self.inner.st.lock().seed(id).is_some_and(|s| s.status == SeedStatus::Seeding);
+        if seeding {
+            self.stop_seeding(id).await;
+        } else {
+            self.start_seeding(id).await;
+        }
+    }
+
     /// None = inherit daemon-wide; Some(0) = never stop.
-    pub fn set_seed_time(&self, id: &str, ms: Option<u64>) -> bool { let _ = (id, ms); todo!() }
-    pub fn remove_history(&self, id: &str) { let _ = id; todo!() }
-    pub fn clear_history(&self) { todo!() }
+    pub fn set_seed_time(&self, id: &str, ms: Option<u64>) -> bool {
+        let i = &self.inner;
+        let found = {
+            let mut s = i.st.lock();
+            let mut found = false;
+            if let Some(it) = s.items.get_mut(id) {
+                it.seed_time_ms = ms;
+                found = true;
+            }
+            if let Some(h) = s.history.iter_mut().find(|h| h.id == id) {
+                h.seed_time_ms = ms;
+                found = true;
+            }
+            found
+        };
+        if found {
+            i.persist();
+            i.changed();
+        }
+        found
+    }
+
+    pub fn remove_history(&self, id: &str) {
+        let i = &self.inner;
+        let h = {
+            let mut s = i.st.lock();
+            let before = s.history.len();
+            s.history.retain(|h| h.id != id);
+            if s.history.len() == before {
+                return;
+            }
+            if s.seed(id).is_some() {
+                let h = s.take_handle(id);
+                s.drop_seed(id);
+                Some(h)
+            } else {
+                None
+            }
+        };
+        persist::delete_torrent_meta(&i.dirs, id);
+        if let Some(h) = h {
+            i.spawn_release(id.to_string(), h, true);
+        }
+        i.persist();
+        i.changed();
+    }
+
+    pub fn clear_history(&self) {
+        let i = &self.inner;
+        let released = {
+            let mut s = i.st.lock();
+            if s.history.is_empty() {
+                return;
+            }
+            let ids: Vec<String> = s.history.iter().map(|h| h.id.clone()).collect();
+            for id in &ids {
+                persist::delete_torrent_meta(&i.dirs, id);
+            }
+            s.history.clear();
+            let seed_ids: Vec<String> = s.seeds.iter().map(|x| x.id.clone()).collect();
+            let mut out = Vec::new();
+            for id in seed_ids {
+                let h = s.take_handle(&id);
+                s.drop_seed(&id);
+                out.push((id, h));
+            }
+            out
+        };
+        for (id, h) in released {
+            i.spawn_release(id, h, true);
+        }
+        i.persist();
+        i.changed();
+    }
+
     /// Write <name>.torrent into dir; returns its path.
-    pub async fn export_torrent_file(&self, id: &str) -> Option<PathBuf> { let _ = id; todo!() }
-    pub fn set_trackers(&self, trackers: Vec<String>) { let _ = trackers; todo!() }
-    pub fn network_status(&self) -> NetworkStatus { todo!() }
-    pub async fn reconfigure_network(&self, patch: NetworkOptions) -> Result<NetworkStatus, String> { let _ = patch; todo!() }
+    pub async fn export_torrent_file(&self, id: &str) -> Option<PathBuf> {
+        let i = &self.inner;
+        let (name, dir, handle) = {
+            let s = i.st.lock();
+            let (name, dir) = s
+                .items
+                .get(id)
+                .map(|x| (x.name.clone(), x.dir.clone()))
+                .or_else(|| s.seed(id).map(|x| (x.name.clone(), x.dir.clone())))
+                .or_else(|| s.hist(id).map(|x| (x.name.clone(), x.dir.clone())))?;
+            (name, dir, s.handles.get(id).cloned())
+        };
+        if !i.dirs.torrent_meta(id).exists() {
+            let h = handle.or_else(|| i.session().and_then(|s| hash_of(id).and_then(|k| s.get(k))));
+            if let Some(h) = h {
+                let _ = h.with_metadata(|m| persist::save_torrent_meta(&i.dirs, id, &m.torrent_bytes));
+            }
+        }
+        persist::export_torrent_meta(&i.dirs, id, &name, Path::new(&dir))
+    }
+
+    /// Extra announce URLs for torrents added / resumed / re-seeded from now on
+    /// (never for private torrents).
+    pub fn set_trackers(&self, trackers: Vec<String>) {
+        self.inner.st.lock().trackers = trackers;
+    }
+
+    pub fn network_status(&self) -> NetworkStatus {
+        let n = self.inner.net.lock().clone();
+        let sess = self.inner.session();
+        NetworkStatus {
+            interface: n.opts.interface.clone(),
+            address: n.bound.as_ref().map(|b| b.address.to_string()),
+            online: n.online,
+            listen_port: sess.as_ref().and_then(|s| s.listen_addr().map(|a| a.port())),
+            dht_port: sess.as_ref().and_then(|s| s.get_dht().map(|d| d.listen_addr().port())),
+            incoming_peers: 0,
+        }
+    }
+
+    /// Patch: `Some` replaces, `Some("")` / `Some(0)` clears, `None` keeps.
+    pub async fn reconfigure_network(&self, patch: NetworkOptions) -> Result<NetworkStatus, String> {
+        let i = &self.inner;
+        let old = i.net.lock().clone();
+        let next = net::apply_network_patch(&old.opts, &patch);
+        if next == old.opts {
+            return Ok(self.network_status());
+        }
+        {
+            let mut n = i.net.lock();
+            n.opts = next.clone();
+            match &next.interface {
+                Some(spec) => {
+                    n.bound = net::resolve_interface(spec, &net::interface_table());
+                    n.online = n.bound.is_some();
+                }
+                None => {
+                    n.bound = None;
+                    n.online = true;
+                }
+            }
+        }
+        match i.restart_session().await {
+            Ok(()) => Ok(self.network_status()),
+            Err(e) => {
+                *i.net.lock() = old;
+                let _ = i.restart_session().await;
+                Err(e)
+            }
+        }
+    }
+
     /// Create a .torrent for local data (for `seed`), save it beside the data,
     /// and seed it. Returns (magnet, torrent path).
-    pub async fn seed_path(&self, path: PathBuf, seed_time_ms: Option<u64>) -> anyhow::Result<(String, PathBuf)> { let _ = (path, seed_time_ms); todo!() }
+    pub async fn seed_path(&self, path: PathBuf, seed_time_ms: Option<u64>) -> anyhow::Result<(String, PathBuf)> {
+        let full = std::fs::canonicalize(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let parent = full.parent().context("path has no parent folder")?.to_path_buf();
+        let base = full.file_name().context("path has no name")?.to_string_lossy().into_owned();
+        let mut trackers = self.inner.st.lock().trackers.clone();
+        for t in crate::config::load_config().trackers {
+            if !trackers.contains(&t) {
+                trackers.push(t);
+            }
+        }
+        let spawner = librqbit::spawn_utils::BlockingSpawner::new(4);
+        let created = librqbit::create_torrent(
+            &full,
+            CreateTorrentOptions { name: None, trackers: trackers.clone(), piece_length: None },
+            &spawner,
+        )
+        .await?;
+        let bytes = created.as_bytes()?.to_vec();
+        let info = meta::parse_torrent(&bytes).context("created a torrent that could not be parsed back")?;
+        let torrent_path = parent.join(format!("{base}.torrent"));
+        std::fs::write(&torrent_path, &bytes).with_context(|| format!("writing {}", torrent_path.display()))?;
+        persist::save_torrent_meta(&self.inner.dirs, &info.info_hash, &bytes);
+        let magnet = meta::build_magnet(&info.info_hash, info.name.as_deref(), &trackers);
+        // The folder is the user's own: no playlist.m3u (it would change the next hash).
+        self.inner.st.lock().no_playlist.insert(info.info_hash.clone());
+        let outcome = self
+            .add(
+                AddInput {
+                    id: info.info_hash.clone(),
+                    name: info.name.clone().unwrap_or_else(|| base.clone()),
+                    magnet: magnet.clone(),
+                    torrent_bytes: Some(bytes),
+                    source: None,
+                    size_bytes: Some(info.total_bytes),
+                    seed_time_ms,
+                    private: None,
+                },
+                parent,
+            )
+            .await;
+        if outcome == AddOutcome::Invalid {
+            anyhow::bail!("could not seed {}", torrent_path.display());
+        }
+        Ok((magnet, torrent_path))
+    }
+
     /// Flush state to disk and stop the session.
-    pub async fn shutdown(&self) { todo!() }
+    pub async fn shutdown(&self) {
+        let i = &self.inner;
+        {
+            let mut s = i.st.lock();
+            s.zero_live_stats();
+            for (_, t) in s.tasks.drain() {
+                t.abort();
+            }
+        }
+        i.persist();
+        persist::disarm_boot_marker(&i.dirs);
+        let sess = i.session.lock().take();
+        if let Some(sess) = sess {
+            sess.stop().await;
+        }
+        i.cancel.cancel();
+    }
 }

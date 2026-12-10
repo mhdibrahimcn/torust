@@ -4559,6 +4559,7 @@ dependencies = [
  "humantime",
  "librqbit",
  "natord",
+ "network-interface",
  "notify",
  "open",
  "parking_lot 0.12.5",
