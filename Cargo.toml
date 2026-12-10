@@ -8,6 +8,10 @@ repository = "https://github.com/mhdibrahimcn/torust"
 homepage = "https://mhdibrahimcn.github.io/torust/"
 readme = "README.md"
 
+[lib]
+name = "torust"
+path = "src/lib.rs"
+
 [[bin]]
 name = "torust"
 path = "src/main.rs"
@@ -49,6 +53,9 @@ parking_lot = "0.12"
 encoding_rs = "0.8"
 network-interface = "2"
 unicode-width = "0.2"
+
+[workspace]
+members = [".", "gui"]
 
 [profile.release]
 lto = "thin"

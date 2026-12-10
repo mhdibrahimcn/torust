@@ -1,0 +1,17 @@
+[package]
+name = "torust-gui"
+version = "0.1.0"
+edition = "2021"
+description = "torust desktop app: torrent search and download manager, native Rust (iced)."
+license = "MIT"
+repository = "https://github.com/mhdibrahimcn/torust"
+
+[[bin]]
+name = "torust-gui"
+path = "src/main.rs"
+
+[dependencies]
+torust = { path = ".." }
+iced = { version = "0.14", features = ["tokio", "advanced", "image", "svg"] }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
