@@ -553,7 +553,7 @@ fn draw_detail(buf: &mut Buffer, inner: Rect, r: &TorrentResult) {
 // ---- downloads ---------------------------------------------------------------
 
 const ROWS_PER_ACTIVE: usize = 2;
-const DEEP: Color = theme::hex(0x7c5cd6);
+const DEEP: Color = theme::hex(0xce412b);
 
 fn status_color(s: DownloadStatus) -> Color {
     match s {

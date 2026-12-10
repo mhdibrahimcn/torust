@@ -538,3 +538,52 @@ fn render_notice_and_tiny_terminal() {
         a.set_section(Section::All);
     }
 }
+
+/// Dev aid: `TORUST_SCREENS=/path/out.html cargo test export_screens -- --ignored`
+/// writes the splash, results and downloads screens as colored HTML.
+#[test]
+#[ignore]
+fn export_screens() {
+    use ratatui::style::{Color, Modifier};
+    fn html(a: &App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render::draw(a, f)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let css = |c: Color, d: &str| match c {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Color::Reset => d.to_string(),
+            other => format!("{other}").to_lowercase(),
+        };
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                let c = &buf[(x, y)];
+                let mut st = format!("color:{}", css(c.fg, "#f2e8e1"));
+                if c.bg != Color::Reset {
+                    st += &format!(";background:{}", css(c.bg, "transparent"));
+                }
+                if c.modifier.contains(Modifier::BOLD) { st += ";font-weight:700"; }
+                if c.modifier.contains(Modifier::DIM) { st += ";opacity:.55"; }
+                let sym = c.symbol().replace('&', "&amp;").replace('<', "&lt;");
+                out += &format!("<span style=\"{st}\">{sym}</span>");
+            }
+            out.push('\n');
+        }
+        out
+    }
+    let path = std::env::var("TORUST_SCREENS").expect("set TORUST_SCREENS");
+    let splash = app();
+    let results = browsing_app();
+    let mut dl = browsing_app();
+    dl.on_msg(Msg::Snapshot {
+        items: vec![qitem("d1", "Big Linux ISO", DownloadStatus::Downloading, 0.42), qitem("d2", "Paused Thing", DownloadStatus::Paused, 0.1)],
+        seeds: vec![],
+        history: vec![hist("h1", "Finished Show"), hist("h2", "Older Movie")],
+    });
+    dl.set_section(Section::Downloads);
+    let mut page = String::new();
+    for (n, a) in [("splash", &splash), ("results", &results), ("downloads", &dl)] {
+        page += &format!("<pre class=\"term\" data-screen=\"{n}\">{}</pre>\n", html(a, 100, 30));
+    }
+    std::fs::write(path, page).unwrap();
+}

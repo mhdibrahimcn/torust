@@ -7,15 +7,15 @@ pub const fn hex(v: u32) -> Color {
     Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-pub const ACCENT: Color = hex(0xa78bfa);
-pub const TEXT: Color = hex(0xe9e4f5);
-pub const ALT: Color = hex(0xb9a7e6);
-pub const GOOD: Color = hex(0x86d6a2);
-pub const WARN: Color = hex(0xf0c560);
-pub const BAD: Color = hex(0xee7d92);
-pub const BRIGHT: Color = hex(0xd8b4fe);
-pub const RULE: Color = hex(0x6b6577);
-pub const PAUSED: Color = hex(0x7c7785);
+pub const ACCENT: Color = hex(0xf74c00); // Rust orange
+pub const TEXT: Color = hex(0xf2e8e1);
+pub const ALT: Color = hex(0xdea584); // Rust tan
+pub const GOOD: Color = hex(0x8fd19e);
+pub const WARN: Color = hex(0xf5d76e);
+pub const BAD: Color = hex(0xe0475b);
+pub const BRIGHT: Color = hex(0xffa066);
+pub const RULE: Color = hex(0x6e625b);
+pub const PAUSED: Color = hex(0x857a72);
 
 pub mod icon {
     pub const DONE: &str = "✓";
@@ -50,7 +50,7 @@ pub fn source_style(id: Option<&str>) -> (String, Color) {
         "yts" => Some(("YTS", GOOD)),
         "eztv" => Some(("EZTV", WARN)),
         "nyaa" => Some(("NYAA", BRIGHT)),
-        "subsplease" => Some(("SUB", hex(0xb9a7e6))),
+        "subsplease" => Some(("SUB", ALT)),
         "tpb-movies" | "tpb-tv" => Some(("TPB", hex(0x5fd0c5))),
         "bittorrented" => Some(("BT", hex(0x7db8f0))),
         _ => None,
@@ -93,8 +93,8 @@ pub fn logo_width() -> u16 {
 /// Per-cell logo color (diagonal sheen), as in components/Logo.tsx.
 pub fn logo_color(row: usize, col: usize, line_len: usize) -> Color {
     if (row, col) == SPROUT {
-        // Rust orange spark over the o.
-        return hex(0xf74c00);
+        // Gold spark over the o.
+        return hex(0xffd166);
     }
     let rows = LOGO_LINES.len();
     let text_row = row.saturating_sub(1) as f64;
@@ -103,7 +103,7 @@ pub fn logo_color(row: usize, col: usize, line_len: usize) -> Color {
     let last = (line_len.max(2) - 1) as f64;
     let tx = col as f64 / last;
     let t = (tx + ty) / 2.0;
-    let (hi, top, base, shade) = (hex(0xffffff), BRIGHT, hex(0x7c5cd6), hex(0x4c3a8a));
+    let (hi, top, base, shade) = (hex(0xffffff), BRIGHT, hex(0xce412b), hex(0x8b2a1a));
     if t < 0.15 {
         lerp(hi, top, t / 0.15)
     } else if t < 0.4 {
@@ -116,7 +116,7 @@ pub fn logo_color(row: usize, col: usize, line_len: usize) -> Color {
 }
 
 // --- sheen ---------------------------------------------------------------
-pub const SHEEN_PEAK: Color = hex(0xf4efff);
+pub const SHEEN_PEAK: Color = hex(0xfff1e6);
 pub const SHEEN_RADIUS: f64 = 4.5;
 pub const SHEEN_GAP: f64 = 8.0;
 pub const SHEEN_TICK_MS: u64 = 40;
