@@ -1,0 +1,259 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and publish, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  # ---------------------------------------------------------------- terminal app
+  cli:
+    name: torust ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-apple-darwin,       os: macos-14 }
+          - { target: aarch64-apple-darwin,      os: macos-14 }
+          - { target: x86_64-unknown-linux-gnu,  os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc,    os: windows-latest }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p torust --bin torust --target ${{ matrix.target }}
+
+      - name: Package (tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          name=torust-${{ matrix.target }}
+          mkdir -p dist "$name"
+          cp target/${{ matrix.target }}/release/torust LICENSE README.md "$name/"
+          tar -czf "dist/$name.tar.gz" "$name"
+
+      - name: Package (zip)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          name=torust-${{ matrix.target }}
+          mkdir -p dist "$name"
+          cp target/${{ matrix.target }}/release/torust.exe LICENSE README.md "$name/"
+          7z a -tzip "dist/$name.zip" "$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- desktop app
+  gui-macos:
+    name: torust-gui macOS (universal .dmg)
+    # Desktop app ships once it is ready: set repo variable RELEASE_GUI=true.
+    if: ${{ vars.RELEASE_GUI == 'true' }}
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-macos
+
+      - name: Build both arches
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked -p torust-gui --bin torust-gui --target aarch64-apple-darwin
+          cargo build --release --locked -p torust-gui --bin torust-gui --target x86_64-apple-darwin
+
+      - name: Universal binary + .dmg
+        run: |
+          set -eu
+          mkdir -p dist
+          lipo -create -output torust-gui-universal \
+            target/aarch64-apple-darwin/release/torust-gui \
+            target/x86_64-apple-darwin/release/torust-gui
+          lipo -info torust-gui-universal
+          sh packaging/macos/build-dmg.sh torust-gui-universal "${TAG#v}" \
+            "$PWD/dist/torust-gui-universal-apple-darwin.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-macos
+          path: dist/*
+          if-no-files-found: error
+
+  gui-windows:
+    name: torust-gui Windows (.zip)
+    # Desktop app ships once it is ready: set repo variable RELEASE_GUI=true.
+    if: ${{ vars.RELEASE_GUI == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-windows
+
+      # GUI subsystem (no console window) without touching gui/src. --target is
+      # explicit so RUSTFLAGS reach only target code, not build scripts.
+      - name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup"
+        run: cargo build --release --locked -p torust-gui --bin torust-gui --target x86_64-pc-windows-msvc
+
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          name=torust-gui-x86_64-pc-windows-msvc
+          mkdir -p dist "$name"
+          cp target/x86_64-pc-windows-msvc/release/torust-gui.exe LICENSE README.md "$name/"
+          7z a -tzip "dist/$name.zip" "$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-windows
+          path: dist/*
+          if-no-files-found: error
+
+  gui-linux:
+    name: torust-gui Linux (.AppImage)
+    # Desktop app ships once it is ready: set repo variable RELEASE_GUI=true.
+    if: ${{ vars.RELEASE_GUI == 'true' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev \
+            libgl1-mesa-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev \
+            file desktop-file-utils
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-linux
+
+      - name: Build
+        run: cargo build --release --locked -p torust-gui --bin torust-gui
+
+      - name: AppImage
+        run: |
+          set -eu
+          desktop-file-validate packaging/linux/torust.desktop
+          mkdir -p dist
+          sh packaging/linux/build-appimage.sh target/release/torust-gui \
+            "$PWD/dist/torust-gui-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-linux
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- publish
+  publish:
+    name: Publish GitHub release
+    needs: [cli, gui-macos, gui-windows, gui-linux]
+    if: ${{ !cancelled() && needs.cli.result == 'success' && !contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          set -eu
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Release notes
+        run: |
+          cat > notes.md <<NOTES
+          ## Install
+
+          **Terminal app** (macOS / Linux):
+
+          \`\`\`sh
+          curl -fsSL https://mhdibrahimcn.github.io/torust/install.sh | sh
+          \`\`\`
+
+          Windows: download \`torust-x86_64-pc-windows-msvc.zip\` below and put \`torust.exe\` on your PATH.
+
+          Verify downloads with \`SHA256SUMS\` (\`sha256sum -c SHA256SUMS --ignore-missing\`).
+          NOTES
+          if [ -n "$(find dist -name 'torust-gui*' -print -quit)" ]; then
+            cat >> notes.md <<'DESK'
+
+          **Desktop app**
+
+          - macOS: `torust-gui-universal-apple-darwin.dmg` (Apple Silicon + Intel). Drag torust to Applications.
+            The app is not notarized, so Gatekeeper blocks the first launch: right-click (or Control-click) torust.app, choose **Open**, then **Open** again.
+            Or run `xattr -dr com.apple.quarantine /Applications/torust.app`.
+          - Windows: `torust-gui-x86_64-pc-windows-msvc.zip`, unzip and run `torust-gui.exe`. SmartScreen may warn on the unsigned exe: **More info → Run anyway**.
+          - Linux: `torust-gui-x86_64.AppImage`, then `chmod +x` it and run.
+
+          DESK
+          fi
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: torust ${{ env.TAG }}
+          body_path: notes.md
+          generate_release_notes: true
+          prerelease: ${{ contains(env.TAG, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/*

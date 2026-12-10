@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=torust
+GenericName=Torrent Search and Downloader
+Comment=Find and download torrents, native Rust desktop app
+Exec=torust-gui
+Icon=torust
+Terminal=false
+Categories=Network;FileTransfer;P2P;
+Keywords=torrent;magnet;download;
+StartupWMClass=torust-gui
