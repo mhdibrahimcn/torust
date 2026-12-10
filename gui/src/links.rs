@@ -86,6 +86,7 @@ pub fn parse_link(raw: &str) -> Result<Link, String> {
         "magnet" => magnet_link(t),
         "torust" => torust_link(t),
         "http" | "https" => web_link(t),
+        s if s != "file" && t.contains("://") => Err(format!("{} links can't be opened", torust::util::format::truncate(s, 12))),
         _ => match torust::sources::resolve_torrent_path(t) {
             Some(p) => Ok(Link::TorrentFile(p)),
             None if scheme == "file" => Err("only .torrent files can be opened".into()),

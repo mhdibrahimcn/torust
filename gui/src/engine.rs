@@ -169,10 +169,12 @@ pub fn links_subscription() -> iced::Subscription<Message> {
 
 fn integration() -> Integration {
     use torust::http::browser;
+    let ext = crate::links::extension_dir();
     Integration {
         loaded: true,
         browsers: browser::ALL.iter().map(|b| (*b, browser::host_state(*b))).collect(),
-        extension_dir: crate::links::extension_dir(),
+        extension_ready: ext.as_ref().is_some_and(|d| d.join("chrome").join("background.js").is_file()),
+        extension_dir: ext,
         extension_id: browser::chrome_extension_id(),
         inbox_live: torust::http::inbox::app_running(),
     }

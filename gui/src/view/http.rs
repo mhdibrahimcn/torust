@@ -43,7 +43,7 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
     let selected = s.selected.as_deref() == Some(&it.id);
     let failed = st == DownloadStatus::Failed;
     let name = http_name(it);
-    let frac = it.fraction().map(|f| f as f32);
+    let frac = it.fraction();
     let pct = frac.map(|f| format!("{}%", (f * 100.0).floor() as u32)).unwrap_or_else(|| "—".into());
     let tile_i = if failed { Icon::Alert } else { Icon::Globe };
     let tile = container(center(icon(tile_i, 22.0, if failed { RED_TEXT } else { TAN }))).width(48).height(48);
@@ -69,16 +69,16 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
             meta = meta.push(ell(format!("{}  ·  {resume}", done_text(it)), 12.5, TEXT2, INTER));
         }
         HttpStatus::Completed => {
-            meta = meta.push(one_line(size(it.total.unwrap_or(it.downloaded)), 12.5, TEXT2, INTER)).push(dot()).push(tag(src, from_browser(it)));
+            meta = meta.push(tag(src, from_browser(it))).push(one_line(size(it.total.unwrap_or(it.downloaded)), 12.5, TEXT2, INTER));
         }
         HttpStatus::Running => {
+            // The tag leads so a narrow card clips numbers, not the source.
             meta = meta
+                .push(tag(src, from_browser(it)))
                 .push(one_line(done_text(it), 12.5, TEXT2, INTER))
                 .push(dot())
                 .push(icon_w(Icon::Link, 13.0, TEXT2, 2.0))
-                .push(one_line(format!("{} conn", it.connections), 12.5, TEXT2, INTER))
-                .push(dot())
-                .push(tag(src, from_browser(it)));
+                .push(one_line(format!("{} conn", it.connections), 12.5, TEXT2, INTER));
         }
     }
     let meta = fit(meta);
@@ -129,7 +129,7 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         DownloadStatus::Paused => TEXT2,
         _ => TEXT,
     };
-    let shown = if it.status == HttpStatus::Completed { 1.0 } else { frac.unwrap_or(0.0) };
+    let shown = if it.status == HttpStatus::Completed { 1.0 } else { frac.unwrap_or(0.0) as f32 };
     let prog = row![
         bar(shown, status_fill(st), 10.0),
         container(one_line(pct, 13.5, pct_color, INTER_SEMIBOLD)).width(46).align_x(Horizontal::Right),
@@ -168,7 +168,13 @@ pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
                 .spacing(6)
                 .align_y(Alignment::Center),
             canvas(g).width(FILL).height(104),
-            row![t("peak", 11.5, TEXT3), hfill(), t(format!("{} max", rate(max as u64)), 11.5, TEXT3)],
+            row![
+                t(match s.range { GraphRange::M1 => "1 min ago", GraphRange::M10 => "10 min ago", GraphRange::H1 => "1 hr ago" }, 11.5, TEXT3),
+                hfill(),
+                t(format!("{} max", rate(max as u64)), 11.5, TEXT3),
+                hfill(),
+                t("now", 11.5, TEXT3)
+            ],
         ]
         .spacing(10),
     )
@@ -244,21 +250,19 @@ pub fn incoming_sheet<'a>(s: &'a State, i: &'a crate::state::Incoming) -> El<'a>
         _ => one_line(clip(&short_dir(&origin), 40), 12.5, TEXT, INTER_MEDIUM).into(),
     };
     let engine = match link {
-        Link::Http(_) => format!("Direct download, {} connections", s.prefs.http_connections),
-        _ => "Torrent".to_string(),
+        Link::Http(_) => format!("{} connections", s.prefs.http_connections),
+        _ => "BitTorrent".to_string(),
     };
     let more = s.incoming.len() - 1;
     let mut actions = Row::new().spacing(8).align_y(Alignment::Center);
+    if more > 0 {
+        actions = actions.push(t(format!("{more} more waiting"), 12.5, TEXT3));
+    }
     actions = actions.push(hfill()).push(pill(None, "Skip", Some(Message::IncomingSkip), theme::ghost, TEXT2));
     if more > 0 {
         actions = actions.push(pill(None, "Add all", Some(Message::IncomingAddAll), theme::tonal, TEXT));
     }
     actions = actions.push(pill(Some(Icon::Down), "Add", Some(Message::IncomingAdd), theme::primary, Color::WHITE));
-    let queue_note: El<'a> = if more > 0 {
-        t(format!("{more} more link{} waiting", if more == 1 { "" } else { "s" }), 12.0, TEXT3).into()
-    } else {
-        space().into()
-    };
     container(
         column![
             row![
@@ -281,7 +285,6 @@ pub fn incoming_sheet<'a>(s: &'a State, i: &'a crate::state::Incoming) -> El<'a>
             .padding([14, 18])
             .style(theme::card_r(18.0)),
             actions,
-            queue_note,
         ]
         .spacing(18),
     )

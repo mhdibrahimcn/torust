@@ -328,6 +328,8 @@ pub struct Integration {
     pub browsers: Vec<(Browser, HostState)>,
     /// The unpacked extension, when this install can find it.
     pub extension_dir: Option<PathBuf>,
+    /// The folder holds a loadable extension (built, not just manifests).
+    pub extension_ready: bool,
     pub extension_id: String,
     /// An app drained the browser inbox in the last 15 s.
     pub inbox_live: bool,
@@ -1874,5 +1876,161 @@ mod tests {
         assert_eq!(s.hovered_result.as_deref(), Some("b"));
         s.update(Message::UnhoverResult("b".into()));
         assert_eq!(s.hovered_result, None);
+    }
+
+    fn hitem(id: &str, status: HttpStatus, speed: u64, added_at: i64) -> HttpItem {
+        HttpItem {
+            id: id.into(),
+            request: DownloadRequest::new(format!("https://cdn.example.org/{id}.bin")),
+            name: None,
+            dir: "/tmp/dl".into(),
+            path: None,
+            status,
+            total: Some(1000),
+            downloaded: 400,
+            speed,
+            eta_secs: Some(10),
+            connections: if status == HttpStatus::Running { 16 } else { 0 },
+            resumable: true,
+            error: None,
+            added_at,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn add_field_routes_torrents_and_web_links() {
+        assert_eq!(classify_input("https://cdn.example.org/a.iso"), Some(AddRequest::Http("https://cdn.example.org/a.iso".into())));
+        assert_eq!(classify_input("torust://add?url=https://h/x.torrent"), Some(AddRequest::TorrentLink("https://h/x.torrent".into())));
+        assert!(classify_input("ftp://h/x.iso").is_none());
+        let mut s = st();
+        s.update(Message::MagnetInput("https://cdn.example.org/a.iso".into()));
+        let fx = s.update(Message::SubmitMagnet);
+        assert_eq!(fx, vec![Effect::Http(HttpOp::Add(DownloadRequest::new("https://cdn.example.org/a.iso")))]);
+        s.update(Message::MagnetInput(format!("magnet:?xt=urn:btih:{HASH}")));
+        assert!(matches!(&s.update(Message::SubmitMagnet)[0], Effect::AddMagnet { .. }));
+    }
+
+    #[test]
+    fn http_items_merge_into_the_list_newest_first() {
+        let mut s = st();
+        let now = Instant::now();
+        let mut t = item("t", DownloadStatus::Downloading, 0.5, 1_000);
+        t.added_at = 2_000_000; // ms
+        s.update(snap(vec![t], now));
+        s.update(Message::HttpItems(
+            vec![hitem("h1", HttpStatus::Running, 5_000, 1_000), hitem("h2", HttpStatus::Completed, 0, 3_000), hitem("h3", HttpStatus::Paused, 0, 500)],
+            now,
+        ));
+        let ids: Vec<String> = s
+            .visible_rows()
+            .iter()
+            .map(|r| match r {
+                DlRow::Torrent(i) => i.id.clone(),
+                DlRow::Http(h) => h.id.clone(),
+            })
+            .collect();
+        assert_eq!(ids, ["h2", "t", "h1", "h3"]);
+        assert_eq!(s.count(DlFilter::Active), 2);
+        assert_eq!(s.count(DlFilter::Paused), 1);
+        assert_eq!(s.total_down(), 6_000);
+        assert_eq!(s.download_count(), 3, "finished direct downloads are not counted");
+        assert_eq!(s.http_active(), (1, 16));
+        assert_eq!(s.samples["h1"].len(), 1);
+        // a torrent snapshot keeps the HTTP samples and selection
+        s.update(Message::Select("h1".into()));
+        s.update(snap(vec![], now + Duration::from_secs(2)));
+        assert!(s.samples.contains_key("h1"));
+        assert_eq!(s.selected.as_deref(), Some("h1"));
+        // gone from the queue: selection and samples go too
+        s.update(Message::HttpItems(vec![], now + Duration::from_secs(3)));
+        assert_eq!(s.selected, None);
+        assert!(!s.samples.contains_key("h1"));
+    }
+
+    #[test]
+    fn http_actions_go_to_the_http_queue() {
+        let mut s = st();
+        s.update(snap(vec![item("t", DownloadStatus::Downloading, 0.5, 1)], Instant::now()));
+        s.update(Message::HttpItems(vec![hitem("h", HttpStatus::Running, 10, 1)], Instant::now()));
+        assert_eq!(s.update(Message::Pause("h".into())), vec![Effect::Http(HttpOp::Pause("h".into()))]);
+        assert_eq!((s.http[0].status, s.http[0].speed), (HttpStatus::Paused, 0));
+        assert_eq!(s.update(Message::Resume("h".into())), vec![Effect::Http(HttpOp::Resume("h".into()))]);
+        assert_eq!(s.http[0].status, HttpStatus::Queued);
+        assert_eq!(s.update(Message::Cancel("h".into())), vec![Effect::Http(HttpOp::Cancel("h".into()))]);
+        assert_eq!(s.http[0].status, HttpStatus::Failed);
+        assert!(s.update(Message::Cancel("h".into())).is_empty(), "already stopped");
+        assert_eq!(s.update(Message::Retry("h".into())), vec![Effect::Http(HttpOp::Retry("h".into()))]);
+        // torrents still go to the torrent engine
+        assert_eq!(s.update(Message::Pause("t".into())), vec![Effect::Pause("t".into())]);
+        s.update(Message::AskRemove("h".into()));
+        assert_eq!(s.confirm.as_ref().unwrap().name, "h.bin");
+        s.update(Message::ConfirmDeleteFiles(true));
+        let fx = s.update(Message::ConfirmOk);
+        assert_eq!(fx[0], Effect::Http(HttpOp::Remove { id: "h".into(), delete_files: true }));
+        assert!(s.http.is_empty());
+        assert_eq!(s.items.len(), 1);
+    }
+
+    #[test]
+    fn opened_links_wait_for_confirmation() {
+        let mut s = st();
+        let fx = s.update(Message::LinksOpened(vec![
+            format!("magnet:?xt=urn:btih:{HASH}"),
+            format!("magnet:?xt=urn:btih:{HASH}&dn=dup"),
+            "https://cdn.example.org/a.iso".into(),
+            "/x/b.torrent".into(),
+            "javascript:alert(1)".into(),
+        ]));
+        // nothing starts: the window comes up and a bad link is reported
+        assert_eq!(fx[0], Effect::Raise);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::AddMagnet { .. } | Effect::Http(_) | Effect::LoadTorrentFile(_))));
+        assert!(s.toasts.last().unwrap().error);
+        assert_eq!(s.incoming.len(), 3, "the duplicate magnet is merged");
+        assert!(matches!(&s.update(Message::IncomingAdd)[0], Effect::AddMagnet { .. }));
+        assert!(s.update(Message::IncomingSkip).is_empty());
+        assert_eq!(s.update(Message::IncomingAddAll), vec![Effect::LoadTorrentFile("/x/b.torrent".into())]);
+        assert!(s.incoming.is_empty());
+        // Escape skips one
+        s.update(Message::LinksOpened(vec!["https://a.example/x.zip".into()]));
+        s.update(Message::Escape);
+        assert!(s.incoming.is_empty());
+        // a direct link from outside is tagged so the card says where it came from
+        s.update(Message::LinksOpened(vec!["torust://add?url=https://a.example/y.zip".into()]));
+        assert!(matches!(&s.update(Message::IncomingAdd)[0], Effect::Http(HttpOp::Add(r)) if r.source.as_deref() == Some("link")));
+    }
+
+    #[test]
+    fn a_flood_of_links_is_capped() {
+        let mut s = st();
+        let batch: Vec<String> = (0..30).map(|i| format!("https://a.example/{i}.zip")).collect();
+        s.update(Message::LinksOpened(batch));
+        assert_eq!(s.incoming.len(), LINKS_PER_MINUTE);
+        assert!(s.toasts.last().unwrap().text.contains("10 ignored"));
+    }
+
+    #[test]
+    fn http_settings_reach_the_manager() {
+        let mut s = st();
+        s.update(Message::Nav(View::Settings));
+        s.update(Message::FormHttpConnections("8".into()));
+        s.update(Message::FormHttpLimit("2MB".into()));
+        let fx = s.update(Message::SaveSettings);
+        assert!(fx.contains(&Effect::Http(HttpOp::Configure { connections: 8, speed_limit: Some(2 << 20), dir: "/tmp/dl".into() })));
+        // unchanged: nothing sent
+        let fx = s.update(Message::SaveSettings);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Http(_))));
+    }
+
+    #[test]
+    fn integration_panel_loads_and_installs() {
+        let mut s = st();
+        assert_eq!(s.update(Message::Nav(View::Integration)), vec![Effect::LoadIntegration]);
+        assert_eq!(s.update(Message::InstallBrowser(Some(Browser::Firefox))), vec![Effect::InstallBrowsers(vec![Browser::Firefox])]);
+        assert!(s.integration_busy);
+        assert_eq!(s.update(Message::RemoveBrowser(None)), vec![Effect::UninstallBrowsers(vec![])]);
+        let fx = s.update(Message::BrowserDone(Ok("done".into())));
+        assert!(!s.integration_busy);
+        assert!(fx.contains(&Effect::LoadIntegration));
     }
 }

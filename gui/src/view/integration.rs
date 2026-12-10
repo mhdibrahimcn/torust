@@ -98,6 +98,11 @@ pub fn integration_view(s: &State) -> El<'_> {
 
     let dir_text = i.extension_dir.as_ref().map(|d| short_dir(&d.to_string_lossy())).unwrap_or_else(|| "extension/ in the torust source".into());
     let reveal: Option<Message> = i.extension_dir.clone().map(|d| Message::OpenFolder(d.to_string_lossy().into_owned()));
+    let build: El<'_> = if i.extension_ready {
+        step("1", t("Ready to load: this folder holds the chrome and firefox builds.", 12.5, TEXT2).into())
+    } else {
+        step("1", row![t("Build it once:", 12.5, TEXT2), code("sh extension/build.sh".into())].spacing(8).align_y(Alignment::Center).wrap().into())
+    };
     let load = column![
         row![
             icon(Icon::Folder, 15.0, TEXT2),
@@ -106,7 +111,7 @@ pub fn integration_view(s: &State) -> El<'_> {
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-        step("1", row![t("Build it once:", 12.5, TEXT2), code("sh extension/build.sh".into())].spacing(8).align_y(Alignment::Center).wrap().into()),
+        build,
         step(
             "2",
             row![t("Chrome, Edge, Brave: open", 12.5, TEXT2), code("chrome://extensions".into()), t("turn on Developer mode, Load unpacked, pick", 12.5, TEXT2), code("chrome".into())]

@@ -255,10 +255,8 @@ fn bar<'a>(v: f32, fill: BarFill, girth: f32) -> El<'a> {
 }
 
 fn header<'a>(title: &'a str, sub: El<'a>, action: Option<El<'a>>) -> El<'a> {
-    let mut r = Row::new()
-        .push(column![ts(title, 22.0, TEXT), sub].spacing(6))
-        .push(hfill())
-        .align_y(Alignment::End);
+    // The text takes what the action leaves (it wraps, the action never shrinks).
+    let mut r = Row::new().spacing(16).push(column![ts(title, 22.0, TEXT), sub].spacing(6).width(FILL)).align_y(Alignment::End);
     if let Some(a) = action {
         r = r.push(a);
     }
@@ -275,10 +273,6 @@ fn fab<'a>() -> El<'a> {
     .style(theme::fab)
     .on_press(Message::OpenAdd)
     .into()
-}
-
-fn segmented<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg: impl Fn(T) -> Message + 'a) -> El<'a> {
-    segmented_sized(items, msg, false)
 }
 
 fn segmented_sized<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg: impl Fn(T) -> Message + 'a, compact: bool) -> El<'a> {
@@ -311,16 +305,24 @@ fn empty_state<'a>(ic: Icon, title: &'a str, body: &'a str, action: Option<El<'a
 
 // ---- root ----------------------------------------------------------------------------
 
+/// Below this window width the sidebar folds to icons and side panels that
+/// are only shortcuts step aside, so lists keep room for names.
+pub const COMPACT_BELOW: f32 = 1100.0;
+
 pub fn view(s: &State) -> El<'_> {
+    responsive(move |size| shell(s, size.width < COMPACT_BELOW)).into()
+}
+
+fn shell(s: &State, compact: bool) -> El<'_> {
     let main: El<'_> = match s.view {
-        View::Search => search_view(s),
-        View::Downloads => downloads_view(s),
+        View::Search => search_view(s, compact),
+        View::Downloads => downloads_view(s, compact),
         View::Seeding => seeding_view(s),
         View::History => history_view(s),
         View::Integration => integration_view(s),
         View::Settings => settings_view(s),
     };
-    let body = row![sidebar(s), container(main).width(FILL).height(FILL).style(theme::bg(BG))].height(FILL);
+    let body = row![sidebar(s, compact), container(main).width(FILL).height(FILL).style(theme::bg(BG))].height(FILL);
     let root = container(column![body, status_bar(s)]).style(theme::window).width(FILL).height(FILL);
 
     let mut layers: Vec<El<'_>> = vec![root.into()];
@@ -478,9 +480,13 @@ fn confirm_dialog(c: &Confirm) -> El<'_> {
 
 // ---- sidebar & status bar -----------------------------------------------------------------
 
-fn sidebar(s: &State) -> El<'_> {
+fn sidebar(s: &State, compact: bool) -> El<'_> {
     let nav = |ic: Icon, label: &'static str, v: View, count: Option<usize>| -> El<'_> {
         let on = s.view == v;
+        if compact {
+            let i = container(icon_w(ic, 20.0, if on { ORANGE_TEXT } else { TEXT2 }, 2.0)).center_x(FILL);
+            return button(i).padding([12, 0]).width(FILL).style(theme::nav(on)).on_press(Message::Nav(v)).into();
+        }
         let mut r = Row::new()
             .spacing(12)
             .align_y(Alignment::Center)
@@ -525,6 +531,26 @@ fn sidebar(s: &State) -> El<'_> {
         .into()
     };
 
+    if compact {
+        return container(
+            column![
+                container(logo(44.0)).center_x(FILL).padding(Padding { top: 10.0, bottom: 30.0, ..Padding::ZERO }),
+                nav(Icon::Search, "Search", View::Search, None),
+                nav(Icon::Down, "Downloads", View::Downloads, None),
+                nav(Icon::Up, "Seeding", View::Seeding, None),
+                nav(Icon::History, "History", View::History, None),
+                container(hline()).padding([10, 6]),
+                nav(Icon::Plug, "Integration", View::Integration, None),
+                nav(Icon::Gear, "Settings", View::Settings, None),
+            ]
+            .spacing(4),
+        )
+        .padding(Padding { top: 22.0, right: 10.0, bottom: 14.0, left: 10.0 })
+        .width(72)
+        .height(FILL)
+        .style(theme::sidebar)
+        .into();
+    }
     container(
         column![
             container(logo(96.0)).padding(Padding { top: 6.0, right: 0.0, bottom: 26.0, left: 14.0 }),
@@ -612,7 +638,7 @@ fn status_bar(s: &State) -> El<'_> {
 
 // ---- downloads ------------------------------------------------------------------------------
 
-fn downloads_view(s: &State) -> El<'_> {
+fn downloads_view(s: &State, compact: bool) -> El<'_> {
     let downloading = s.count(DlFilter::Active);
     let queued = s.count(DlFilter::Queued);
     let paused = s.count(DlFilter::Paused);
@@ -634,9 +660,10 @@ fn downloads_view(s: &State) -> El<'_> {
     }
     let sub: El<'_> = rich_text(spans).size(13).into();
 
-    let filters = segmented(
+    let filters = segmented_sized(
         DlFilter::ALL.iter().map(|f| (*f, f.label().to_string(), Some(s.count(*f)), s.filter == *f)).collect(),
         Message::Filter,
+        compact,
     );
 
     let list: El<'_> = if s.items.is_empty() && s.http.is_empty() {
@@ -686,7 +713,7 @@ fn downloads_view(s: &State) -> El<'_> {
 
     let center_col = column![
         header("Downloads", sub, Some(fab())),
-        row![filters, hfill(), one_line("Newest first", 12.5, TEXT3, INTER)].align_y(Alignment::Center),
+        if compact { filters } else { row![filters, hfill(), one_line("Newest first", 12.5, TEXT3, INTER)].align_y(Alignment::Center).into() },
         list,
     ]
     .spacing(16)
@@ -696,6 +723,7 @@ fn downloads_view(s: &State) -> El<'_> {
     let right: El<'_> = match (s.selected_item(), s.selected_http()) {
         (Some(it), _) => inspector(s, it),
         (None, Some(h)) => http_inspector(s, h),
+        (None, None) if compact => return center_col.into(),
         (None, None) => container(vscroll(column![drop_tile(s), shortcuts_card()].spacing(16)))
             .padding([28, 22])
             .width(344)
@@ -1095,7 +1123,7 @@ fn seeders_color(r: &TorrentResult, reports: bool) -> Option<Color> {
     })
 }
 
-fn search_view(s: &State) -> El<'_> {
+fn search_view(s: &State, compact: bool) -> El<'_> {
     let qbox = row![
         text_input("Search movies, shows, anime, games, Linux ISOs…", &s.query)
             .on_input(Message::QueryChanged)
@@ -1116,7 +1144,7 @@ fn search_view(s: &State) -> El<'_> {
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let cats = segmented(
+    let cats = segmented_sized(
         std::iter::once(None)
             .chain(SourceGroup::ORDER.iter().map(|g| Some(*g)))
             .map(|c| {
@@ -1126,6 +1154,7 @@ fn search_view(s: &State) -> El<'_> {
             })
             .collect(),
         Message::Category,
+        compact,
     );
 
     let mut chips = Row::new().spacing(6).align_y(Alignment::Center);
@@ -1237,12 +1266,18 @@ fn search_view(s: &State) -> El<'_> {
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let center_col = column![qbox, cats, meta, table, hints]
+    let center_col = column![qbox, cats, meta, table, fit(hints)]
         .spacing(16)
         .padding(Padding { top: 28.0, right: 28.0, bottom: 16.0, left: 32.0 })
         .width(FILL);
 
-    let mut right = Column::new().spacing(16).push(drop_tile(s));
+    if compact && s.marked.is_empty() {
+        return center_col.into();
+    }
+    let mut right = Column::new().spacing(16);
+    if !compact {
+        right = right.push(drop_tile(s));
+    }
     if !s.marked.is_empty() {
         right = right.push(batch_tray(s));
     }
@@ -1256,7 +1291,9 @@ fn search_view(s: &State) -> El<'_> {
                     .on_press(Message::RecentSearch(q.clone())),
             );
         }
-        right = right.push(column![ts("Recent searches", 12.5, TEXT2), pills.wrap()].spacing(10));
+        if !compact {
+            right = right.push(column![ts("Recent searches", 12.5, TEXT2), pills.wrap()].spacing(10));
+        }
     }
     let right_col = container(vscroll(right)).padding(Padding { top: 28.0, right: 10.0, bottom: 20.0, left: 20.0 }).width(292).height(FILL).style(theme::inspector);
     row![center_col, right_col].into()
