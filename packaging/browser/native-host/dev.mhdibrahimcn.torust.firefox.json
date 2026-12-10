@@ -1,0 +1,7 @@
+{
+  "name": "dev.mhdibrahimcn.torust",
+  "description": "torust download manager",
+  "path": "TORUST_PATH",
+  "type": "stdio",
+  "allowed_extensions": ["torust@mhdibrahimcn.dev"]
+}

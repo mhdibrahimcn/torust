@@ -1,0 +1,17 @@
+body { width: 340px; }
+main { padding: 14px; }
+.brand { display: flex; align-items: center; gap: 8px; }
+.brand img { border-radius: 5px; }
+.actions { justify-content: flex-start; gap: 8px; }
+.access p + p { margin-top: 4px; }
+.access .row { margin-top: 8px; }
+code, kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+  background: var(--line); border-radius: 6px; padding: 1px 5px;
+}
+.recent { list-style: none; margin: 0; padding: 0; }
+.recent li { display: flex; align-items: center; gap: 8px; padding: 6px 0; min-width: 0; }
+.recent li + li { border-top: 1px solid var(--line); }
+.recent .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent .when { color: var(--muted); font-size: 11px; flex: none; font-variant-numeric: tabular-nums; }
+.hint { text-align: center; }
