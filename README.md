@@ -8,13 +8,13 @@
 
 A terminal torrent finder and downloader, written in Rust. One search checks a short list of sources at once, and whatever you pick downloads straight to your computer.
 
-torust is a Rust port of [torlink](https://github.com/baairon/torlink) by bairon (MIT). Same features, same keys, same JSON output. The download engine is [librqbit](https://github.com/ikatson/rqbit) instead of WebTorrent, and the interface is [ratatui](https://ratatui.rs) instead of ink.
+torust is a Rust port of [torlink](https://github.com/baairon/torlink) by bairon (MIT). The same features, keys and JSON output as torlink, apart from the known gaps listed below. The download engine is [librqbit](https://github.com/ikatson/rqbit) instead of WebTorrent, and the interface is [ratatui](https://ratatui.rs) instead of ink.
 
 **Website:** https://mhdibrahimcn.github.io/torust/
 
-## How much faster
+## How much faster than torlink
 
-Measured on one MacBook Pro (2018, Intel), torlink 1.12.0 against torust 0.1.0, same 2 GB file, downloaded over localhost. Both copies were checked byte for byte.
+Measured on one MacBook Pro (2018, Intel), torlink 1.12.0 against torust 0.1.0, same 2 GB file, downloaded over localhost. Both copies were checked byte for byte. Results will vary by machine and network. We have not compared torust against qBittorrent, Transmission, aria2 or rqbit.
 
 | Test | torlink (TypeScript) | torust (Rust) | Change |
 | --- | --- | --- | --- |
@@ -25,17 +25,27 @@ Measured on one MacBook Pro (2018, Intel), torlink 1.12.0 against torust 0.1.0, 
 | Memory while downloading | 268 MB | 13 MB | 95% less |
 | Memory while searching | 117 MB | 12 MB | 90% less |
 | CPU time per search | 0.95 s | 0.11 s | 88% less |
-| Install | Node 22 + node_modules | one 16 MB binary | no runtime |
+| Install | Node 22 + node_modules | one 16 MB binary | no Node runtime |
 
-On a normal home connection the swarm and your line usually set the download speed, so expect the biggest gains in CPU, memory and startup, and in download speed on fast connections or with many torrents at once.
+On the real internet, peers and your own connection usually cap download speed, so expect the biggest gains in CPU, memory and startup.
 
 ## Install
 
-You need Rust (https://rustup.rs).
+macOS and Linux:
+
+```sh
+curl -fsSL https://mhdibrahimcn.github.io/torust/install.sh | sh
+torust
+```
+
+The script downloads the latest release binary for your OS and CPU, checks its SHA-256, and installs it to `~/.local/bin` (no sudo). Set `TORUST_INSTALL_DIR` to change that, or `TORUST_VERSION` to pin a release.
+
+Windows: download `torust-x86_64-pc-windows-msvc.zip` from [Releases](https://github.com/mhdibrahimcn/torust/releases).
+
+From source (needs [Rust](https://rustup.rs)):
 
 ```sh
 cargo install --locked --git https://github.com/mhdibrahimcn/torust torust
-torust
 ```
 
 ## Use
@@ -79,6 +89,10 @@ Settings use `TORUST_*` environment variables (`TORUST_MAX_DOWNLOADS`, `TORUST_I
 ## Use it lawfully
 
 torust is a general-purpose BitTorrent client. Only download and share what you have the right to. Seeding uploads data and shows your IP address to other peers; use `--interface` with a VPN if that matters to you.
+
+## How it was made
+
+Ported in about a day with T3 Code and Claude: four Claude Opus agents ported the search sources, the download engine, the terminal UI and the CLI in parallel (about 12k lines of TypeScript), then the pieces were merged, tested and benchmarked.
 
 ## License
 
