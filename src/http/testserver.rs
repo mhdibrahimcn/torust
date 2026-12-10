@@ -66,6 +66,9 @@ pub struct Cfg {
     pub signed_redirects: bool,
     /// A different strong ETag on every response (load-balanced backends).
     pub etag_per_request: bool,
+    /// After this many requests, switch to this body and ETag (the file
+    /// changes between the probe and the segment requests).
+    pub change_after: Option<(usize, Body, String)>,
 }
 
 impl Default for Cfg {
@@ -83,6 +86,7 @@ impl Default for Cfg {
             fail_next: None,
             signed_redirects: false,
             etag_per_request: false,
+            change_after: None,
         }
     }
 }
@@ -160,9 +164,18 @@ impl Server {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
-        self.log.lock().push(Logged { path: path.clone(), host: headers.get("host").cloned(), headers: headers.clone() });
+        let seen = {
+            let mut log = self.log.lock();
+            log.push(Logged { path: path.clone(), host: headers.get("host").cloned(), headers: headers.clone() });
+            log.len()
+        };
         let (cfg, cut, fail) = {
             let mut c = self.cfg.lock();
+            if matches!(&c.change_after, Some((n, _, _)) if seen > *n) {
+                let (_, body, etag) = c.change_after.take().unwrap();
+                c.body = body;
+                c.etag = Some(etag);
+            }
             let cut = c.cut_next > 0;
             if cut {
                 c.cut_next -= 1;

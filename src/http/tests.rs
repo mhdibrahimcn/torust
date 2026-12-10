@@ -149,23 +149,14 @@ async fn etag_change_restarts_cleanly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn if_range_200_mid_download_restarts() {
-    // Probe sees v1, then the file changes before the segment requests.
+    // The probe sees v1; the file changes before the segment requests, so
+    // they carry If-Range "v1" and get a 200 back.
     let body = pattern_body(8 * MIB, 5);
-    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(8 * MIB), ..Default::default() }).await;
-    let dir = temp_dir("ifrange");
-    let s2 = s.clone();
     let new = pattern_body(8 * MIB, 6);
-    let new2 = new.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        s2.set(|c| {
-            c.body = new2;
-            c.etag = Some("\"v2\"".into());
-            c.per_conn_rate = None;
-        });
-    });
+    let s = Server::start(Cfg { body, change_after: Some((1, new.clone(), "\"v2\"".into())), ..Default::default() }).await;
+    let dir = temp_dir("ifrange");
     let p = fetch(&DownloadRequest::new(s.url("/c.bin")), &opts(&dir, 4)).await.unwrap();
-    assert!(std::fs::read(&p).unwrap() == new.to_vec());
+    assert!(std::fs::read(&p).unwrap() == new.to_vec(), "must be the new file, not v1 or a mix");
 }
 
 #[tokio::test]
