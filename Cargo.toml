@@ -49,3 +49,6 @@ encoding_rs = "0.8"
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
