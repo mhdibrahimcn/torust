@@ -647,6 +647,7 @@ fn export_marketing() {
     let mut d = app();
     d.cols = w;
     d.rows = h;
+    let _ = d.submit_query("");
     let mut a = qitem("d1", "ubuntu-24.04.1-desktop-amd64.iso", DownloadStatus::Downloading, 0.64);
     a.total_bytes = 2_100_000_000;
     a.downloaded_bytes = 1_344_000_000;
