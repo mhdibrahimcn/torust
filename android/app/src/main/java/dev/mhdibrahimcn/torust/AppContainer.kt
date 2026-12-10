@@ -2,6 +2,7 @@ package dev.mhdibrahimcn.torust
 
 import android.app.Application
 import android.content.Context
+import java.io.File
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.mhdibrahimcn.torust.data.AppPrefs
@@ -9,6 +10,7 @@ import dev.mhdibrahimcn.torust.data.DeviceConditions
 import dev.mhdibrahimcn.torust.data.EngineSettings
 import dev.mhdibrahimcn.torust.data.FakeTorustRepository
 import dev.mhdibrahimcn.torust.data.RateSampler
+import dev.mhdibrahimcn.torust.data.RustTorustRepository
 import dev.mhdibrahimcn.torust.data.SharedPrefsStore
 import dev.mhdibrahimcn.torust.data.TransferRules
 import dev.mhdibrahimcn.torust.service.AndroidDeviceConditions
@@ -74,12 +76,14 @@ class AppContainer(
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
             val dir = Exporter.defaultDownloadDir(app).absolutePath
             val repo: TorustRepository = if (BuildConfig.USE_FAKE_REPOSITORY) {
+                // Demo build (-Ptorust.demo=true): canned data, no native engine.
                 FakeTorustRepository(scope, SharedPrefsStore(app, "engine"), defaultDir = dir)
             } else {
-                // RustTorustRepository (UniFFI, crate torust-mobile) is wired in by the engine work.
-                FakeTorustRepository(scope, SharedPrefsStore(app, "engine"), defaultDir = dir)
+                // Rust engine (crate torust-mobile): state in filesDir, downloads in the external files dir.
+                RustTorustRepository(File(app.filesDir, "torust").absolutePath, dir)
             }
-            return AppContainer(app, repo, AppPrefs(SharedPrefsStore(app, "ui")), AndroidDeviceConditions(app), scope)
+            val prefs = AppPrefs(SharedPrefsStore(app, "ui"), demoRecents = BuildConfig.USE_FAKE_REPOSITORY)
+            return AppContainer(app, repo, prefs, AndroidDeviceConditions(app), scope)
         }
     }
 }

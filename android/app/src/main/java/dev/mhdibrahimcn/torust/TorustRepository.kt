@@ -4,9 +4,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * The single seam between the UI and the engine. [FakeTorustRepository] backs the UI
- * today; `RustTorustRepository` (UniFFI crate `torust-mobile`, namespace "torust")
- * implements the same interface later. Data classes mirror `src/types.rs`.
+ * The single seam between the UI and the engine. `RustTorustRepository` (UniFFI) backs the app;
+ * [dev.mhdibrahimcn.torust.data.FakeTorustRepository] backs demo builds (`-Ptorust.demo=true`) and JVM tests.
+ * Both
+ * implement this interface. Data classes mirror `src/types.rs`.
  */
 interface TorustRepository {
     val downloads: StateFlow<List<DownloadItem>>

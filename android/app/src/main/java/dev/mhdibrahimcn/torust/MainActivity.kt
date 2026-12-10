@@ -10,6 +10,11 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import dev.mhdibrahimcn.torust.data.InputParser
@@ -32,7 +37,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val c = container
         setContent {
-            TorustTheme { TorustAppUi(c) }
+            TorustTheme {
+                // Test tags double as resource ids so adb/uiautomator can find nodes.
+                Box(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) { TorustAppUi(c) }
+            }
         }
         if (savedInstanceState == null) handleIntent(intent)
         askForNotifications()

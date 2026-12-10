@@ -55,6 +55,8 @@ class TorustUiTest {
 
     @Before
     fun noNetworkRules() {
+        // These tests script the demo data: run them on a `-Ptorust.demo=true` build.
+        org.junit.Assume.assumeTrue("demo build only", BuildConfig.USE_FAKE_REPOSITORY)
         // The emulator's network may count as metered; keep Wi-Fi-only from pausing the demo.
         runBlocking { container.engineSettings.update { it.copy(wifiOnly = false) } }
         container.rules.resumeAnyway()

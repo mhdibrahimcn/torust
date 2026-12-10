@@ -17,12 +17,32 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // true = FakeTorustRepository with demo data; false = Rust engine (wired in later).
-        buildConfigField("boolean", "USE_FAKE_REPOSITORY", "true")
+        // The ABIs android/build-rust.sh builds libtorust_mobile.so for (drops JNA's extra ones).
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+        // Rust engine by default. `-Ptorust.demo=true` builds the demo app on FakeTorustRepository
+        // (canned data, no native code needed); the Compose UI tests in androidTest expect it.
+        val demo = providers.gradleProperty("torust.demo").map { it.toBoolean() }.getOrElse(false)
+        buildConfigField("boolean", "USE_FAKE_REPOSITORY", demo.toString())
+    }
+
+    // Release signing from env (keystore lives outside the repo):
+    // TORUST_KEYSTORE, TORUST_KEYSTORE_PASSWORD, TORUST_KEY_ALIAS, TORUST_KEY_PASSWORD.
+    val releaseKeystore = providers.environmentVariable("TORUST_KEYSTORE").orNull
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = providers.environmentVariable("TORUST_KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("TORUST_KEY_ALIAS").getOrElse("torust")
+                keyPassword = providers.environmentVariable("TORUST_KEY_PASSWORD").orNull
+                    ?: providers.environmentVariable("TORUST_KEYSTORE_PASSWORD").orNull
+            }
+        }
     }
 
     buildTypes {
         release {
+            if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -74,6 +94,8 @@ dependencies {
     implementation(libs.compose.ui.tooling.preview)
     implementation(libs.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
+    // UniFFI bindings load libtorust_mobile.so through JNA.
+    implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)
 

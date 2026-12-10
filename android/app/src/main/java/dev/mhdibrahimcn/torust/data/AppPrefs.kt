@@ -27,7 +27,7 @@ data class UiSettings(
     val historyClearedAt: Long = 0,
 )
 
-class AppPrefs(private val store: KeyValueStore) {
+class AppPrefs(private val store: KeyValueStore, private val demoRecents: Boolean = true) {
     private val _state = MutableStateFlow(load())
     val state: StateFlow<UiSettings> = _state.asStateFlow()
     val value: UiSettings get() = _state.value
@@ -75,6 +75,7 @@ class AppPrefs(private val store: KeyValueStore) {
     }
 
     private fun defaultRecents(): List<RecentSearch> {
+        if (!demoRecents) return emptyList()
         val n = System.currentTimeMillis()
         return listOf(
             RecentSearch("fedora 43", n - 3_600_000, 12),

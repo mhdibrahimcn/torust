@@ -3,7 +3,7 @@
 pub mod args;
 pub mod get;
 pub mod help;
-pub mod netif;
+pub use crate::util::netif;
 
 pub use args::{is_info_hash, parse_cli_args, valid_port, CliCommand};
 

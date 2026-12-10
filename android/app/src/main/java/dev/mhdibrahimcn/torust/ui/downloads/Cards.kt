@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -128,6 +129,28 @@ fun SwipeRow(
             crossed = past
         }
     }
+    // SwipeToDismissBox re-runs onDismiss when the lambda changes while the box is still
+    // swiped (the toggle flips `paused`, which recomposes the row before reset() settles).
+    // A stable lambda plus a one-shot guard per gesture keeps one swipe = one toggle.
+    val toggle by rememberUpdatedState(onToggle)
+    val remove by rememberUpdatedState(onRemove)
+    val dismiss: (SwipeToDismissBoxValue) -> Unit = remember(state) {
+        var lastToggle = 0L
+        { value ->
+            when (value) {
+                SwipeToDismissBoxValue.StartToEnd -> {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (now - lastToggle > 800) {
+                        lastToggle = now
+                        toggle()
+                    }
+                    scope.launch { state.reset() }
+                }
+                SwipeToDismissBoxValue.EndToStart -> remove()
+                SwipeToDismissBoxValue.Settled -> Unit
+            }
+        }
+    }
     SwipeToDismissBox(
         state = state,
         modifier = modifier.semantics {
@@ -136,16 +159,7 @@ fun SwipeRow(
                 CustomAccessibilityAction("Remove") { onRemove(); true },
             )
         },
-        onDismiss = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd -> {
-                    onToggle()
-                    scope.launch { state.reset() }
-                }
-                SwipeToDismissBoxValue.EndToStart -> onRemove()
-                SwipeToDismissBoxValue.Settled -> Unit
-            }
-        },
+        onDismiss = dismiss,
         backgroundContent = {
             val dir = state.dismissDirection
             val fraction = runCatching { state.progress }.getOrDefault(0f)

@@ -193,15 +193,21 @@ pub fn watch_in(dir: PathBuf) -> tokio::sync::mpsc::Receiver<Claim> {
     tokio::spawn(async move {
         let _ = ensure_dir(&dir);
         let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        use notify::Watcher;
-        let watcher = notify::recommended_watcher(move |_res: notify::Result<notify::Event>| {
-            let _ = ntx.send(());
-        })
-        .and_then(|mut w| w.watch(&dir, notify::RecursiveMode::NonRecursive).map(|_| w));
-        if let Err(e) = &watcher {
-            tracing::debug!(target: "torust::http", "inbox watcher unavailable, polling: {e}");
-        }
-        let _keep = watcher.ok();
+        // File watching needs `notify` (tui feature); the lean core polls.
+        #[cfg(feature = "tui")]
+        let _keep = {
+            use notify::Watcher;
+            let watcher = notify::recommended_watcher(move |_res: notify::Result<notify::Event>| {
+                let _ = ntx.send(());
+            })
+            .and_then(|mut w| w.watch(&dir, notify::RecursiveMode::NonRecursive).map(|_| w));
+            if let Err(e) = &watcher {
+                tracing::debug!(target: "torust::http", "inbox watcher unavailable, polling: {e}");
+            }
+            watcher.ok()
+        };
+        #[cfg(not(feature = "tui"))]
+        let _keep = ntx;
         let mut poll = tokio::time::interval(Duration::from_secs(2));
         let mut last_beat: Option<std::time::Instant> = None;
         loop {
