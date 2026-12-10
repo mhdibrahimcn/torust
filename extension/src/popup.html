@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>torust</title>
+  <link rel="stylesheet" href="ui.css">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="stack">
+    <header class="row">
+      <div class="brand"><img src="icons/icon-32.png" width="20" height="20" alt=""><h1>torust</h1></div>
+      <span class="pill" id="status" title=""><span class="dot" id="status-dot"></span><span id="status-text">Checking…</span></span>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <label for="enabled">Send downloads to torust</label>
+        <span class="switch"><input type="checkbox" id="enabled"><span></span></span>
+      </div>
+      <div class="row">
+        <label for="minsize">Skip files smaller than</label>
+        <span><input type="number" id="minsize" min="0" step="1"> <span class="muted">MB</span></span>
+      </div>
+    </section>
+
+    <section class="card access" id="access" hidden>
+      <p><strong>Allow site access?</strong></p>
+      <p class="muted small">Some files only download when you're signed in. With site access, torust gets the cookies for that one file's address, so these downloads work. Cookies go only to the torust app on this computer.</p>
+      <div class="row"><span></span><button class="btn primary" id="grant">Allow</button></div>
+    </section>
+
+    <section class="card" id="missing" hidden>
+      <p><strong>torust isn't connected</strong></p>
+      <p class="muted small">Downloads stay in the browser until it is. Install torust, then run <code>torust browser install</code> and restart the browser.</p>
+    </section>
+
+    <div class="row actions">
+      <button class="btn primary" id="open">Open torust</button>
+      <button class="btn" id="rules">Rules</button>
+    </div>
+    <p class="muted small" id="open-msg" hidden></p>
+
+    <section>
+      <h2>Recent</h2>
+      <ol class="recent" id="recent"><li class="muted small">Nothing sent yet.</li></ol>
+    </section>
+
+    <p class="muted small hint">Hold <kbd id="altkey">Alt</kbd> while clicking a link to keep it in the browser.</p>
+  </main>
+  <script src="common.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

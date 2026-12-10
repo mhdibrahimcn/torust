@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>torust rules</title>
+  <link rel="stylesheet" href="ui.css">
+  <style>
+    main { max-width: 640px; margin: 0 auto; padding: 28px 20px 40px; }
+    header { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+    header img { border-radius: 8px; }
+    .card label.title { font-weight: 600; display: block; }
+    .card .help { margin-top: 2px; }
+    .card textarea { margin-top: 8px; }
+    footer { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; }
+  </style>
+</head>
+<body>
+  <main class="stack">
+    <header><img src="icons/icon-48.png" width="32" height="32" alt=""><h1>torust rules</h1></header>
+
+    <section class="card">
+      <div class="row">
+        <div><label class="title" for="enabled">Send downloads to torust</label>
+          <p class="muted small help">Files that match these rules go to torust instead of the browser.</p></div>
+        <span class="switch"><input type="checkbox" id="enabled"><span></span></span>
+      </div>
+      <div class="row">
+        <div><label class="title" for="minsize">Minimum size (MB)</label>
+          <p class="muted small help">Smaller files stay in the browser. Used only when the size is known.</p></div>
+        <input type="number" id="minsize" min="0" step="1">
+      </div>
+    </section>
+
+    <section class="card">
+      <label class="title" for="extensions">File types</label>
+      <p class="muted small help">Extensions, separated by spaces. Video, audio and archive MIME types also count when the option below is on.</p>
+      <textarea id="extensions" spellcheck="false"></textarea>
+      <div class="row">
+        <label for="usemime">Also match by MIME type</label>
+        <span class="switch"><input type="checkbox" id="usemime"><span></span></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <label class="title" for="blocklist">Never capture on these sites</label>
+      <p class="muted small help">One domain per line. <code>example.com</code> also covers its subdomains. Checked against the file's address and the page you were on.</p>
+      <textarea id="blocklist" spellcheck="false" placeholder="example.com"></textarea>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <div><label class="title" for="magnets">Open magnet links in torust</label>
+          <p class="muted small help">Clicks on <code>magnet:</code> links go to torust. If torust can't be reached, your usual app opens them.</p></div>
+        <span class="switch"><input type="checkbox" id="magnets"><span></span></span>
+      </div>
+      <div class="row">
+        <div><label class="title" for="altbypass">Hold <span id="altkey">Alt</span> to skip torust</label>
+          <p class="muted small help">Hold the key while clicking a link to keep that download in the browser.</p></div>
+        <span class="switch"><input type="checkbox" id="altbypass"><span></span></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <div><label class="title">Site access</label>
+          <p class="muted small help" id="access-text">Lets torust get the cookies for the file being downloaded, so downloads that need you to be signed in work. Only that file's cookies are sent, and only to torust on this computer.</p></div>
+        <button class="btn primary" id="grant">Allow</button>
+      </div>
+    </section>
+
+    <footer>
+      <span class="muted small" id="saved">Changes save automatically.</span>
+      <button class="btn" id="reset">Restore defaults</button>
+    </footer>
+  </main>
+  <script src="common.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

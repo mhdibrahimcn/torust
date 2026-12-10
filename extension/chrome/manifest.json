@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "torust",
+  "short_name": "torust",
+  "version": "0.1.0",
+  "description": "Send downloads, magnet links and torrent files to the torust download manager.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoqNNmg5aF2rOXGc88ATk0PeAu2o3NfQ//lNAjkteVpdNT3l0gbbt5Oghl+5k+if10UIl7bsn+BSona9+DBjr0UDvYSWESUloih3Bk5EWmnC5SB/T2PpPLZYle6EbPG9B/OIftXxJTKwereWqIcHBu9wW1z8+GzWZq7WY77aJNdj/9O5Ni1FCLKmGNGskF68fzeW8rmNiapbT3Qw8bM2quL+FTJifUA9Xm9cvKuAv8bKEw1Byw42Iccf9L3CQbjGTI+j11l7z1lppPjzg7MnWFRW3u8XItOGXfqcG4qrZwdwLRTI0MapaiitYZNOsApkwZ9yUse3j4hMk+Pw3YwPzLQIDAQAB",
+  "minimum_chrome_version": "110",
+  "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
+  "action": {
+    "default_title": "torust",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" }
+  },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies"],
+  "optional_host_permissions": ["<all_urls>"],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

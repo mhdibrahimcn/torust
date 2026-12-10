@@ -1,0 +1,7 @@
+# Build output: targets get a copy of src/ from build.sh; only their manifests are tracked.
+/dist/
+/chrome/*
+!/chrome/manifest.json
+/firefox/*
+!/firefox/manifest.json
+*.pem

@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "torust",
+  "short_name": "torust",
+  "version": "0.1.0",
+  "description": "Send downloads, magnet links and torrent files to the torust download manager.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "torust@mhdibrahimcn.dev",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  },
+  "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
+  "action": {
+    "default_title": "torust",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" }
+  },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "background": { "scripts": ["common.js", "background.js"] },
+  "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies"],
+  "optional_host_permissions": ["<all_urls>"],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
