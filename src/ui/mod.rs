@@ -185,7 +185,10 @@ async fn event_loop(
             break;
         }
         if redraw {
-            term.draw(|f| render::draw(app, f))?;
+            term.draw(|f| {
+                render::draw(app, f);
+                theme::fit_colors(f.buffer_mut());
+            })?;
             let active = app.active_count();
             if active != title_active {
                 title_active = active;

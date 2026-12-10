@@ -115,6 +115,105 @@ pub fn logo_color(row: usize, col: usize, line_len: usize) -> Color {
     }
 }
 
+// --- color depth -------------------------------------------------------------
+
+/// True when the terminal understands 24-bit `38;2;r;g;b` colors.
+/// macOS Terminal.app (before macOS 26) does not: it reads the r/g/b numbers
+/// as separate SGR codes, so a channel of 8 hides text and 7 reverses it.
+/// `TORUST_COLOR=truecolor|256` overrides the guess.
+pub fn truecolor() -> bool {
+    static TC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TC.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
+        detect_truecolor(&var("TORUST_COLOR"), &var("COLORTERM"), &var("TERM_PROGRAM"), &var("TERM"))
+    })
+}
+
+pub fn detect_truecolor(force: &str, colorterm: &str, term_program: &str, term: &str) -> bool {
+    match force {
+        "truecolor" | "24bit" | "rgb" => return true,
+        "256" | "ansi" | "8bit" => return false,
+        _ => {}
+    }
+    if colorterm == "truecolor" || colorterm == "24bit" {
+        return true;
+    }
+    if term_program == "apple_terminal" {
+        return false;
+    }
+    if term.contains("direct") || term.contains("truecolor") {
+        return true;
+    }
+    matches!(
+        term_program,
+        "iterm.app" | "wezterm" | "ghostty" | "vscode" | "hyper" | "tabby" | "warpterminal" | "rio" | "alacritty" | "kitty"
+    ) || term.contains("kitty") || term.contains("alacritty") || term.contains("ghostty")
+}
+
+/// Nearest xterm-256 palette index for an RGB color.
+pub fn to_256(r: u8, g: u8, b: u8) -> u8 {
+    const LV: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let near = |v: u8| -> usize {
+        (0..6).min_by_key(|&i| (LV[i] as i32 - v as i32).abs()).unwrap()
+    };
+    let (ri, gi, bi) = (near(r), near(g), near(b));
+    let cube = (16 + 36 * ri + 6 * gi + bi) as u8;
+    let d = |a: (i32, i32, i32)| {
+        let (x, y, z) = (a.0 - r as i32, a.1 - g as i32, a.2 - b as i32);
+        x * x + y * y + z * z
+    };
+    let cube_d = d((LV[ri] as i32, LV[gi] as i32, LV[bi] as i32));
+    let avg = (r as i32 + g as i32 + b as i32) / 3;
+    let gi2 = ((avg - 8).max(0) / 10).min(23);
+    let gv = 8 + 10 * gi2;
+    if d((gv, gv, gv)) < cube_d { (232 + gi2) as u8 } else { cube }
+}
+
+/// Rewrite every RGB cell color to the 256-color palette (no-op on truecolor terminals).
+pub fn fit_colors(buf: &mut ratatui::buffer::Buffer) {
+    if truecolor() {
+        return;
+    }
+    downgrade(buf);
+}
+
+pub fn downgrade(buf: &mut ratatui::buffer::Buffer) {
+    let map = |c: Color| match c {
+        Color::Rgb(r, g, b) => Color::Indexed(to_256(r, g, b)),
+        other => other,
+    };
+    for cell in buf.content.iter_mut() {
+        cell.fg = map(cell.fg);
+        cell.bg = map(cell.bg);
+        cell.underline_color = map(cell.underline_color);
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+    #[test]
+    fn detects_terminals() {
+        assert!(!detect_truecolor("", "", "apple_terminal", "xterm-256color"));
+        assert!(detect_truecolor("", "truecolor", "apple_terminal", "xterm-256color"));
+        assert!(detect_truecolor("", "", "iterm.app", "xterm-256color"));
+        assert!(!detect_truecolor("256", "truecolor", "", ""));
+        assert!(detect_truecolor("truecolor", "", "apple_terminal", ""));
+        assert!(!detect_truecolor("", "", "", "xterm-256color"));
+    }
+    #[test]
+    fn maps_to_palette() {
+        assert_eq!(to_256(0, 0, 0), 16);
+        assert_eq!(to_256(255, 255, 255), 231);
+        assert_eq!(to_256(0xf7, 0x4c, 0x00), 202); // rust orange
+        assert!((232..=255).contains(&to_256(0x30, 0x30, 0x30)));
+        let mut b = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 2, 1));
+        b.content[0].fg = Color::Rgb(0xf7, 0x4c, 0x00);
+        downgrade(&mut b);
+        assert_eq!(b.content[0].fg, Color::Indexed(202));
+    }
+}
+
 // --- sheen ---------------------------------------------------------------
 pub const SHEEN_PEAK: Color = hex(0xfff1e6);
 pub const SHEEN_RADIUS: f64 = 4.5;

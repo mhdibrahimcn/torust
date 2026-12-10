@@ -587,3 +587,91 @@ fn export_screens() {
     }
     std::fs::write(path, page).unwrap();
 }
+
+/// Dev aid: `TORUST_SHOTS=/path/out.html cargo test export_marketing -- --ignored`
+/// writes a search and a downloads screen with open-content demo data.
+#[test]
+#[ignore]
+fn export_marketing() {
+    use ratatui::style::{Color, Modifier};
+    fn html(a: &App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render::draw(a, f)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let css = |c: Color, d: &str| match c {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Color::Reset => d.to_string(),
+            other => format!("{other}").to_lowercase(),
+        };
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                let c = &buf[(x, y)];
+                let mut st = format!("color:{}", css(c.fg, "#f2e8e1"));
+                if c.bg != Color::Reset {
+                    st += &format!(";background:{}", css(c.bg, "transparent"));
+                }
+                if c.modifier.contains(Modifier::BOLD) { st += ";font-weight:700"; }
+                if c.modifier.contains(Modifier::DIM) { st += ";opacity:.55"; }
+                let sym = c.symbol().replace('&', "&amp;").replace('<', "&lt;");
+                out += &format!("<span style=\"{st}\">{sym}</span>");
+            }
+            out.push('\n');
+        }
+        out
+    }
+    let (w, h) = (100u16, 26u16);
+    let mut s = app();
+    s.cols = w;
+    s.rows = h;
+    let fx = s.submit_query("blender open movie");
+    let gen = match &fx[..] {
+        [Effect::Search { gen, .. }] => *gen,
+        other => panic!("expected a search, got {other:?}"),
+    };
+    let rows = vec![
+        res("a1", "Tears of Steel 2012 4K", "yts", 842, 6_480_000_000),
+        res("a2", "Sintel 2010 1080p", "yts", 611, 1_210_000_000),
+        res("a3", "Big Buck Bunny 2008 4K 60fps", "yts", 1_532, 2_140_000_000),
+        res("a4", "Cosmos Laundromat 2015 1080p", "yts", 257, 1_640_000_000),
+        res("a5", "Spring 2019 1080p", "yts", 188, 820_000_000),
+        res("a6", "Agent 327 Operation Barbershop 2017", "yts", 143, 560_000_000),
+        res("a7", "Charge 2022 4K", "yts", 96, 3_020_000_000),
+    ];
+    s.on_msg(Msg::Search { gen, event: SearchEvent::Results { source: "yts".into(), results: rows } });
+    for id in ["yts", "eztv", "fitgirl"] {
+        s.on_msg(Msg::Search { gen, event: SearchEvent::Done(report(id, "ok")) });
+    }
+    s.on_msg(Msg::Search { gen, event: SearchEvent::Finished });
+
+    let mut d = app();
+    d.cols = w;
+    d.rows = h;
+    let mut a = qitem("d1", "ubuntu-24.04.1-desktop-amd64.iso", DownloadStatus::Downloading, 0.64);
+    a.total_bytes = 2_100_000_000;
+    a.downloaded_bytes = 1_344_000_000;
+    a.speed = 104_000_000;
+    a.peers = 48;
+    a.eta = Some(7);
+    a.source = None;
+    let mut b = qitem("d2", "Big Buck Bunny 2008 4K 60fps", DownloadStatus::Downloading, 0.31);
+    b.total_bytes = 2_140_000_000;
+    b.downloaded_bytes = 663_000_000;
+    b.speed = 61_000_000;
+    b.peers = 33;
+    b.eta = Some(24);
+    let mut c = qitem("d3", "debian-12.8.0-amd64-DVD-1.iso", DownloadStatus::Queued, 0.0);
+    c.speed = 0;
+    c.peers = 0;
+    c.eta = None;
+    c.source = None;
+    d.on_msg(Msg::Snapshot { items: vec![a, b, c], seeds: vec![], history: vec![hist("h1", "Sintel 2010 1080p")] });
+    d.set_section(Section::Downloads);
+
+    let path = std::env::var("TORUST_SHOTS").expect("set TORUST_SHOTS");
+    let mut page = String::new();
+    for (n, a) in [("search", &s), ("downloads", &d)] {
+        page += &format!("<pre class=\"term\" data-screen=\"{n}\">{}</pre>\n", html(a, w, h));
+    }
+    std::fs::write(path, page).unwrap();
+}
