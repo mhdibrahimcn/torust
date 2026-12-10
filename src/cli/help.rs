@@ -175,7 +175,7 @@ flags
         "get" => r#"torust get <url>
 
   torust get https://host/file.iso
-                           downloads into your downloads folder over up to 8
+                           downloads into your downloads folder over up to 16
                            connections, with a one-line progress bar
   ctrl-c                   stops and keeps the progress: the same command
                            again continues where it stopped
@@ -186,7 +186,7 @@ flags
 
 flags
   --dir <dir>              where the file lands (default: downloads folder)
-  --connections <n>        1-16 (default 8); servers without byte ranges
+  --connections <n>        1-32 (default 16); servers without byte ranges
                            always get one
   --out <name>             file name
   --sha256 <hex>           check the finished file (or a #sha256=<hex> URL
@@ -195,7 +195,7 @@ flags
   --interface <name|ip>    bind to one interface: torust help network
 
 config.json
-  "httpConnections": 8     default connections for the app and torust get
+  "httpConnections": 16    default connections for the app and torust get
   "httpSpeedLimit": "5MB"  global cap for direct downloads (default off)
 "#.to_string(),
         "browser" => r#"torust browser install|uninstall|status

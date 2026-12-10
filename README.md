@@ -86,7 +86,7 @@ Settings use `TORUST_*` environment variables (`TORUST_MAX_DOWNLOADS`, `TORUST_I
 torust get <url> [--dir D] [--connections N] [--out NAME] [--sha256 HEX] [--limit 5MB]
 ```
 
-`torust get` downloads a plain HTTP or HTTPS link. When the server accepts byte ranges, the file is split over up to 8 connections (16 at most). A connection that finishes early takes over half of the largest piece still left. Progress is saved next to the file in `<name>.part.torust`. After Ctrl-C, a crash or a restart, the same command carries on where each piece stopped. If the file changed on the server (new ETag or Last-Modified), the download starts over from the beginning.
+`torust get` downloads a plain HTTP or HTTPS link. When the server accepts byte ranges, the file is split over up to 16 connections (32 at most). A connection that finishes early takes over half of the largest piece still left. Progress is saved next to the file in `<name>.part.torust`. After Ctrl-C, a crash or a restart, the same command carries on where each piece stopped. If the file changed on the server (new ETag or Last-Modified), the download starts over from the beginning.
 
 An existing file is never replaced: the new one is saved as `name (1).ext`. Set `"httpConnections"` and `"httpSpeedLimit"` in `config.json` to change the defaults (`torust help get`).
 

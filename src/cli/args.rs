@@ -431,8 +431,8 @@ fn parse_get(tail: &[String]) -> CliCommand {
     let connections = match f.get("connections") {
         None => None,
         Some(raw) => match raw.trim().parse::<usize>() {
-            Ok(n) if (1..=16).contains(&n) => Some(n),
-            _ => return invalid(format!("get (invalid connections '{raw}', 1-16)")),
+            Ok(n) if (1..=32).contains(&n) => Some(n),
+            _ => return invalid(format!("get (invalid connections '{raw}', 1-32)")),
         },
     };
     let limit = match f.get("limit") {
@@ -738,7 +738,7 @@ mod tests {
         );
         assert_eq!(p(&["get", "https://e.com/a", "--limit", "2MB"]), CliCommand::Get(GetCmd { limit: Some(2 * 1024 * 1024), ..g("https://e.com/a") }));
         assert_eq!(p(&["get"]), inv("get (missing url)"));
-        assert_eq!(p(&["get", "u", "--connections", "17"]), inv("get (invalid connections '17', 1-16)"));
+        assert_eq!(p(&["get", "u", "--connections", "33"]), inv("get (invalid connections '33', 1-32)"));
         assert_eq!(p(&["get", "u", "--nope", "1"]), inv("get (unknown --nope)"));
         match p(&["get", "https://e.com/a", "--interface", "wg0"]) {
             CliCommand::Get(c) => assert_eq!(c.network.unwrap().interface.as_deref(), Some("wg0")),

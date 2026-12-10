@@ -31,10 +31,20 @@ pub const MIN_STEAL: u64 = 512 * 1024;
 /// Largest single positioned write. Must stay below MIN_STEAL so a steal
 /// never overlaps a write already in flight.
 const MAX_WRITE: usize = 256 * 1024;
-pub const DEFAULT_CONNECTIONS: usize = 8;
-pub const MAX_CONNECTIONS: usize = 16;
+pub const DEFAULT_CONNECTIONS: usize = 16;
+pub const MAX_CONNECTIONS: usize = 32;
 const SIDECAR_EVERY: Duration = Duration::from_secs(2);
-const STEAL_MIN_SECONDS: f64 = 3.0;
+/// Split a running segment only when its owner needs at least this long to
+/// finish it at its own speed.
+const STEAL_MIN_SECONDS: f64 = 0.75;
+/// How often the scheduler samples each connection's speed.
+const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// A connection this many samples old, slower than SLOW_FRACTION of the
+/// median, reconnects (a new TCP connection often lands on a faster path or
+/// backend). At most SLOW_RESTARTS times per segment.
+const SLOW_AFTER_SAMPLES: u32 = 2;
+const SLOW_FRACTION: f64 = 0.35;
+const SLOW_RESTARTS: u32 = 4;
 const SEGMENT_ATTEMPTS: u32 = 8;
 /// A connection that wrote this much since its last error gets its retries
 /// back (see segment_worker).
@@ -43,7 +53,7 @@ const REFILL_AFTER: u64 = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
     pub dir: PathBuf,
-    /// 1-16.
+    /// 1-32.
     pub connections: usize,
     /// A fixed file name (a restored item's, or `--out`). None = from the
     /// request, Content-Disposition or URL.
@@ -176,6 +186,13 @@ pub enum DlError {
     Checksum { expected: String, actual: String },
     #[error("{0}")]
     Fatal(String),
+    /// Internal: the scheduler asked a slow connection to reconnect.
+    #[error("reconnecting a slow connection")]
+    Reconnect,
+    /// Internal: the server refused one more connection (503/429) while
+    /// others still work; the segment goes back to the pool.
+    #[error("server refused one more connection")]
+    Yield,
 }
 
 fn status_text(code: u16) -> String {
@@ -517,11 +534,23 @@ struct Seg {
     start: u64,
     pos: AtomicU64,
     end: AtomicU64,
+    /// Bumped on every new request, so speed samples start over.
+    opened: AtomicU64,
+    /// Set by the scheduler: drop this connection and open a new one.
+    reconnect: AtomicBool,
+    restarts: AtomicU32,
 }
 
 impl Seg {
     fn new(start: u64, pos: u64, end: u64) -> Arc<Self> {
-        Arc::new(Self { start, pos: AtomicU64::new(pos), end: AtomicU64::new(end) })
+        Arc::new(Self {
+            start,
+            pos: AtomicU64::new(pos),
+            end: AtomicU64::new(end),
+            opened: AtomicU64::new(0),
+            reconnect: AtomicBool::new(false),
+            restarts: AtomicU32::new(0),
+        })
     }
     fn remaining(&self) -> u64 {
         self.end.load(SeqCst).saturating_sub(self.pos.load(SeqCst))
@@ -551,6 +580,42 @@ pub fn pick_steal(segs: &[(u64, u64)]) -> Option<(usize, u64)> {
         return None;
     }
     Some((i, pos + rem / 2))
+}
+
+/// Speed-aware split. `segs` is (pos, end, bytes/s) of running segments;
+/// `fresh` is what a new connection should get (the median). Picks the
+/// segment that would finish last and cuts it where both connections end
+/// together: the owner keeps rem·v/(v+fresh). None when nothing would end
+/// STEAL_MIN_SECONDS sooner or a side would drop under MIN_STEAL.
+pub fn pick_steal_timed(segs: &[(u64, u64, f64)], fresh: f64) -> Option<(usize, u64)> {
+    let fresh = fresh.max(1.0);
+    let eta = |&(p, e, v): &(u64, u64, f64)| e.saturating_sub(p) as f64 / v.max(1.0);
+    let (i, seg) = segs.iter().enumerate().max_by(|a, b| eta(a.1).total_cmp(&eta(b.1)))?;
+    let (pos, end, v) = *seg;
+    let rem = end.saturating_sub(pos);
+    if rem < 2 * MIN_STEAL || eta(seg) < STEAL_MIN_SECONDS {
+        return None;
+    }
+    let keep = ((rem as f64) * v.max(1.0) / (v.max(1.0) + fresh)) as u64;
+    let keep = keep.clamp(MIN_STEAL, rem - MIN_STEAL);
+    Some((i, pos + keep))
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Per-connection speed, sampled by the scheduler.
+#[derive(Default, Clone, Copy)]
+struct Rate {
+    opened: u64,
+    last_pos: u64,
+    ewma: f64,
+    samples: u32,
 }
 
 struct Ctx {
@@ -645,12 +710,27 @@ async fn pump_segment(ctx: &Ctx, seg: &Seg, mut resp: reqwest::Response, cancel:
             },
         };
         ctx.limiter.acquire(chunk.len()).await;
+        if seg.reconnect.swap(false, SeqCst) {
+            // Keep this chunk (it is valid), then reconnect.
+            write_chunk(ctx, seg, &chunk)?;
+            return Err(DlError::Reconnect);
+        }
+        if write_chunk(ctx, seg, &chunk)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Writes `chunk` at the segment's position. True when the segment is done
+/// (its end may have moved down under a steal).
+fn write_chunk(ctx: &Ctx, seg: &Seg, chunk: &[u8]) -> Result<bool, DlError> {
+    {
         let mut off = 0usize;
         while off < chunk.len() {
             let pos = seg.pos.load(SeqCst);
             let end = seg.end.load(SeqCst);
             if pos >= end {
-                return Ok(());
+                return Ok(true);
             }
             let n = (chunk.len() - off).min(MAX_WRITE).min((end - pos) as usize);
             write_at(&ctx.file, &chunk[off..off + n], pos)?;
@@ -659,6 +739,7 @@ async fn pump_segment(ctx: &Ctx, seg: &Seg, mut resp: reqwest::Response, cancel:
             off += n;
         }
     }
+    Ok(false)
 }
 
 async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Response>, cancel: CancellationToken) -> Result<(), DlError> {
@@ -671,6 +752,8 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Res
             return Ok(());
         }
         let _conn = ConnGuard::new(&ctx.progress);
+        seg.opened.fetch_add(1, SeqCst);
+        seg.reconnect.store(false, SeqCst);
         let r = async {
             let resp = match first.take() {
                 Some(r) => r,
@@ -688,6 +771,10 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Res
         drop(_conn);
         match r {
             Ok(()) => return Ok(()),
+            Err(DlError::Reconnect) => continue,
+            // Others are still downloading: give the segment back instead
+            // of hammering a server that limits connections.
+            Err(DlError::Status { code: 429 | 503, .. }) if ctx.progress.connections.load(SeqCst) > 0 => return Err(DlError::Yield),
             Err(e) if e.retryable() => {
                 let pos = seg.pos.load(SeqCst);
                 // A connection that moved REFILL_AFTER since its last error
@@ -759,50 +846,123 @@ async fn run_segmented(
     let mut fatal: Option<DlError> = None;
     let mut tick = tokio::time::interval(SIDECAR_EVERY);
     tick.tick().await;
-    let mut meter = SpeedMeter::default();
+    let mut sample = tokio::time::interval(SAMPLE_EVERY);
+    sample.tick().await;
+    let mut rates: Vec<Rate> = vec![Rate::default(); segs.len()];
+    // Segments given back after a 503/429: the next free connection takes
+    // one before splitting anything, and the connection count stays at
+    // what the server accepted.
+    let mut orphans: Vec<usize> = Vec::new();
+    let mut cap = active.len().max(1);
     loop {
         tokio::select! {
             joined = set.join_next() => {
                 let Some(joined) = joined else { break };
                 let (i, res) = joined.map_err(|e| DlError::Fatal(format!("worker crashed: {e}")))?;
                 active.remove(&i);
-                match res {
-                    Ok(()) if fatal.is_none() && !cancel.is_cancelled() => {
-                        // Work stealing: split the biggest running segment.
-                        let speed = meter.sample_progress(&ctx.progress);
-                        let idx: Vec<usize> = active.iter().copied().collect();
-                        let views: Vec<(u64, u64)> = idx.iter().map(|j| (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst))).collect();
-                        if let Some((k, mid)) = pick_steal(&views) {
-                            let per_conn = speed as f64 / active.len().max(1) as f64;
-                            let secs = if per_conn > 0.0 { (views[k].1 - views[k].0) as f64 / per_conn } else { f64::INFINITY };
-                            if secs >= STEAL_MIN_SECONDS {
-                                let victim = &segs[idx[k]];
-                                let old_end = victim.end.load(SeqCst);
-                                // Only if the victim has not passed the split meanwhile.
-                                if victim.pos.load(SeqCst) + MIN_STEAL <= mid && old_end > mid {
-                                    victim.end.store(mid, SeqCst);
-                                    let ns = Seg::new(mid, mid, old_end);
-                                    segs.push(ns.clone());
-                                    let j = segs.len() - 1;
-                                    let (c, tok) = (ctx.clone(), workers_cancel.clone());
-                                    set.spawn(async move { (j, segment_worker(c, ns, None, tok).await) });
-                                    active.insert(j);
-                                }
-                            }
+                let free = match res {
+                    Ok(()) => true,
+                    Err(DlError::Yield) => {
+                        orphans.push(i);
+                        cap = active.len().max(1);
+                        tracing::debug!(target: "torust::http", "server limits connections, keeping {cap}");
+                        if active.is_empty() {
+                            // Nobody left to hand it to: retry it after a pause.
+                            sleep_or_cancel(Duration::from_secs(1), cancel).await.ok();
+                            true
+                        } else {
+                            false
                         }
                     }
-                    Ok(()) => {}
-                    Err(DlError::Cancelled) => {}
+                    Err(DlError::Cancelled) => false,
                     Err(e) => {
                         if fatal.is_none() {
                             fatal = Some(e);
                             workers_cancel.cancel();
                         }
+                        false
+                    }
+                };
+                if !free || fatal.is_some() || cancel.is_cancelled() || active.len() >= cap {
+                    continue;
+                }
+                if let Some(o) = orphans.pop() {
+                    let (c, s2, tok) = (ctx.clone(), segs[o].clone(), workers_cancel.clone());
+                    rates[o] = Rate::default();
+                    set.spawn(async move { (o, segment_worker(c, s2, None, tok).await) });
+                    active.insert(o);
+                    continue;
+                }
+                // Work stealing: split the segment that would finish last.
+                let idx: Vec<usize> = active.iter().copied().collect();
+                let speeds: Vec<f64> = idx.iter().map(|j| rates[*j].ewma).collect();
+                let known: Vec<f64> = speeds.iter().copied().filter(|v| *v > 0.0).collect();
+                let fresh = if known.is_empty() { 0.0 } else { median(known) };
+                let views: Vec<(u64, u64, f64)> = idx
+                    .iter()
+                    .zip(&speeds)
+                    .map(|(j, v)| (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst), if *v > 0.0 { *v } else { fresh }))
+                    .collect();
+                let pick = if fresh > 0.0 {
+                    pick_steal_timed(&views, fresh)
+                } else {
+                    // No speed yet (a fast start): plain halving.
+                    pick_steal(&views.iter().map(|(p, e, _)| (*p, *e)).collect::<Vec<_>>())
+                };
+                if let Some((k, mid)) = pick {
+                    let victim = &segs[idx[k]];
+                    let old_end = victim.end.load(SeqCst);
+                    // Only if the victim has not passed the split meanwhile.
+                    if victim.pos.load(SeqCst) + MIN_STEAL <= mid && old_end > mid {
+                        victim.end.store(mid, SeqCst);
+                        let ns = Seg::new(mid, mid, old_end);
+                        segs.push(ns.clone());
+                        rates.push(Rate::default());
+                        let j = segs.len() - 1;
+                        let (c, tok) = (ctx.clone(), workers_cancel.clone());
+                        set.spawn(async move { (j, segment_worker(c, ns, None, tok).await) });
+                        active.insert(j);
+                    }
+                }
+            }
+            _ = sample.tick() => {
+                let dt = SAMPLE_EVERY.as_secs_f64();
+                for &j in &active {
+                    let s = &segs[j];
+                    let (opened, pos) = (s.opened.load(SeqCst), s.pos.load(SeqCst));
+                    let r = &mut rates[j];
+                    if r.opened != opened {
+                        *r = Rate { opened, last_pos: pos, ewma: 0.0, samples: 0 };
+                        continue;
+                    }
+                    let inst = pos.saturating_sub(r.last_pos) as f64 / dt;
+                    r.ewma = if r.samples == 0 { inst } else { 0.6 * r.ewma + 0.4 * inst };
+                    r.samples += 1;
+                    r.last_pos = pos;
+                }
+                // Slow connections reconnect, unless the limiter is what
+                // holds everyone back.
+                if active.len() >= 3 && ctx.limiter.rate().is_none() {
+                    let ready: Vec<f64> = active.iter().filter(|j| rates[**j].samples >= SLOW_AFTER_SAMPLES).map(|j| rates[*j].ewma).collect();
+                    if ready.len() >= 3 {
+                        let med = median(ready);
+                        for &j in &active {
+                            let (s, r) = (&segs[j], &rates[j]);
+                            let left = s.remaining() as f64;
+                            if r.samples >= SLOW_AFTER_SAMPLES
+                                && r.ewma < SLOW_FRACTION * med
+                                && left > med * 2.0
+                                && s.restarts.load(SeqCst) < SLOW_RESTARTS
+                            {
+                                s.restarts.fetch_add(1, SeqCst);
+                                s.reconnect.store(true, SeqCst);
+                                tracing::debug!(target: "torust::http", "reconnecting a slow connection ({:.0} KB/s vs median {:.0} KB/s)", r.ewma / 1e3, med / 1e3);
+                            }
+                        }
                     }
                 }
             }
             _ = tick.tick() => {
-                meter.sample_progress(&ctx.progress);
                 let st: Vec<SegState> = segs.iter().map(|s| s.state()).collect();
                 sidecar.flush(&ctx.file, st).await?;
             }

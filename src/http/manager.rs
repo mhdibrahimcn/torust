@@ -20,7 +20,7 @@ pub struct HttpConfig {
     pub download_dir: PathBuf,
     /// 0 = no limit (same meaning as TORUST_MAX_DOWNLOADS for torrents).
     pub max_downloads: usize,
-    /// Connections per download, 1-16 (default 8).
+    /// Connections per download, 1-32 (default 16).
     pub connections: usize,
     /// Global cap in bytes per second; None = off.
     pub speed_limit: Option<u64>,

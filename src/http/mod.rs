@@ -56,7 +56,7 @@ pub struct DownloadRequest {
     /// Folder override; None = the configured download folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dir: Option<PathBuf>,
-    /// Connections override (1-16).
+    /// Connections override (1-32).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connections: Option<usize>,
     /// Expected SHA-256 (hex). A `#sha256=<hex>` URL fragment also works.
