@@ -65,3 +65,11 @@ pub fn search_all(
     let _ = (query, group, timeout);
     todo!("sources agent")
 }
+
+/// `torlnk search` — print one JSON document (same shape as the TS version:
+/// merged/deduped results + per-source reports under "sources"). Returns the
+/// process exit code (1 only when no source answered).
+pub async fn run_search_cli(query: String, group: Option<SourceGroup>, timeout: Duration) -> anyhow::Result<i32> {
+    let _ = (query, group, timeout);
+    todo!("sources agent")
+}

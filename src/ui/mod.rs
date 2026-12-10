@@ -11,3 +11,10 @@ pub async fn run(queue: Queue, args: LaunchArgs) -> anyhow::Result<()> {
     let _ = (queue, args);
     todo!("ui agent")
 }
+
+/// Hand a magnet/.torrent to an already-running TUI over the handoff socket.
+/// Returns true if a running TUI accepted it (caller then exits).
+pub async fn handoff_send(input: &str) -> bool {
+    let _ = input;
+    todo!("ui agent")
+}
