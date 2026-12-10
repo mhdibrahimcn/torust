@@ -12,6 +12,8 @@ usage
   torust watch <dir>       download torrents dropped into <dir>
   torust serve             HTTP add API on :9161
   torust files             serve downloads over HTTP on :9160
+  torust get <url>         download a file over HTTP(S), resumable
+  torust browser install   let the browser extension hand downloads to torust
   torust attach            TUI in a persistent tmux session (ctrl-b d detaches)
   torust update            update to the latest release, restart any daemon
   torust --version         print the version
@@ -45,6 +47,7 @@ more
   torust help <command>    search, seed, watch, serve or files in detail
   torust help network      binding to a VPN or interface
   torust help config       your own indexers, square corners
+  torust help get          direct downloads (help browser: the extension)
 "#;
 
 const SEED_LIMIT: &str = r#"  --seed-time <dur>        stop seeding a torrent that long after it finishes
@@ -61,7 +64,7 @@ const PLAYLISTS: &str = r#"playlists
                            filename order
   existing playlists       kept"#;
 
-pub const HELP_TOPICS: [&str; 7] = ["search", "seed", "watch", "serve", "files", "network", "config"];
+pub const HELP_TOPICS: [&str; 9] = ["search", "seed", "watch", "serve", "files", "network", "config", "get", "browser"];
 
 /// The topic's canonical name, when it is one.
 pub fn is_help_topic(name: &str) -> Option<&'static str> {
@@ -169,6 +172,53 @@ flags
 "#,
             DAEMON = DAEMON
         ),
+        "get" => r#"torust get <url>
+
+  torust get https://host/file.iso
+                           downloads into your downloads folder over up to 8
+                           connections, with a one-line progress bar
+  ctrl-c                   stops and keeps the progress: the same command
+                           again continues where it stopped
+  the name                 --out, else the server's Content-Disposition, else
+                           the URL; an existing file is never replaced, the
+                           new one becomes "name (1).ext"
+  a changed file           (new ETag or Last-Modified) starts over cleanly
+
+flags
+  --dir <dir>              where the file lands (default: downloads folder)
+  --connections <n>        1-16 (default 8); servers without byte ranges
+                           always get one
+  --out <name>             file name
+  --sha256 <hex>           check the finished file (or a #sha256=<hex> URL
+                           fragment)
+  --limit <rate>           cap the speed: 800k, 5MB (per second)
+  --interface <name|ip>    bind to one interface: torust help network
+
+config.json
+  "httpConnections": 8     default connections for the app and torust get
+  "httpSpeedLimit": "5MB"  global cap for direct downloads (default off)
+"#.to_string(),
+        "browser" => r#"torust browser install|uninstall|status
+
+  install                  writes the native messaging manifest
+                           dev.mhdibrahimcn.torust for each browser, so the
+                           torust extension can hand it downloads
+  uninstall                removes them
+  status                   what is installed, and the extension id
+
+flags (install, uninstall; none = all)
+  --chrome --chromium --edge --brave --firefox
+
+how it works
+  the extension            catches a download and sends the link, file name,
+                           referrer and that site's cookies to `torust
+                           native-host`, which drops it in torust's inbox
+  the app                  picks it up; when it isn't running, torust-gui is
+                           started if installed, else the link waits there
+  cookies                  go only to that site and redirects within it
+  Windows                  install prints the reg add lines to run
+  TORUST_EXTENSION_ID      overrides the Chrome extension id (a dev build)
+"#.to_string(),
         "network" => r#"network, binding to a VPN or interface
 
 flags (TUI, seed, watch, serve; search takes --interface only)

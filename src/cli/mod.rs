@@ -1,6 +1,7 @@
 //! Argument parsing, help text and dispatch (ports cli/args.ts, cli/help.ts
 //! and index.tsx). The `search` JSON lives in sources::run_search_cli.
 pub mod args;
+pub mod get;
 pub mod help;
 mod netif;
 
@@ -55,6 +56,10 @@ pub async fn main() -> anyhow::Result<()> {
             println!("torust v{}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
         }
+        CliCommand::NativeHost => {
+            // stdout is the browser's channel: nothing else may print there.
+            std::process::exit(crate::http::native::run_host());
+        }
         CliCommand::Invalid(arg) => {
             eprintln!("error: unknown argument '{arg}'\n");
             eprintln!("{}", help::HELP_TEXT);
@@ -72,6 +77,7 @@ pub async fn main() -> anyhow::Result<()> {
         CliCommand::Serve(c) => c.network.as_ref(),
         CliCommand::Seed(c) => c.network.as_ref(),
         CliCommand::Search(c) => c.network.as_ref(),
+        CliCommand::Get(c) => c.network.as_ref(),
         _ => None,
     };
     let network = effective_network(flags_net);
@@ -154,8 +160,20 @@ pub async fn main() -> anyhow::Result<()> {
                 Err(e) => fail(e),
             }
         }
+        CliCommand::Get(c) => {
+            if let Some(spec) = &network.interface {
+                if netif::resolve_interface(spec).is_none() {
+                    fail(anyhow::anyhow!(
+                        "interface {spec} is down (interfaces: {})",
+                        netif::interface_names().join(", ")
+                    ));
+                }
+            }
+            exit(get::run_get(c).await)
+        }
+        CliCommand::Browser(c) => exit(get::run_browser(c)),
         CliCommand::Run(c) => exit(run_tui(c, network).await),
-        CliCommand::Help(_) | CliCommand::Version | CliCommand::Invalid(_) => unreachable!(),
+        CliCommand::Help(_) | CliCommand::Version | CliCommand::Invalid(_) | CliCommand::NativeHost => unreachable!(),
     }
 }
 

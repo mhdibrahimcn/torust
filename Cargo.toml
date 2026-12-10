@@ -37,6 +37,7 @@ url = "2"
 urlencoding = "2"
 base64 = "0.22"
 sha1 = "0.10"
+sha2 = "0.10"
 hex = "0.4"
 data-encoding = "2"
 tracing = "0.1"
@@ -53,6 +54,7 @@ parking_lot = "0.12"
 encoding_rs = "0.8"
 network-interface = "2"
 unicode-width = "0.2"
+psl = "2"
 
 [workspace]
 members = [".", "gui"]
