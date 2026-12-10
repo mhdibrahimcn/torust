@@ -1,0 +1,78 @@
+package dev.mhdibrahimcn.torust
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import dev.mhdibrahimcn.torust.data.InputParser
+import dev.mhdibrahimcn.torust.ui.TorustAppUi
+import dev.mhdibrahimcn.torust.ui.add.readTorrentUri
+import dev.mhdibrahimcn.torust.ui.theme.TorustTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* the service checks before notifying */ }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
+        super.onCreate(savedInstanceState)
+        val c = container
+        setContent {
+            TorustTheme { TorustAppUi(c) }
+        }
+        if (savedInstanceState == null) handleIntent(intent)
+        askForNotifications()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun askForNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    /** magnet: links, .torrent files (content://) and text shared from a browser open the Add sheet. */
+    private fun handleIntent(intent: Intent?) {
+        intent ?: return
+        val requests = container.addRequests
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val data = intent.data ?: return
+                when (data.scheme?.lowercase()) {
+                    "magnet" -> requests.value = AddRequest(text = data.toString())
+                    "http", "https" -> requests.value = AddRequest(text = data.toString())
+                    "content", "file" -> lifecycleScope.launch {
+                        val (name, bytes) = withContext(Dispatchers.IO) { readTorrentUri(this@MainActivity, data) }
+                        if (bytes != null) {
+                            requests.value = AddRequest(torrentName = name ?: data.lastPathSegment, torrentBytes = bytes)
+                        }
+                    }
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                requests.value = AddRequest(text = InputParser.extractLink(text) ?: text.trim())
+            }
+        }
+    }
+}
