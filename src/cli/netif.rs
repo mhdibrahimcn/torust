@@ -35,6 +35,11 @@ fn table() -> Vec<(String, Option<Ipv4Addr>)> {
     }
 }
 
+/// (name, ipv4) of every interface that has an IPv4 address.
+pub fn ipv4_table() -> Vec<(String, Ipv4Addr)> {
+    table().into_iter().filter_map(|(n, a)| a.map(|a| (n, a))).collect()
+}
+
 pub fn interface_names() -> Vec<String> {
     let mut names: Vec<String> = table().into_iter().map(|(n, _)| n).collect();
     names.dedup();

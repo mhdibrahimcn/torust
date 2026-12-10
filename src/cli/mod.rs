@@ -3,7 +3,7 @@
 pub mod args;
 pub mod get;
 pub mod help;
-mod netif;
+pub mod netif;
 
 pub use args::{is_info_hash, parse_cli_args, valid_port, CliCommand};
 

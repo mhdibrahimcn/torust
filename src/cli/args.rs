@@ -72,6 +72,8 @@ pub struct GetCmd {
     /// Bytes per second.
     pub limit: Option<u64>,
     pub network: Option<NetworkOptions>,
+    /// --bond: "auto" or interface names to spread connections over.
+    pub bond: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,7 +419,7 @@ fn parse_command(argv: &[String]) -> CliCommand {
 
 fn parse_get(tail: &[String]) -> CliCommand {
     let f = read_flags(tail);
-    if let Some((k, _)) = f.pairs.iter().find(|(k, _)| !matches!(k.as_str(), "dir" | "to" | "connections" | "out" | "sha256" | "limit")) {
+    if let Some((k, _)) = f.pairs.iter().find(|(k, _)| !matches!(k.as_str(), "dir" | "to" | "connections" | "out" | "sha256" | "limit" | "bond")) {
         return invalid(format!("get (unknown --{k})"));
     }
     if let Some(d) = f.rest.iter().find(|a| a.starts_with("--")) {
@@ -455,6 +457,7 @@ fn parse_get(tail: &[String]) -> CliCommand {
         sha256,
         limit,
         network: None,
+        bond: f.get("bond").map(crate::http::scope::parse_bond).filter(|b| !b.is_empty()),
     })
 }
 
@@ -740,6 +743,8 @@ mod tests {
         assert_eq!(p(&["get"]), inv("get (missing url)"));
         assert_eq!(p(&["get", "u", "--connections", "33"]), inv("get (invalid connections '33', 1-32)"));
         assert_eq!(p(&["get", "u", "--nope", "1"]), inv("get (unknown --nope)"));
+        assert_eq!(p(&["get", "https://e.com/a", "--bond", "en0, en7"]), CliCommand::Get(GetCmd { bond: Some(vec!["en0".into(), "en7".into()]), ..g("https://e.com/a") }));
+        assert_eq!(p(&["get", "https://e.com/a", "--bond", "auto"]), CliCommand::Get(GetCmd { bond: Some(vec!["auto".into()]), ..g("https://e.com/a") }));
         match p(&["get", "https://e.com/a", "--interface", "wg0"]) {
             CliCommand::Get(c) => assert_eq!(c.network.unwrap().interface.as_deref(), Some("wg0")),
             o => panic!("{o:?}"),

@@ -193,9 +193,13 @@ flags
                            fragment)
   --limit <rate>           cap the speed: 800k, 5MB (per second)
   --interface <name|ip>    bind to one interface: torust help network
+  --bond <auto|if,if>      spread the connections over several links at
+                           once (Wi-Fi + Ethernet or a phone tether): auto
+                           picks every connected one, or name them (en0,en7)
 
 config.json
   "httpConnections": 16    default connections for the app and torust get
+  "httpBond": true         always bond (or "en0,en7"; default off)
   "httpSpeedLimit": "5MB"  global cap for direct downloads (default off)
 "#.to_string(),
         "browser" => r#"torust browser install|uninstall|status

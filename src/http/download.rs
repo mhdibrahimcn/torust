@@ -82,9 +82,21 @@ pub struct Progress {
     /// Bumped whenever `downloaded` is set rather than added to (a resume
     /// from saved progress, a restart from 0), so speed meters start over.
     epoch: AtomicU64,
+    /// (interface, bytes) per bonded path; empty without bonding.
+    paths: Mutex<Vec<(String, u64)>>,
 }
 
 impl Progress {
+    /// Bytes per interface when the download is bonded over several.
+    pub fn paths(&self) -> Vec<(String, u64)> {
+        self.paths.lock().clone()
+    }
+    fn add_path(&self, i: usize, n: u64) {
+        let mut p = self.paths.lock();
+        if let Some(x) = p.get_mut(i) {
+            x.1 += n;
+        }
+    }
     pub fn new() -> Arc<Self> {
         let p = Self::default();
         p.total.store(u64::MAX, SeqCst);
@@ -439,7 +451,17 @@ async fn send(
     url: &url::Url,
     extra: &HeaderMap,
 ) -> Result<(reqwest::Response, url::Url), DlError> {
-    match tokio::time::timeout(scope::CONNECT_TIMEOUT + READ_IDLE_TIMEOUT, scope::get_following(req, origin, url, extra)).await {
+    send_via(scope::client(), req, origin, url, extra).await
+}
+
+async fn send_via(
+    client: &reqwest::Client,
+    req: &DownloadRequest,
+    origin: &url::Url,
+    url: &url::Url,
+    extra: &HeaderMap,
+) -> Result<(reqwest::Response, url::Url), DlError> {
+    match tokio::time::timeout(scope::CONNECT_TIMEOUT + READ_IDLE_TIMEOUT, scope::get_following(client, req, origin, url, extra)).await {
         Err(_) => Err(DlError::Timeout),
         Ok(Err(e)) => Err(net_err(e)),
         Ok(Ok((r, u))) if r.status().is_redirection() => {
@@ -539,6 +561,8 @@ struct Seg {
     /// Set by the scheduler: drop this connection and open a new one.
     reconnect: AtomicBool,
     restarts: AtomicU32,
+    /// Index into Ctx::paths (which interface this segment uses).
+    path: AtomicUsize,
 }
 
 impl Seg {
@@ -550,6 +574,7 @@ impl Seg {
             opened: AtomicU64::new(0),
             reconnect: AtomicBool::new(false),
             restarts: AtomicU32::new(0),
+            path: AtomicUsize::new(0),
         })
     }
     fn remaining(&self) -> u64 {
@@ -630,6 +655,8 @@ struct Ctx {
     progress: Arc<Progress>,
     limiter: Arc<Limiter>,
     retries_left: AtomicU32,
+    /// One client per bonded interface (or just the default one).
+    paths: Vec<scope::Path>,
 }
 
 /// Decrements the live connection count on drop.
@@ -646,7 +673,8 @@ impl Drop for ConnGuard {
     }
 }
 
-async fn open_range(ctx: &Ctx, pos: u64, end: u64) -> Result<reqwest::Response, DlError> {
+async fn open_range(ctx: &Ctx, path: usize, pos: u64, end: u64) -> Result<reqwest::Response, DlError> {
+    let client = &ctx.paths[path % ctx.paths.len()].client;
     let mut extra = HeaderMap::new();
     let v = format!("bytes={}-{}", pos, end - 1);
     extra.insert(RANGE, HeaderValue::from_str(&v).expect("ascii"));
@@ -654,13 +682,13 @@ async fn open_range(ctx: &Ctx, pos: u64, end: u64) -> Result<reqwest::Response, 
         extra.insert(IF_RANGE, val.header());
     }
     let url = ctx.url.lock().clone();
-    let (mut resp, _) = send(&ctx.req, &ctx.origin, &url, &extra).await?;
+    let (mut resp, _) = send_via(client, &ctx.req, &ctx.origin, &url, &extra).await?;
     if matches!(resp.status().as_u16(), 401 | 403 | 404 | 410) && url != ctx.origin {
         // Presigned redirect targets (S3, CDN tokens) expire. Go through the
         // origin again for a fresh one; If-Range and the total below still
         // check that it is the same file.
         drop(resp);
-        let (r, fresh) = send(&ctx.req, &ctx.origin, &ctx.origin, &extra).await?;
+        let (r, fresh) = send_via(client, &ctx.req, &ctx.origin, &ctx.origin, &extra).await?;
         tracing::debug!(target: "torust::http", "range request refused, re-resolved through the original URL");
         *ctx.url.lock() = fresh;
         resp = r;
@@ -736,6 +764,9 @@ fn write_chunk(ctx: &Ctx, seg: &Seg, chunk: &[u8]) -> Result<bool, DlError> {
             write_at(&ctx.file, &chunk[off..off + n], pos)?;
             seg.pos.store(pos + n as u64, SeqCst);
             ctx.progress.add(n as u64);
+            if ctx.paths.len() > 1 {
+                ctx.progress.add_path(seg.path.load(SeqCst), n as u64);
+            }
             off += n;
         }
     }
@@ -761,7 +792,7 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Res
                     let (pos, end) = (seg.pos.load(SeqCst), seg.end.load(SeqCst));
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(DlError::Cancelled),
-                        r = open_range(&ctx, pos, end) => r?,
+                        r = open_range(&ctx, seg.path.load(SeqCst), pos, end) => r?,
                     }
                 }
             };
@@ -916,6 +947,13 @@ async fn run_segmented(
                     if victim.pos.load(SeqCst) + MIN_STEAL <= mid && old_end > mid {
                         victim.end.store(mid, SeqCst);
                         let ns = Seg::new(mid, mid, old_end);
+                        let mut load = vec![0usize; ctx.paths.len()];
+                        for j in &active {
+                            let n = load.len();
+                            load[segs[*j].path.load(SeqCst) % n] += 1;
+                        }
+                        let best = (0..load.len()).min_by_key(|p| load[*p]).unwrap_or(0);
+                        ns.path.store(best, SeqCst);
                         segs.push(ns.clone());
                         rates.push(Rate::default());
                         let j = segs.len() - 1;
@@ -1289,9 +1327,17 @@ async fn attempt(
             progress: progress.clone(),
             limiter: opts.limiter.clone(),
             retries_left: AtomicU32::new(opts.max_retries),
+            paths: scope::paths(),
         });
         // Write the sidecar up front so even an instant crash can resume.
         writer.flush(&file, segs.iter().map(|s| s.state()).collect()).await?;
+        if ctx.paths.len() > 1 {
+            *progress.paths.lock() = ctx.paths.iter().map(|p| (p.name.clone(), 0)).collect();
+            tracing::info!(target: "torust::http", "bonding {} interfaces: {}", ctx.paths.len(), ctx.paths.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        for (i, sg) in segs.iter().enumerate() {
+            sg.path.store(i % ctx.paths.len(), SeqCst);
+        }
         run_segmented(ctx, segs, first, &writer, cancel).await?;
         blocking(move || Ok(file.sync_all()?)).await?;
     } else {

@@ -55,6 +55,16 @@ pub fn progress_line(name: &str, done: u64, total: Option<u64>, speed: u64, conn
 
 pub async fn run_get(c: GetCmd) -> anyhow::Result<()> {
     let cfg = HttpConfig::from_config();
+    if let Some(b) = &c.bond {
+        crate::http::scope::set_bond(b.clone());
+        let paths = crate::http::scope::paths();
+        if paths.len() < 2 {
+            eprintln!(
+                "--bond: fewer than two usable interfaces ({}), using the default route",
+                crate::http::scope::bond_candidates().join(", ")
+            );
+        }
+    }
     let mut req = DownloadRequest::new(c.url.clone());
     req.validate()?;
     req.sha256 = c.sha256.clone();
@@ -97,6 +107,11 @@ pub async fn run_get(c: GetCmd) -> anyhow::Result<()> {
     };
     if tty {
         eprint!("\r\x1b[2K");
+    }
+    let per_path = progress.paths();
+    if per_path.len() > 1 && result.is_ok() {
+        let parts: Vec<String> = per_path.iter().map(|(n, b)| format!("{n} {}", format_bytes(*b))).collect();
+        eprintln!("bonded: {}", parts.join(", "));
     }
     match result {
         Ok(path) => {
