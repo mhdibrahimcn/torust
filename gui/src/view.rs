@@ -13,6 +13,11 @@ use iced::{Alignment, Color, Element, Font, Length, Padding};
 use torust::types::*;
 use torust::util::format::{format_bytes_per_sec, format_eta_short, format_relative};
 
+mod http;
+mod integration;
+use http::{http_card, http_inspector, incoming_sheet};
+use integration::integration_view;
+
 type El<'a> = Element<'a, Message>;
 
 const FILL: Length = Length::Fill;
@@ -250,10 +255,8 @@ fn bar<'a>(v: f32, fill: BarFill, girth: f32) -> El<'a> {
 }
 
 fn header<'a>(title: &'a str, sub: El<'a>, action: Option<El<'a>>) -> El<'a> {
-    let mut r = Row::new()
-        .push(column![ts(title, 22.0, TEXT), sub].spacing(6))
-        .push(hfill())
-        .align_y(Alignment::End);
+    // The text takes what the action leaves (it wraps, the action never shrinks).
+    let mut r = Row::new().spacing(16).push(column![ts(title, 22.0, TEXT), sub].spacing(6).width(FILL)).align_y(Alignment::End);
     if let Some(a) = action {
         r = r.push(a);
     }
@@ -262,7 +265,7 @@ fn header<'a>(title: &'a str, sub: El<'a>, action: Option<El<'a>>) -> El<'a> {
 
 fn fab<'a>() -> El<'a> {
     button(
-        row![icon_w(Icon::Plus, 16.0, Color::WHITE, 2.6), one_line("Add torrent", 14.0, Color::WHITE, INTER_SEMIBOLD)]
+        row![icon_w(Icon::Plus, 16.0, Color::WHITE, 2.6), one_line("Add download", 14.0, Color::WHITE, INTER_SEMIBOLD)]
             .spacing(8)
             .align_y(Alignment::Center),
     )
@@ -270,10 +273,6 @@ fn fab<'a>() -> El<'a> {
     .style(theme::fab)
     .on_press(Message::OpenAdd)
     .into()
-}
-
-fn segmented<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg: impl Fn(T) -> Message + 'a) -> El<'a> {
-    segmented_sized(items, msg, false)
 }
 
 fn segmented_sized<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg: impl Fn(T) -> Message + 'a, compact: bool) -> El<'a> {
@@ -306,15 +305,24 @@ fn empty_state<'a>(ic: Icon, title: &'a str, body: &'a str, action: Option<El<'a
 
 // ---- root ----------------------------------------------------------------------------
 
+/// Below this window width the sidebar folds to icons and side panels that
+/// are only shortcuts step aside, so lists keep room for names.
+pub const COMPACT_BELOW: f32 = 1100.0;
+
 pub fn view(s: &State) -> El<'_> {
+    responsive(move |size| shell(s, size.width < COMPACT_BELOW)).into()
+}
+
+fn shell(s: &State, compact: bool) -> El<'_> {
     let main: El<'_> = match s.view {
-        View::Search => search_view(s),
-        View::Downloads => downloads_view(s),
+        View::Search => search_view(s, compact),
+        View::Downloads => downloads_view(s, compact),
         View::Seeding => seeding_view(s),
         View::History => history_view(s),
+        View::Integration => integration_view(s),
         View::Settings => settings_view(s),
     };
-    let body = row![sidebar(s), container(main).width(FILL).height(FILL).style(theme::bg(BG))].height(FILL);
+    let body = row![sidebar(s, compact), container(main).width(FILL).height(FILL).style(theme::bg(BG))].height(FILL);
     let root = container(column![body, status_bar(s)]).style(theme::window).width(FILL).height(FILL);
 
     let mut layers: Vec<El<'_>> = vec![root.into()];
@@ -323,6 +331,9 @@ pub fn view(s: &State) -> El<'_> {
     }
     if s.add_open {
         layers.push(modal(add_dialog(s), Message::CloseAdd));
+    }
+    if let Some(i) = s.incoming.front() {
+        layers.push(modal(incoming_sheet(s, i), Message::IncomingSkip));
     }
     if let Some(c) = &s.confirm {
         layers.push(modal(confirm_dialog(c), Message::ConfirmCancel));
@@ -380,7 +391,7 @@ fn toasts(s: &State) -> El<'_> {
 }
 
 fn add_dialog(s: &State) -> El<'_> {
-    let input = text_input("Paste a magnet link, info hash or .torrent URL", &s.magnet_input)
+    let input = text_input("Paste a magnet, info hash, .torrent or https:// link", &s.magnet_input)
         .on_input(Message::MagnetInput)
         .on_submit(Message::SubmitMagnet)
         .padding([13, 16])
@@ -392,7 +403,7 @@ fn add_dialog(s: &State) -> El<'_> {
         column![
             row![
                 container(icon(Icon::Magnet, 22.0, ORANGE_TEXT)).padding(12).style(theme::tile(ORANGE)),
-                column![ts("Add a torrent", 22.0, TEXT), t("Magnet, info hash, .torrent link or file", 13.0, TEXT2)].spacing(4),
+                column![ts("Add a download", 22.0, TEXT), t("Torrents go to the torrent engine, other web links download directly", 13.0, TEXT2)].spacing(4),
             ]
             .spacing(14)
             .align_y(Alignment::Center),
@@ -469,9 +480,13 @@ fn confirm_dialog(c: &Confirm) -> El<'_> {
 
 // ---- sidebar & status bar -----------------------------------------------------------------
 
-fn sidebar(s: &State) -> El<'_> {
+fn sidebar(s: &State, compact: bool) -> El<'_> {
     let nav = |ic: Icon, label: &'static str, v: View, count: Option<usize>| -> El<'_> {
         let on = s.view == v;
+        if compact {
+            let i = container(icon_w(ic, 20.0, if on { ORANGE_TEXT } else { TEXT2 }, 2.0)).center_x(FILL);
+            return button(i).padding([12, 0]).width(FILL).style(theme::nav(on)).on_press(Message::Nav(v)).into();
+        }
         let mut r = Row::new()
             .spacing(12)
             .align_y(Alignment::Center)
@@ -516,14 +531,35 @@ fn sidebar(s: &State) -> El<'_> {
         .into()
     };
 
+    if compact {
+        return container(
+            column![
+                container(logo(44.0)).center_x(FILL).padding(Padding { top: 10.0, bottom: 30.0, ..Padding::ZERO }),
+                nav(Icon::Search, "Search", View::Search, None),
+                nav(Icon::Down, "Downloads", View::Downloads, None),
+                nav(Icon::Up, "Seeding", View::Seeding, None),
+                nav(Icon::History, "History", View::History, None),
+                container(hline()).padding([10, 6]),
+                nav(Icon::Plug, "Integration", View::Integration, None),
+                nav(Icon::Gear, "Settings", View::Settings, None),
+            ]
+            .spacing(4),
+        )
+        .padding(Padding { top: 22.0, right: 10.0, bottom: 14.0, left: 10.0 })
+        .width(72)
+        .height(FILL)
+        .style(theme::sidebar)
+        .into();
+    }
     container(
         column![
             container(logo(96.0)).padding(Padding { top: 6.0, right: 0.0, bottom: 26.0, left: 14.0 }),
             nav(Icon::Search, "Search", View::Search, None),
-            nav(Icon::Down, "Downloads", View::Downloads, Some(s.items.len())),
+            nav(Icon::Down, "Downloads", View::Downloads, Some(s.download_count())),
             nav(Icon::Up, "Seeding", View::Seeding, Some(s.seeding_count())),
             nav(Icon::History, "History", View::History, Some(s.history.len())),
             container(hline()).padding([10, 12]),
+            nav(Icon::Plug, "Integration", View::Integration, None),
             nav(Icon::Gear, "Settings", View::Settings, None),
             space::vertical(),
             disk,
@@ -583,6 +619,7 @@ fn status_bar(s: &State) -> El<'_> {
             item(Icon::Down, ORANGE_TEXT, rate(s.total_down()), INTER_SEMIBOLD),
             item(Icon::Up, TAN, rate(s.total_up()), INTER_SEMIBOLD),
             item(Icon::Peers, TEXT2, format!("{} peers", s.total_peers()), INTER),
+            if s.http_active().0 > 0 { item(Icon::Link, TEXT2, format!("{} connections", s.http_active().1), INTER) } else { space().into() },
             item(Icon::Hdd, TEXT2, free, INTER),
             hfill(),
             engine,
@@ -601,13 +638,13 @@ fn status_bar(s: &State) -> El<'_> {
 
 // ---- downloads ------------------------------------------------------------------------------
 
-fn downloads_view(s: &State) -> El<'_> {
+fn downloads_view(s: &State, compact: bool) -> El<'_> {
     let downloading = s.count(DlFilter::Active);
     let queued = s.count(DlFilter::Queued);
     let paused = s.count(DlFilter::Paused);
     let failed = s.count(DlFilter::Failed);
     let mut spans: Vec<Span<'_, (), Font>> = Vec::new();
-    if s.items.is_empty() {
+    if s.items.is_empty() && s.http.is_empty() {
         spans.push(sp("Nothing in the queue", TEXT2, INTER));
     } else {
         spans.push(sp(format!("{downloading} downloading"), TEXT2, INTER));
@@ -623,26 +660,30 @@ fn downloads_view(s: &State) -> El<'_> {
     }
     let sub: El<'_> = rich_text(spans).size(13).into();
 
-    let filters = segmented(
+    let filters = segmented_sized(
         DlFilter::ALL.iter().map(|f| (*f, f.label().to_string(), Some(s.count(*f)), s.filter == *f)).collect(),
         Message::Filter,
+        compact,
     );
 
-    let list: El<'_> = if s.items.is_empty() {
+    let list: El<'_> = if s.items.is_empty() && s.http.is_empty() {
         empty_state(
             Icon::Down,
             "Nothing downloading yet",
-            "Search every source at once, paste a magnet with ⌘V, or drop a .torrent anywhere on this window.",
+            "Search every source at once, paste a magnet or any download link with ⌘V, or drop a .torrent anywhere on this window.",
             Some(pill(Some(Icon::Search), "Search torrents", Some(Message::Nav(View::Search)), theme::tonal, TEXT).into()),
         )
     } else {
         let mut col = Column::new().spacing(10);
-        let visible = s.visible_items();
+        let visible = s.visible_rows();
         if visible.is_empty() {
             col = col.push(container(t("Nothing here with this filter.", 13.5, TEXT2)).padding(24));
         }
-        for it in visible {
-            col = col.push(download_card(s, it));
+        for row in visible {
+            col = col.push(match row {
+                DlRow::Torrent(it) => download_card(s, it),
+                DlRow::Http(h) => http_card(s, h),
+            });
         }
         if !s.history.is_empty() {
             col = col.push(gap(10.0));
@@ -672,16 +713,18 @@ fn downloads_view(s: &State) -> El<'_> {
 
     let center_col = column![
         header("Downloads", sub, Some(fab())),
-        row![filters, hfill(), one_line("Newest first", 12.5, TEXT3, INTER)].align_y(Alignment::Center),
+        if compact { filters } else { row![filters, hfill(), one_line("Newest first", 12.5, TEXT3, INTER)].align_y(Alignment::Center).into() },
         list,
     ]
     .spacing(16)
     .padding(Padding { top: 30.0, right: 14.0, bottom: 0.0, left: 32.0 })
     .width(FILL);
 
-    let right: El<'_> = match s.selected_item() {
-        Some(it) => inspector(s, it),
-        None => container(vscroll(column![drop_tile(s), shortcuts_card()].spacing(16)))
+    let right: El<'_> = match (s.selected_item(), s.selected_http()) {
+        (Some(it), _) => inspector(s, it),
+        (None, Some(h)) => http_inspector(s, h),
+        (None, None) if compact => return center_col.into(),
+        (None, None) => container(vscroll(column![drop_tile(s), shortcuts_card()].spacing(16)))
             .padding([28, 22])
             .width(344)
             .height(FILL)
@@ -979,7 +1022,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
 }
 
 fn drop_tile(s: &State) -> El<'_> {
-    let input = text_input("magnet:?xt=urn:btih:…", &s.magnet_input)
+    let input = text_input("magnet:… or https://…", &s.magnet_input)
         .on_input(Message::MagnetInput)
         .on_submit(Message::SubmitMagnet)
         .padding([10, 14])
@@ -990,7 +1033,7 @@ fn drop_tile(s: &State) -> El<'_> {
         container(center(icon(Icon::File, 28.0, TAN))).width(60).height(60).style(theme::raised_box(20.0)),
         gap(2.0),
         ts("Drop a .torrent here", 15.5, TEXT),
-        ts("or paste a magnet", 15.5, TEXT),
+        ts("or paste a link", 15.5, TEXT),
         t("Works anywhere in the window.", 12.5, TEXT2),
         gap(4.0),
         row![input, kbd("⌘V")].spacing(8).align_y(Alignment::Center),
@@ -1016,7 +1059,7 @@ fn shortcuts_card<'a>() -> El<'a> {
     container(
         column![
             ts("Shortcuts", 13.0, TEXT2),
-            line("⌘V", "Add the magnet on your clipboard"),
+            line("⌘V", "Add the magnet or link on your clipboard"),
             line("Esc", "Close panels and dialogs"),
             line("Click", "Select a download to inspect it"),
         ]
@@ -1080,7 +1123,7 @@ fn seeders_color(r: &TorrentResult, reports: bool) -> Option<Color> {
     })
 }
 
-fn search_view(s: &State) -> El<'_> {
+fn search_view(s: &State, compact: bool) -> El<'_> {
     let qbox = row![
         text_input("Search movies, shows, anime, games, Linux ISOs…", &s.query)
             .on_input(Message::QueryChanged)
@@ -1101,7 +1144,7 @@ fn search_view(s: &State) -> El<'_> {
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let cats = segmented(
+    let cats = segmented_sized(
         std::iter::once(None)
             .chain(SourceGroup::ORDER.iter().map(|g| Some(*g)))
             .map(|c| {
@@ -1111,6 +1154,7 @@ fn search_view(s: &State) -> El<'_> {
             })
             .collect(),
         Message::Category,
+        compact,
     );
 
     let mut chips = Row::new().spacing(6).align_y(Alignment::Center);
@@ -1222,12 +1266,18 @@ fn search_view(s: &State) -> El<'_> {
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let center_col = column![qbox, cats, meta, table, hints]
+    let center_col = column![qbox, cats, meta, table, fit(hints)]
         .spacing(16)
         .padding(Padding { top: 28.0, right: 28.0, bottom: 16.0, left: 32.0 })
         .width(FILL);
 
-    let mut right = Column::new().spacing(16).push(drop_tile(s));
+    if compact && s.marked.is_empty() {
+        return center_col.into();
+    }
+    let mut right = Column::new().spacing(16);
+    if !compact {
+        right = right.push(drop_tile(s));
+    }
     if !s.marked.is_empty() {
         right = right.push(batch_tray(s));
     }
@@ -1241,7 +1291,9 @@ fn search_view(s: &State) -> El<'_> {
                     .on_press(Message::RecentSearch(q.clone())),
             );
         }
-        right = right.push(column![ts("Recent searches", 12.5, TEXT2), pills.wrap()].spacing(10));
+        if !compact {
+            right = right.push(column![ts("Recent searches", 12.5, TEXT2), pills.wrap()].spacing(10));
+        }
     }
     let right_col = container(vscroll(right)).padding(Padding { top: 28.0, right: 10.0, bottom: 20.0, left: 20.0 }).width(292).height(FILL).style(theme::inspector);
     row![center_col, right_col].into()
@@ -1614,6 +1666,7 @@ fn settings_view(s: &State) -> El<'_> {
         header("Settings", t("Saved to torust's config folder", 13.0, TEXT2).into(), None),
         section(Icon::Down, "Downloads", downloads.into()),
         section(Icon::Up, "Seeding", seeding),
+        section(Icon::Globe, "Direct downloads", integration::http_settings(s, field)),
         section(Icon::Shield, "Network", network.into()),
         section(Icon::Peers, "Trackers", trackers),
         section(Icon::Check, "Privacy", privacy),

@@ -31,6 +31,10 @@ pub enum Icon {
     Trash,
     Archive,
     Game,
+    Link,
+    Globe,
+    Plug,
+    Bolt,
 }
 
 fn body(i: Icon) -> &'static str {
@@ -60,6 +64,10 @@ fn body(i: Icon) -> &'static str {
         Icon::Trash => r#"<path d="M4.5 7h15"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l1 12.5h9l1-12.5"/><path d="M10.5 11v5M13.5 11v5"/>"#,
         Icon::Archive => r#"<rect x="3.5" y="4.5" width="17" height="4.5" rx="1.5"/><path d="M5 9v9.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M10 13h4"/>"#,
         Icon::Game => r#"<rect x="2.5" y="7" width="19" height="11" rx="5.5"/><path d="M7.5 10.5v4M5.5 12.5h4"/><path d="M15.5 11.5h.1M17.5 13.5h.1"/>"#,
+        Icon::Link => r#"<path d="M10 14a4.2 4.2 0 0 0 6 0l3-3a4.2 4.2 0 0 0-6-6l-1 1"/><path d="M14 10a4.2 4.2 0 0 0-6 0l-3 3a4.2 4.2 0 0 0 6 6l1-1"/>"#,
+        Icon::Globe => r#"<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.4 3.5 5.2 3.5 8.5s-1.1 6.1-3.5 8.5c-2.4-2.4-3.5-5.2-3.5-8.5s1.1-6.1 3.5-8.5z"/>"#,
+        Icon::Plug => r#"<path d="M9 3.5v4M15 3.5v4"/><path d="M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0z"/><path d="M12 16v4.5"/>"#,
+        Icon::Bolt => r#"<path d="M13 3 5.5 13.5h6L10.5 21 18.5 10h-6z"/>"#,
     }
 }
 
@@ -69,7 +77,7 @@ fn handles() -> &'static HashMap<(Icon, u8), svg::Handle> {
         use Icon::*;
         let all = [
             Search, Down, Up, History, Gear, Plus, Magnet, Pause, Play, Folder, X, Alert, Check, Disc, Film, Shield,
-            Peers, Hdd, Refresh, Caret, File, Copy, Trash, Archive, Game,
+            Peers, Hdd, Refresh, Caret, File, Copy, Trash, Archive, Game, Link, Globe, Plug, Bolt,
         ];
         let mut m = HashMap::new();
         for i in all {

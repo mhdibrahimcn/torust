@@ -199,32 +199,61 @@ pub fn uninstall(browsers: &[Browser]) -> Vec<String> {
     out
 }
 
+/// Whether one browser can reach the native host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostState {
+    NotInstalled,
+    Installed,
+    /// The manifest points at a launcher that is gone.
+    LauncherMissing,
+    /// The manifest allows another extension id.
+    OtherExtension,
+    Unreadable,
+}
+
+impl HostState {
+    pub fn describe(self) -> &'static str {
+        match self {
+            HostState::NotInstalled => "not installed",
+            HostState::Installed => "installed",
+            HostState::LauncherMissing => "installed, launcher missing: run torust browser install",
+            HostState::OtherExtension => "installed for another extension id: run torust browser install",
+            HostState::Unreadable => "unreadable manifest",
+        }
+    }
+}
+
+/// Is `b`'s manifest installed and pointing at a working launcher for the
+/// torust extension?
+pub fn host_state(b: Browser) -> HostState {
+    let p = b.manifest_path();
+    match crate::config::read_json::<serde_json::Value>(&p) {
+        None if p.exists() => HostState::Unreadable,
+        None => HostState::NotInstalled,
+        Some(m) => {
+            let path_ok = m.get("path").and_then(|v| v.as_str()).map(PathBuf::from).is_some_and(|x| x.is_file());
+            let origin_ok = if b == Browser::Firefox {
+                m["allowed_extensions"].as_array().is_some_and(|a| a.iter().any(|v| v == FIREFOX_EXTENSION_ID))
+            } else {
+                let want = format!("chrome-extension://{}/", chrome_extension_id());
+                m["allowed_origins"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(want.as_str())))
+            };
+            match (path_ok, origin_ok) {
+                (true, true) => HostState::Installed,
+                (false, _) => HostState::LauncherMissing,
+                (_, false) => HostState::OtherExtension,
+            }
+        }
+    }
+}
+
 /// One line per browser: installed and pointing at a working launcher?
 pub fn status() -> Vec<String> {
     let launcher = launcher_path();
     let id = chrome_extension_id();
     let mut out = vec![];
     for b in ALL {
-        let p = b.manifest_path();
-        let line = match crate::config::read_json::<serde_json::Value>(&p) {
-            None if p.exists() => "unreadable manifest".to_string(),
-            None => "not installed".to_string(),
-            Some(m) => {
-                let path_ok = m.get("path").and_then(|v| v.as_str()).map(PathBuf::from).is_some_and(|x| x.is_file());
-                let origin_ok = if b == Browser::Firefox {
-                    m["allowed_extensions"].as_array().is_some_and(|a| a.iter().any(|v| v == FIREFOX_EXTENSION_ID))
-                } else {
-                    let want = format!("chrome-extension://{id}/");
-                    m["allowed_origins"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(want.as_str())))
-                };
-                match (path_ok, origin_ok) {
-                    (true, true) => "installed".to_string(),
-                    (false, _) => "installed, launcher missing: run torust browser install".to_string(),
-                    (_, false) => "installed for another extension id: run torust browser install".to_string(),
-                }
-            }
-        };
-        out.push(format!("{:<9} {line}", b.label()));
+        out.push(format!("{:<9} {}", b.label(), host_state(b).describe()));
     }
     out.push(format!("extension id  {id}"));
     out.push(format!("launcher      {}{}", launcher.display(), if launcher.is_file() { "" } else { " (missing)" }));

@@ -4,6 +4,9 @@ mod demo;
 mod engine;
 mod graph;
 mod icons;
+mod links;
+#[cfg(target_os = "macos")]
+mod macos;
 mod prefs;
 #[cfg(test)]
 mod shots;
@@ -20,6 +23,8 @@ use torust::engine::Queue;
 struct App {
     state: State,
     queue: Option<Queue>,
+    http: Option<std::sync::Arc<torust::http::HttpManager>>,
+    http_handle: Option<engine::HttpHandle>,
     /// Kept for the subscription: it carries the receiver taken at start.
     handle: Option<engine::QueueHandle>,
     search: Option<iced::task::Handle>,
@@ -29,7 +34,7 @@ impl App {
     fn boot(demo: bool) -> (Self, Task<Message>) {
         if demo {
             let state = demo::state();
-            return (Self { state, queue: None, handle: None, search: None }, Task::none());
+            return (Self { state, queue: None, http: None, http_handle: None, handle: None, search: None }, Task::none());
         }
         let prefs = prefs::load();
         let sources = torust::sources::registry()
@@ -37,9 +42,10 @@ impl App {
             .map(|s| state::SourceInfo { id: s.id(), label: s.label(), groups: s.groups().to_vec() })
             .collect();
         let start = engine::start(&prefs);
-        let disk = engine::run(state::Effect::CheckDisk(prefs.download_dir.clone()), None, &prefs, &EngineState::Starting);
+        let disk = engine::run(state::Effect::CheckDisk(prefs.download_dir.clone()), None, None, &prefs, &EngineState::Starting);
         let state = State::new(prefs, sources, EngineState::Starting);
-        (Self { state, queue: None, handle: None, search: None }, Task::batch([start, disk]))
+        let app = Self { state, queue: None, http: None, http_handle: None, handle: None, search: None };
+        (app, Task::batch([start, engine::start_http(), disk]))
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
@@ -48,19 +54,35 @@ impl App {
                 self.queue = Some(h.0.clone());
                 self.handle = Some(h.clone());
             }
+            Message::HttpReady(h) => {
+                self.http = Some(h.0.clone());
+                self.http_handle = Some(h.clone());
+            }
             Message::CloseRequested => {
                 if let Some(h) = self.search.take() {
                     h.abort();
                 }
                 self.handle = None;
-                return match self.queue.take() {
-                    Some(q) => Task::future(async move {
-                        // Flush queue state; never hang the close on a stuck session.
-                        let _ = tokio::time::timeout(Duration::from_secs(5), q.shutdown()).await;
-                    })
-                    .then(|_| iced::exit()),
-                    None => iced::exit(),
-                };
+                self.http_handle = None;
+                let (q, h) = (self.queue.take(), self.http.take());
+                if q.is_none() && h.is_none() {
+                    return iced::exit();
+                }
+                return Task::future(async move {
+                    // Flush queue state; never hang the close on a stuck session.
+                    let torrents = async {
+                        if let Some(q) = q {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), q.shutdown()).await;
+                        }
+                    };
+                    let direct = async {
+                        if let Some(h) = h {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), h.shutdown()).await;
+                        }
+                    };
+                    tokio::join!(torrents, direct);
+                })
+                .then(|_| iced::exit());
             }
             _ => {}
         }
@@ -73,11 +95,11 @@ impl App {
             if let Some(h) = self.search.take() {
                 h.abort();
             }
-            let (task, handle) = engine::run(effect, self.queue.clone(), &self.state.prefs, &self.state.engine).abortable();
+            let (task, handle) = engine::run(effect, self.queue.clone(), None, &self.state.prefs, &self.state.engine).abortable();
             self.search = Some(handle);
             return task;
         }
-        engine::run(effect, self.queue.clone(), &self.state.prefs, &self.state.engine)
+        engine::run(effect, self.queue.clone(), self.http.clone(), &self.state.prefs, &self.state.engine)
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -91,6 +113,12 @@ impl App {
         ];
         if let Some(h) = &self.handle {
             subs.push(engine::subscription(h));
+        }
+        if let Some(h) = &self.http_handle {
+            subs.push(engine::http_subscription(h));
+        }
+        if self.state.engine != EngineState::Demo {
+            subs.push(engine::links_subscription());
         }
         if self.state.animating() {
             subs.push(window::frames().map(Message::Frame));
@@ -116,13 +144,46 @@ fn on_event(ev: Event, status: event::Status, _: window::Id) -> Option<Message> 
     }
 }
 
+/// A relative .torrent path from the command line, made absolute (a running
+/// app has another working directory).
+fn absolute(arg: String) -> String {
+    let p = std::path::Path::new(&arg);
+    if !arg.contains("://") && !arg.to_ascii_lowercase().starts_with("magnet:") && p.is_relative() && p.exists() {
+        if let Ok(abs) = p.canonicalize() {
+            return abs.to_string_lossy().into_owned();
+        }
+    }
+    arg
+}
+
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Browsers start the extension's native host through the launcher that
+    // Install (Integration panel) writes: `torust-gui native-host ...`.
+    if args.first().is_some_and(|a| a == "native-host" || a.starts_with("chrome-extension://")) {
+        std::process::exit(torust::http::native::run_host());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("torust-gui [--demo]\n\n  --demo   show fake data (no network, no downloads)");
+        println!(
+            "torust-gui [--demo] [magnet:… | file.torrent | https://… | torust://add?url=…]\n\n  --demo   show fake data (no network, no downloads)\n  links    open in the running app (or this one), each after an Add download? check"
+        );
         return Ok(());
     }
     let demo = args.iter().any(|a| a == "--demo");
+    if !demo {
+        let opened: Vec<String> = links::links_in_args(&args).into_iter().map(absolute).collect();
+        // A second launch hands its links (or just "come to the front") to
+        // the running app and exits.
+        if links::send_to_running(&opened) {
+            return Ok(());
+        }
+        if !opened.is_empty() {
+            links::post(opened);
+        }
+        links::first_run();
+        #[cfg(target_os = "macos")]
+        macos::install();
+    }
     iced::application(move || App::boot(demo), App::update, App::view)
         .title(|_: &App| "torust".to_string())
         .subscription(App::subscription)

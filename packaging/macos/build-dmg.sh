@@ -41,6 +41,16 @@ if [ ! -f "$icns" ]; then
 fi
 cp "$icns" "$app/Contents/Resources/torust.icns"
 
+# The unpacked browser extension, ready to load (Integration panel, "Reveal").
+ext="$here/../../extension"
+if [ -d "$ext/src" ]; then
+    for t in chrome firefox; do
+        mkdir -p "$app/Contents/Resources/extension/$t"
+        cp -R "$ext/src/." "$app/Contents/Resources/extension/$t/"
+        cp "$ext/$t/manifest.json" "$app/Contents/Resources/extension/$t/manifest.json"
+    done
+fi
+
 # Ad-hoc signature so Apple Silicon will launch it (not notarized).
 codesign --force --deep --sign - "$app"
 

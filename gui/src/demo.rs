@@ -3,6 +3,7 @@ use crate::prefs::Prefs;
 use crate::state::*;
 use std::collections::VecDeque;
 use std::time::Instant;
+use torust::http::browser::{Browser, HostState};
 use torust::types::*;
 use torust::util::format::{now_unix_ms, now_unix_secs};
 
@@ -94,6 +95,42 @@ fn hist(n: u32, name: &str, src: &str, size: u64, mins_ago: i64) -> HistoryItem 
         seed_time_ms: None,
         private: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http(id: &str, url: &str, source: Option<&str>, st: torust::http::HttpStatus, total: u64, p: f64, speed: u64, conns: usize, mins_ago: i64) -> torust::http::HttpItem {
+    let downloaded = (total as f64 * p) as u64;
+    let running = st == torust::http::HttpStatus::Running;
+    torust::http::HttpItem {
+        id: id.into(),
+        request: torust::http::DownloadRequest { source: source.map(String::from), ..torust::http::DownloadRequest::new(url) },
+        name: crate::links::url_name(url).into(),
+        dir: torust::config::default_download_dir(),
+        path: None,
+        status: st,
+        total: Some(total),
+        downloaded,
+        speed,
+        eta_secs: (running && speed > 0).then(|| (total - downloaded) / speed),
+        connections: if running { conns } else { 0 },
+        resumable: true,
+        error: None,
+        added_at: now_unix_secs() - mins_ago * 60,
+        completed_at: None,
+    }
+}
+
+/// Direct downloads: one the Chrome extension sent, one fast 16-connection
+/// mirror pull, one finished.
+pub fn http_items() -> Vec<torust::http::HttpItem> {
+    use torust::http::HttpStatus;
+    let mut done = http("d3a9c1e07b44", "https://download.blender.org/release/Blender5.0/blender-5.0.1-macos-arm64.dmg", Some("firefox"), HttpStatus::Completed, 412 * MB, 1.0, 0, 0, 90);
+    done.completed_at = Some(now_unix_secs() - 80 * 60);
+    vec![
+        http("a41f0c9e2b71", "https://dl.google.com/android/studio/android-studio-2026.1.1-mac_arm.dmg", Some("chrome"), HttpStatus::Running, gb(1.32), 0.38, 6 * MB + 300 * 1024, 8, 2),
+        http("7be2d55f9a10", "https://mirror.example.net/fedora/43/Fedora-KDE-Live-x86_64-43.iso", None, HttpStatus::Running, gb(2.61), 0.72, 46 * MB, 16, 6),
+        done,
+    ]
 }
 
 fn result(n: u32, name: &str, src: &str, size: f64, seeders: u32, leechers: u32, days: i64) -> TorrentResult {
@@ -202,6 +239,25 @@ pub fn state() -> State {
     s.selected = Some(ubuntu);
     s.disk = Some((gb(218.0), gb(500.0)));
 
+    let t0 = Instant::now();
+    s.apply_http(http_items(), t0);
+    s.samples.insert("a41f0c9e2b71".into(), wave(600, 5.2 * MB as f32, 1.6 * MB as f32, 2.4, 6.3 * MB as f32));
+    s.samples.insert("7be2d55f9a10".into(), wave(600, 41.0 * MB as f32, 7.0 * MB as f32, 0.9, 46.0 * MB as f32));
+    s.integration = Integration {
+        loaded: true,
+        browsers: vec![
+            (Browser::Chrome, HostState::Installed),
+            (Browser::Chromium, HostState::NotInstalled),
+            (Browser::Edge, HostState::NotInstalled),
+            (Browser::Brave, HostState::OtherExtension),
+            (Browser::Firefox, HostState::Installed),
+        ],
+        extension_dir: Some(torust::config::home().join("src/torust/extension")),
+        extension_ready: true,
+        extension_id: torust::http::browser::EXTENSION_ID.into(),
+        inbox_live: true,
+    };
+
     // a finished "ubuntu" search with two rows picked for batch download
     s.query = "ubuntu".into();
     s.searched = Some("ubuntu".into());
@@ -235,6 +291,10 @@ mod tests {
     fn demo_state_is_consistent() {
         let s = super::state();
         assert_eq!(s.items.len(), 5);
+        assert_eq!(s.http.len(), 3);
+        assert_eq!(s.visible_rows().len(), 8);
+        assert_eq!(s.download_count(), 7);
+        assert_eq!(s.http_active(), (2, 24));
         assert_eq!(s.items[0].progress, 0.64);
         assert_eq!(s.marked.len(), 2);
         assert!(s.selected_item().is_some());
