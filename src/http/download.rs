@@ -53,6 +53,9 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 const SLOW_AFTER_SAMPLES: u32 = 2;
 const SLOW_FRACTION: f64 = 0.35;
 const SLOW_RESTARTS: u32 = 4;
+/// ...when a new connection at the median speed (after its start-up time)
+/// would finish what is left at least this many seconds sooner.
+const SLOW_MIN_SAVING: f64 = 1.0;
 /// ...and only once it had time to leave TCP slow start: this many times
 /// its time to first byte, up to SLOW_GRACE_MAX_MS (on a 300 ms path a new TLS
 /// connection needs a few seconds to reach full speed; judging it after 1 s
@@ -416,6 +419,8 @@ struct Probe {
     raw_last_modified: Option<String>,
     disposition: Option<String>,
     mime: Option<String>,
+    /// Request to response headers of the attempt that succeeded.
+    ttfb_ms: u64,
 }
 
 impl Probe {
@@ -496,9 +501,17 @@ async fn send_via(
     }
 }
 
-async fn probe_once(req: &DownloadRequest, origin: &url::Url) -> Result<Probe, DlError> {
+/// `bound`: ask only for `[0, bound)` (the probe's share of a zero-RTT
+/// start), so its body ends there and the connection is kept for the next
+/// segment instead of being dropped mid-stream. The Content-Range still
+/// tells the total.
+async fn probe_once(req: &DownloadRequest, origin: &url::Url, bound: Option<u64>) -> Result<Probe, DlError> {
     let mut extra = HeaderMap::new();
-    extra.insert(RANGE, HeaderValue::from_static("bytes=0-"));
+    let range = match bound {
+        Some(b) => HeaderValue::from_str(&format!("bytes=0-{}", b.max(1) - 1)).expect("ascii"),
+        None => HeaderValue::from_static("bytes=0-"),
+    };
+    extra.insert(RANGE, range);
     let (mut resp, mut final_url) = send(req, origin, origin, &extra).await?;
     if resp.status().as_u16() == 416 {
         // An empty file, or a server that refuses open ranges.
@@ -512,7 +525,8 @@ async fn probe_once(req: &DownloadRequest, origin: &url::Url) -> Result<Probe, D
     let length = header_str(h, CONTENT_LENGTH).and_then(|v| v.parse::<u64>().ok());
     let ranged_total = if status == 206 {
         match header_str(h, CONTENT_RANGE).and_then(|v| parse_content_range(&v)) {
-            Some((0, e, Some(t))) if e + 1 == t && length.is_none_or(|l| l == t) => Some(t),
+            // The whole file, or exactly the bounded share of a larger one.
+            Some((0, e, Some(t))) if (e + 1 == t || bound.is_some_and(|b| e + 1 == b && t > b)) && length.is_none_or(|l| l == e + 1) => Some(t),
             _ => None,
         }
     } else {
@@ -533,6 +547,7 @@ async fn probe_once(req: &DownloadRequest, origin: &url::Url) -> Result<Probe, D
             raw_last_modified: header_str(h, LAST_MODIFIED),
             disposition: h.get(CONTENT_DISPOSITION).and_then(|v| names::parse_content_disposition(v.as_bytes())),
             mime: header_str(h, CONTENT_TYPE),
+            ttfb_ms: 0,
             ranged_total: None,
             final_url,
             resp,
@@ -547,6 +562,7 @@ async fn probe_once(req: &DownloadRequest, origin: &url::Url) -> Result<Probe, D
         raw_last_modified: header_str(h, LAST_MODIFIED),
         disposition: h.get(CONTENT_DISPOSITION).and_then(|v| names::parse_content_disposition(v.as_bytes())),
         mime: header_str(h, CONTENT_TYPE),
+        ttfb_ms: 0,
         ranged_total,
         final_url,
         resp,
@@ -560,16 +576,36 @@ async fn sleep_or_cancel(d: Duration, cancel: &CancellationToken) -> Result<(), 
     }
 }
 
-async fn probe(req: &DownloadRequest, origin: &url::Url, opts: &DownloadOptions, cancel: &CancellationToken) -> Result<Probe, DlError> {
+/// `wave`: the first wave sent with the probe. While it is alive the probe
+/// asks only for `[0, chunk)`. Any failed try drops the wave (closing its
+/// connections, which a server limiting connections per client counts
+/// against us) before the probe is retried alone, for the whole file.
+async fn probe(
+    req: &DownloadRequest,
+    origin: &url::Url,
+    opts: &DownloadOptions,
+    wave: &mut Vec<Speculative>,
+    chunk: u64,
+    cancel: &CancellationToken,
+) -> Result<Probe, DlError> {
     let mut attempt = 0;
     loop {
         attempt += 1;
+        let bound = (!wave.is_empty()).then_some(chunk);
+        let t0 = Instant::now();
         let r = tokio::select! {
             _ = cancel.cancelled() => return Err(DlError::Cancelled),
-            r = probe_once(req, origin) => r,
+            r = probe_once(req, origin, bound) => r,
         };
+        if r.is_err() && !wave.is_empty() {
+            tracing::debug!(target: "torust::http", "probe failed, dropping the first wave");
+            wave.clear();
+        }
         match r {
-            Ok(p) => return Ok(p),
+            Ok(mut p) => {
+                p.ttfb_ms = t0.elapsed().as_millis() as u64;
+                return Ok(p);
+            }
             Err(e) if e.retryable() && attempt < SEGMENT_ATTEMPTS.min(opts.max_retries.max(1)) => {
                 sleep_or_cancel(backoff(attempt, &e), cancel).await?;
             }
@@ -590,7 +626,8 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-type SpecResult = Result<(reqwest::Response, url::Url), DlError>;
+/// The answer, and when its headers arrived.
+type SpecResult = (Result<(reqwest::Response, url::Url), DlError>, Instant);
 
 /// One speculative ranged GET sent together with the probe, before the
 /// size, name or validator are known. Nothing about it is trusted until
@@ -609,6 +646,16 @@ struct SpecCheck {
     total: u64,
     raw_etag: Option<String>,
     raw_last_modified: Option<String>,
+    /// The probe had a usable validator (strong ETag or Last-Modified).
+    /// Without one nothing ties a range to the probe's version of the file
+    /// but its size, so no speculative answer is used.
+    validated: bool,
+}
+
+/// TORUST_SPEC=0 turns the first wave off (for A/B benchmarks).
+fn spec_enabled() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("TORUST_SPEC").map(|v| v != "0").unwrap_or(true))
 }
 
 /// First-wave chunk size (TORUST_SPEC_CHUNK_KB overrides it, for tuning).
@@ -634,7 +681,8 @@ fn launch_speculative(req: &DownloadRequest, origin: &url::Url, paths: &[scope::
             let task = tokio::spawn(async move {
                 let mut extra = HeaderMap::new();
                 extra.insert(RANGE, HeaderValue::from_str(&format!("bytes={start}-{end_incl}")).expect("ascii"));
-                send_via(&client, &req, &origin, &origin, &extra).await
+                let r = send_via(&client, &req, &origin, &origin, &extra).await;
+                (r, Instant::now())
             });
             Speculative { start, end_incl, sent: Instant::now(), task: AbortOnDrop(task) }
         })
@@ -651,9 +699,10 @@ fn same_resource(a: &url::Url, b: &url::Url) -> bool {
 /// of the very file the probe saw: 206, Content-Range start = asked start and
 /// end = asked end (or the last byte, when the ask ran past it), the probe's
 /// complete length, Content-Length (if any) matching, the probe's final URL,
-/// and the probe's ETag (strong only) and Last-Modified, byte for byte.
+/// and the probe's ETag (strong only) and Last-Modified, byte for byte. Never
+/// when the probe had no validator.
 fn accept_speculative(chk: &SpecCheck, start: u64, end_incl: u64, resp: &reqwest::Response, url: &url::Url) -> bool {
-    if resp.status().as_u16() != 206 || !same_resource(url, &chk.final_url) || start >= chk.total {
+    if !chk.validated || resp.status().as_u16() != 206 || !same_resource(url, &chk.final_url) || start >= chk.total {
         return false;
     }
     let h = resp.headers();
@@ -945,21 +994,26 @@ enum First {
     Spec(Speculative, Arc<SpecCheck>),
 }
 
-/// Wait for a speculative response and keep it only if it passes
-/// `accept_speculative`; anything else is dropped (connection closed).
-async fn take_speculative(sp: Speculative, chk: &SpecCheck, cancel: &CancellationToken) -> Result<Option<reqwest::Response>, DlError> {
-    let Speculative { start, end_incl, mut task, .. } = sp;
+/// Wait for a speculative response and keep it (with its time to first
+/// byte) only if it passes `accept_speculative`; anything else is dropped
+/// (connection closed). A 429/503 comes back as that error, so the worker
+/// backs off (or yields) instead of asking again at once.
+async fn take_speculative(sp: Speculative, chk: &SpecCheck, cancel: &CancellationToken) -> Result<Option<(reqwest::Response, u64)>, DlError> {
+    let Speculative { start, end_incl, sent, mut task } = sp;
     let got = tokio::select! {
         _ = cancel.cancelled() => return Err(DlError::Cancelled),
         r = &mut task.0 => r,
     };
     Ok(match got {
-        Ok(Ok((resp, url))) if accept_speculative(chk, start, end_incl, &resp, &url) => Some(resp),
-        Ok(Ok((resp, _))) => {
+        Ok((Ok((resp, url)), at)) if accept_speculative(chk, start, end_incl, &resp, &url) => {
+            Some((resp, at.saturating_duration_since(sent).as_millis() as u64))
+        }
+        Ok((Ok((resp, _)), _)) if matches!(resp.status().as_u16(), 429 | 503) => return Err(status_err(&resp)),
+        Ok((Ok((resp, _)), _)) => {
             tracing::debug!(target: "torust::http", "speculative range at {start} not used (HTTP {})", resp.status().as_u16());
             None
         }
-        Ok(Err(e)) => {
+        Ok((Err(e), _)) => {
             tracing::debug!(target: "torust::http", "speculative range at {start} failed: {e}");
             None
         }
@@ -980,6 +1034,9 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<First>, canc
         seg.opened.fetch_add(1, SeqCst);
         seg.reconnect.store(false, SeqCst);
         seg.ttfb_ms.store(TTFB_UNKNOWN, SeqCst);
+        // Set when this try streams an accepted speculative answer.
+        let spec_used = AtomicBool::new(false);
+        let pos_before = seg.pos.load(SeqCst);
         let r = async {
             let t0 = Instant::now();
             let ready = match first.take() {
@@ -987,12 +1044,19 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<First>, canc
                     seg.ttfb_ms.store(ctx.probe_ttfb_ms, SeqCst);
                     Some(r)
                 }
-                Some(First::Spec(sp, chk)) => {
-                    let sent = sp.sent;
-                    let r = take_speculative(sp, &chk, &cancel).await?;
-                    seg.ttfb_ms.store(sent.elapsed().as_millis() as u64, SeqCst);
-                    r
-                }
+                Some(First::Spec(sp, chk)) => match take_speculative(sp, &chk, &cancel).await? {
+                    Some((r, ttfb)) => {
+                        seg.ttfb_ms.store(ttfb, SeqCst);
+                        spec_used.store(true, SeqCst);
+                        Some(r)
+                    }
+                    None => {
+                        // Measure the real connection below, and restart its
+                        // speed samples (the wait was not its time).
+                        seg.opened.fetch_add(1, SeqCst);
+                        None
+                    }
+                },
                 None => None,
             };
             let t0 = if ready.is_some() { t0 } else { Instant::now() };
@@ -1016,6 +1080,13 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<First>, canc
         match r {
             Ok(()) => return Ok(()),
             Err(DlError::Reconnect) => continue,
+            // An accepted speculative answer that broke before its first
+            // byte (the server closed it while it waited for the probe):
+            // like a rejected one, fetch the range anew, at no retry cost.
+            Err(e) if e.retryable() && !matches!(e, DlError::Status { .. }) && spec_used.load(SeqCst) && seg.pos.load(SeqCst) == pos_before => {
+                tracing::debug!(target: "torust::http", "speculative range at {pos_before} broke before data: {e}");
+                continue;
+            }
             // Others are still downloading: give the segment back instead
             // of hammering a server that limits connections.
             Err(DlError::Status { code: 429 | 503, .. }) if ctx.progress.connections.load(SeqCst) > 0 => return Err(DlError::Yield),
@@ -1100,6 +1171,22 @@ async fn run_segmented(
         let (c, s2, tok) = (ctx.clone(), segs[o].clone(), workers_cancel.clone());
         set.spawn(async move { (o, segment_worker(c, s2, None, tok).await) });
         active.insert(o);
+    }
+    // Fewer segments than connections (a file of a few first-wave chunks):
+    // halve the biggest, keeping MIN_SEGMENT each, as the even split would.
+    while active.len() < cap {
+        let Some(&j) = active.iter().filter(|j| segs[**j].remaining() >= 2 * MIN_SEGMENT).max_by_key(|j| (segs[**j].remaining(), **j)) else { break };
+        let victim = &segs[j];
+        let (pos, old_end) = (victim.pos.load(SeqCst), victim.end.load(SeqCst));
+        let mid = pos + (old_end - pos) / 2;
+        victim.end.store(mid, SeqCst);
+        let ns = Seg::new(mid, mid, old_end);
+        ns.path.store(segs.len() % ctx.paths.len(), SeqCst);
+        segs.push(ns.clone());
+        let k = segs.len() - 1;
+        let (c, tok) = (ctx.clone(), workers_cancel.clone());
+        set.spawn(async move { (k, segment_worker(c, ns, None, tok).await) });
+        active.insert(k);
     }
     drop(firsts);
     let mut fatal: Option<DlError> = None;
@@ -1233,12 +1320,16 @@ async fn run_segmented(
                     let ready: Vec<f64> = active.iter().filter(|j| judged(**j)).map(|j| rates[*j].ewma).collect();
                     if ready.len() >= 3 {
                         let med = median(ready);
+                        // What a new connection loses before it moves (see
+                        // the steal below).
+                        let ttfbs: Vec<f64> = segs.iter().map(|s| s.ttfb_ms.load(SeqCst)).filter(|t| *t != TTFB_UNKNOWN).map(|t| t as f64 / 1000.0).collect();
+                        let dead = STEAL_DEAD_TTFB * median(ttfbs);
                         for &j in &active {
                             let (s, r) = (&segs[j], &rates[j]);
                             let left = s.remaining() as f64;
                             if judged(j)
                                 && r.ewma < SLOW_FRACTION * med
-                                && left > med * 2.0
+                                && left / r.ewma.max(1.0) - (dead + left / med.max(1.0)) >= SLOW_MIN_SAVING
                                 && s.restarts.load(SeqCst) < SLOW_RESTARTS
                             {
                                 s.restarts.fetch_add(1, SeqCst);
@@ -1499,14 +1590,19 @@ async fn attempt(
     // one matches it exactly (see accept_speculative).
     let conns = opts.connections.clamp(1, MAX_CONNECTIONS);
     let chunk = spec_chunk();
-    let mut wave = if conns > 1 && !force_single && !may_resume(req, origin, opts) {
-        launch_speculative(req, origin, &paths, conns, chunk)
+    // The browser's size hint, when there is one, keeps past-EOF asks (and
+    // the whole wave for a file under two chunks) from going out.
+    let k = match req.size.filter(|s| *s > 0) {
+        Some(s) => conns.min(s.div_ceil(chunk).min(MAX_CONNECTIONS as u64) as usize),
+        None => conns,
+    };
+    let mut wave = if k > 1 && spec_enabled() && !force_single && !may_resume(req, origin, opts) {
+        launch_speculative(req, origin, &paths, k, chunk)
     } else {
         vec![]
     };
-    let probe_t0 = Instant::now();
-    let probe = probe(req, origin, opts, cancel).await?;
-    let probe_ttfb_ms = probe_t0.elapsed().as_millis() as u64;
+    let probe = probe(req, origin, opts, &mut wave, chunk, cancel).await?;
+    let probe_ttfb_ms = probe.ttfb_ms;
     let (name, _reservation) = pick_name(req, origin, &probe, opts)?;
     *progress.name.lock() = Some(name.clone());
     let final_path = names::safe_join(&opts.dir, &name).map_err(|e| DlError::Fatal(e.to_string()))?;
@@ -1564,7 +1660,10 @@ async fn attempt(
                 let file = blocking(move || open_part(&p, false)).await?;
                 let segs: Vec<Arc<Seg>> = sc.segments.iter().map(|s| Seg::new(s.start, s.pos.min(s.end), s.end)).collect();
                 progress.set_downloaded(sc.done_bytes());
-                (file, segs, vec![], vec![])
+                // Up to `conns` unfinished segments start at once; the rest
+                // wait in line (a sidecar may hold twice as many).
+                let queued: Vec<usize> = (0..segs.len()).filter(|i| segs[*i].remaining() > 0).skip(conns).collect();
+                (file, segs, vec![], queued)
             }
             None => {
                 let p = part.clone();
@@ -1576,6 +1675,7 @@ async fn attempt(
                 .await?;
                 progress.set_downloaded(0);
                 let wave: Vec<Speculative> = std::mem::take(&mut wave).into_iter().filter(|w| w.start < total).collect();
+                // The wave was sent iff the probe asked for [0, chunk) only.
                 if wave.is_empty() || total <= chunk {
                     // Old layout: an even split, the probe streams segment 0.
                     let segs: Vec<Arc<Seg>> = plan_segments(total, conns).into_iter().map(|(s, e)| Seg::new(s, s, e)).collect();
@@ -1593,6 +1693,7 @@ async fn attempt(
                         total,
                         raw_etag: probe.raw_etag.clone(),
                         raw_last_modified: probe.raw_last_modified.clone(),
+                        validated: validator.is_some(),
                     });
                     let mut segs = vec![Seg::new(0, 0, chunk)];
                     let mut firsts = vec![Some(First::Probe(probe.resp))];
@@ -1601,7 +1702,8 @@ async fn attempt(
                         let end = (w.end_incl + 1).min(total);
                         tail = tail.max(end);
                         segs.push(Seg::new(w.start, w.start, end));
-                        firsts.push(Some(First::Spec(w, chk.clone())));
+                        // No validator: drop the answer now, fetch the range.
+                        firsts.push(chk.validated.then(|| First::Spec(w, chk.clone())));
                     }
                     let mut queued = vec![];
                     for (s, e) in plan_segments(total - tail, conns) {
@@ -1613,9 +1715,8 @@ async fn attempt(
                 }
             }
         };
-        // At most this many connections at once: the planned segments (a
-        // resume, a small file), or the setting when segments wait in line.
-        let cap = if queued.is_empty() { segs.iter().filter(|s| s.remaining() > 0).count() } else { conns };
+        // At most the setting at once; fewer segments are split up to it.
+        let cap = conns;
         let file = Arc::new(file);
         let ctx = Arc::new(Ctx {
             req: req.clone(),

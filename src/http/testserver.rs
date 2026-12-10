@@ -79,6 +79,17 @@ pub struct Cfg {
     pub spec_switch: Option<(Body, String)>,
     /// ...and answer them only after this long.
     pub spec_delay: Option<Duration>,
+    /// ...or serve the first N of them from this body (same size, other
+    /// bytes). Only N: without a validator a later range request looks the
+    /// same as a first-wave one.
+    pub spec_body: Option<(Body, u32)>,
+    /// Requests for `bytes=0-...` (the probe) get 503 this many times.
+    pub probe_fail: u32,
+    /// ...and are answered only after this long (so the whole first wave
+    /// has reached the server before the client hears back).
+    pub probe_delay: Option<Duration>,
+    /// At most this many requests at once; more get 503 (no Retry-After).
+    pub conn_limit: Option<u64>,
 }
 
 impl Default for Cfg {
@@ -102,6 +113,10 @@ impl Default for Cfg {
             spec_shift: false,
             spec_switch: None,
             spec_delay: None,
+            spec_body: None,
+            probe_fail: 0,
+            probe_delay: None,
+            conn_limit: None,
         }
     }
 }
@@ -120,6 +135,16 @@ pub struct Server {
     pub log: Mutex<Vec<Logged>>,
     pub counter: AtomicU64,
     pub used_sigs: Mutex<std::collections::HashSet<String>>,
+    /// Requests being served now, and the most ever at once.
+    pub live: AtomicU64,
+    pub max_live: AtomicU64,
+}
+
+struct Live<'a>(&'a AtomicU64);
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Server {
@@ -133,6 +158,8 @@ impl Server {
             log: Mutex::new(vec![]),
             counter: AtomicU64::new(0),
             used_sigs: Mutex::new(Default::default()),
+            live: AtomicU64::new(0),
+            max_live: AtomicU64::new(0),
         });
         let s2 = s.clone();
         tokio::spawn(async move {
@@ -169,6 +196,9 @@ impl Server {
                 return Ok(());
             }
         }
+        let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        let _live = Live(&self.live);
+        self.max_live.fetch_max(now, Ordering::SeqCst);
         let head = String::from_utf8_lossy(&buf).to_string();
         let mut lines = head.split("\r\n");
         let first = lines.next().unwrap_or("");
@@ -186,8 +216,15 @@ impl Server {
         };
         let spec = !headers.contains_key("if-range")
             && headers.get("range").and_then(|r| r.strip_prefix("bytes=")).is_some_and(|r| !r.starts_with("0-"));
-        let (cfg, cut, fail) = {
+        let (cfg, cut, fail, spec_body) = {
             let mut c = self.cfg.lock();
+            let spec_body = match c.spec_body.as_mut().filter(|_| spec) {
+                Some((b, n)) if *n > 0 => {
+                    *n -= 1;
+                    Some(b.clone())
+                }
+                _ => None,
+            };
             if spec {
                 if let Some((body, etag)) = c.spec_switch.take() {
                     c.body = body;
@@ -203,23 +240,45 @@ impl Server {
             if cut {
                 c.cut_next -= 1;
             }
-            let fail = match &mut c.fail_next {
+            let mut fail = match &mut c.fail_next {
                 Some((code, n)) if *n > 0 => {
                     *n -= 1;
                     Some(*code)
                 }
                 _ => None,
             };
-            (c.clone(), cut, fail)
+            let probe = headers.get("range").is_some_and(|r| r.starts_with("bytes=0-"));
+            if fail.is_none() && probe && c.probe_fail > 0 {
+                c.probe_fail -= 1;
+                fail = Some(503);
+            }
+            if fail.is_none() && c.conn_limit.is_some_and(|l| now > l) {
+                fail = Some(0);
+            }
+            (c.clone(), cut, fail, spec_body)
         };
+        if fail == Some(0) {
+            let r = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(r.as_bytes()).await?;
+            return Ok(());
+        }
         if let Some(code) = fail {
             let r = format!("HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\nRetry-After: 0\r\nConnection: close\r\n\r\n");
             sock.write_all(r.as_bytes()).await?;
             return Ok(());
         }
         if let Some(d) = cfg.spec_delay.filter(|_| spec) {
+            // Waits, but notices the client hanging up (and frees its slot).
+            let mut one = [0u8; 1];
+            tokio::select! {
+                _ = tokio::time::sleep(d) => {}
+                _ = sock.read(&mut one) => return Ok(()),
+            }
+        }
+        if let Some(d) = cfg.probe_delay.filter(|_| headers.get("range").is_some_and(|r| r.starts_with("bytes=0-"))) {
             tokio::time::sleep(d).await;
         }
+        let body = spec_body.unwrap_or_else(|| cfg.body.clone());
         let route = path.split('?').next().unwrap_or("/").to_string();
         if cfg.signed_redirects {
             if let Some(sig) = path.split_once("sig=").map(|(_, v)| v.to_string()) {
@@ -291,7 +350,7 @@ impl Server {
         let t0 = std::time::Instant::now();
         while off < send_len {
             let n = (send_len - off).min(chunk.len() as u64) as usize;
-            cfg.body.fill(start + off, &mut chunk[..n]);
+            body.fill(start + off, &mut chunk[..n]);
             sock.write_all(&chunk[..n]).await?;
             off += n as u64;
             self.sent.fetch_add(n as u64, Ordering::Relaxed);

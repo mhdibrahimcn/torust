@@ -47,7 +47,7 @@ async fn ranged_multi_segment_matches_bytes() {
         let r = l.headers.get("range").unwrap();
         match l.headers.get("if-range") {
             Some(v) => assert_eq!(v, "\"v1\""),
-            None => assert!(r == "bytes=0-" || is_spec_range(r), "unvalidated request {r}"),
+            None => assert!(is_probe_range(r) || is_spec_range(r), "unvalidated request {r}"),
         }
     }
     let wave = log.iter().filter(|l| l.headers.get("range").is_some_and(|r| is_spec_range(r))).count();
@@ -57,6 +57,11 @@ async fn ranged_multi_segment_matches_bytes() {
     for i in 1..8 {
         assert!(!log.iter().any(|l| l.headers.contains_key("if-range") && range_of(l) == Some(i * c)), "chunk {i} fetched twice");
     }
+}
+
+/// The probe: `bytes=0-`, or `bytes=0-(C-1)` when a first wave went with it.
+fn is_probe_range(r: &str) -> bool {
+    r == "bytes=0-" || r == format!("bytes=0-{}", download::SPEC_CHUNK - 1)
 }
 
 /// `bytes=iC-((i+1)C-1)` for i >= 1: a first-wave request.
@@ -95,7 +100,7 @@ async fn server_without_ranges_single_stream() {
     // The probe got the whole file; the first wave's 200s were dropped.
     let log = s.log.lock().clone();
     assert!(log.len() <= 8, "{} requests", log.len());
-    assert!(log.iter().all(|l| l.headers.get("range").is_some_and(|r| r == "bytes=0-" || is_spec_range(r))));
+    assert!(log.iter().all(|l| l.headers.get("range").is_some_and(|r| is_probe_range(r) || is_spec_range(r))));
     assert!(!progress.resumable());
 }
 
@@ -891,8 +896,9 @@ async fn zrt_tiny_file_smaller_than_chunk() {
         assert!(!dir.join("tiny.bin.part.torust").exists());
         // Past-EOF asks got 416s and were dropped; nothing was asked twice.
         let log = s.log.lock().clone();
-        // Probe + 15 speculative + at most one split of a 2-segment file.
-        assert!(log.len() <= 17, "{len}: {} requests", log.len());
+        // Probe + 15 speculative + the second segment of a 2-segment file
+        // + one steal near its end.
+        assert!(log.len() <= 18, "{len}: {} requests", log.len());
         if len > download::SPEC_CHUNK {
             // The last chunk ran past EOF: its clamped 206 was used.
             assert!(!refetched(&s, 1), "{len}: clamped chunk refetched");
@@ -930,7 +936,9 @@ async fn zrt_mismatched_wave_is_rejected() {
     ];
     for (k, (what, set)) in cases.into_iter().enumerate() {
         let body = pattern_body(6 * MIB + 77, 50 + k as u8);
-        let mut cfg = Cfg { body: body.clone(), ..Default::default() };
+        // The whole wave reaches the server (and is counted below) before
+        // the probe's answer, even when it is dropped right after.
+        let mut cfg = Cfg { body: body.clone(), probe_delay: Some(Duration::from_millis(300)), ..Default::default() };
         set(&mut cfg);
         let s = Server::start(cfg).await;
         let dir = temp_dir("zrt-mismatch");
@@ -991,4 +999,121 @@ async fn zrt_cancel_during_start_then_resume() {
     assert_same_file(&p, &body);
     // The second run resumed: no new wave went out.
     assert!(!s.log.lock().iter().any(|l| !l.headers.contains_key("if-range") && l.headers.get("range").is_some_and(|r| is_spec_range(r))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_refused_probe_drops_the_wave() {
+    // Two connections per client. The wave waits for its headers and holds
+    // the slots; the first probe is refused. The wave must go (freeing the
+    // slots) before the probe tries again, or every retry is refused too.
+    let body = pattern_body(6 * MIB + 5, 70);
+    let s = Server::start(Cfg {
+        body: body.clone(),
+        conn_limit: Some(2),
+        probe_fail: 1,
+        spec_delay: Some(Duration::from_secs(60)),
+        ..Default::default()
+    })
+    .await;
+    let dir = temp_dir("zrt-refused");
+    let p = tokio::time::timeout(Duration::from_secs(20), fetch(&DownloadRequest::new(s.url("/l.bin")), &opts(&dir, 16)))
+        .await
+        .expect("probe retried while the wave held the slots")
+        .unwrap();
+    assert_same_file(&p, &body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Download, and the most connections that were open at once.
+async fn fetch_peak(req: &DownloadRequest, o: &DownloadOptions) -> (std::path::PathBuf, usize) {
+    let progress = Progress::new();
+    let (p2, stop) = (progress.clone(), CancellationToken::new());
+    let stop2 = stop.clone();
+    let peak = tokio::spawn(async move {
+        let mut max = 0;
+        while !stop2.is_cancelled() {
+            max = max.max(p2.connections());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        max
+    });
+    let p = download::run(req, o, &progress, &CancellationToken::new()).await.unwrap();
+    stop.cancel();
+    (p, peak.await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_opens_at_most_the_setting() {
+    // A sidecar with far more unfinished segments than connections (a pause
+    // right after a zero-RTT start).
+    let body = pattern_body(40 * MIB, 71);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(8 * MIB), ..Default::default() }).await;
+    let dir = temp_dir("resume-cap");
+    let url = s.url("/cap.bin");
+    let segments = (0..40).map(|i| download::SegState { start: i * MIB, pos: i * MIB, end: (i + 1) * MIB }).collect();
+    let sc = Sidecar {
+        v: 1,
+        url: url.clone(),
+        final_url: url.clone(),
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+        size: Some(40 * MIB),
+        ranges: true,
+        segments,
+    };
+    std::fs::write(dir.join("cap.bin.part"), vec![0u8; (40 * MIB) as usize]).unwrap();
+    std::fs::write(dir.join("cap.bin.part.torust"), serde_json::to_vec(&sc).unwrap()).unwrap();
+    let (p, max) = fetch_peak(&DownloadRequest::new(url), &opts(&dir, 4)).await;
+    assert_same_file(&p, &body);
+    assert!(max <= 4, "{max} connections at once for a setting of 4");
+    let _ = s;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_no_validator_never_uses_the_wave() {
+    // No ETag, no Last-Modified, and the first wave lands on a backend with
+    // another file of the same size: nothing can tell them apart, so none of
+    // its answers may be used.
+    let body = pattern_body(8 * MIB, 72);
+    let other = pattern_body(8 * MIB, 73);
+    let s = Server::start(Cfg {
+        body: body.clone(),
+        etag: None,
+        spec_body: Some((other, 3)),
+        probe_delay: Some(Duration::from_millis(300)),
+        ..Default::default()
+    })
+    .await;
+    let dir = temp_dir("zrt-novalid");
+    let p = fetch(&DownloadRequest::new(s.url("/v.bin")), &opts(&dir, 4)).await.unwrap();
+    assert_same_file(&p, &body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_mid_size_file_uses_every_connection() {
+    // 5 MiB with 16 connections: probe + 2 chunks would leave 13 idle.
+    let body = pattern_body(5 * MIB, 74);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(2 * MIB), ..Default::default() }).await;
+    let dir = temp_dir("zrt-mid");
+    let (p, max) = fetch_peak(&DownloadRequest::new(s.url("/mid.bin")), &opts(&dir, 16)).await;
+    assert_same_file(&p, &body);
+    // The even split: 5 segments of 1 MiB.
+    assert!(max >= 5, "only {max} connections at once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zrt_size_hint_trims_the_wave() {
+    let body = pattern_body(3 * MIB, 75);
+    let s = Server::start(Cfg { body: body.clone(), ..Default::default() }).await;
+    let dir = temp_dir("zrt-hint");
+    let mut req = DownloadRequest::new(s.url("/h.bin"));
+    req.size = Some(3 * MIB);
+    let p = fetch(&req, &opts(&dir, 16)).await.unwrap();
+    assert_same_file(&p, &body);
+    let wave = s.log.lock().iter().filter(|l| !l.headers.contains_key("if-range") && l.headers.get("range").is_some_and(|r| is_spec_range(r))).count();
+    assert_eq!(wave, 1, "one chunk past the probe's for a 3 MiB hint");
+    let _ = std::fs::remove_dir_all(&dir);
 }
