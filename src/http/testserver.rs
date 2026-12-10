@@ -61,6 +61,11 @@ pub struct Cfg {
     pub cut_next: u32,
     /// Answer the next N requests with this status.
     pub fail_next: Option<(u16, u32)>,
+    /// Redirects append "?sig=N" (a fresh N each time) and each signed URL
+    /// works once; after that it answers 403 (an expired presigned URL).
+    pub signed_redirects: bool,
+    /// A different strong ETag on every response (load-balanced backends).
+    pub etag_per_request: bool,
 }
 
 impl Default for Cfg {
@@ -76,6 +81,8 @@ impl Default for Cfg {
             redirects: HashMap::new(),
             cut_next: 0,
             fail_next: None,
+            signed_redirects: false,
+            etag_per_request: false,
         }
     }
 }
@@ -92,13 +99,22 @@ pub struct Server {
     pub cfg: Mutex<Cfg>,
     pub sent: AtomicU64,
     pub log: Mutex<Vec<Logged>>,
+    pub counter: AtomicU64,
+    pub used_sigs: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Server {
     pub async fn start(cfg: Cfg) -> Arc<Server> {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let s = Arc::new(Server { port, cfg: Mutex::new(cfg), sent: AtomicU64::new(0), log: Mutex::new(vec![]) });
+        let s = Arc::new(Server {
+            port,
+            cfg: Mutex::new(cfg),
+            sent: AtomicU64::new(0),
+            log: Mutex::new(vec![]),
+            counter: AtomicU64::new(0),
+            used_sigs: Mutex::new(Default::default()),
+        });
         let s2 = s.clone();
         tokio::spawn(async move {
             loop {
@@ -166,7 +182,17 @@ impl Server {
             return Ok(());
         }
         let route = path.split('?').next().unwrap_or("/").to_string();
+        if cfg.signed_redirects {
+            if let Some(sig) = path.split_once("sig=").map(|(_, v)| v.to_string()) {
+                if !self.used_sigs.lock().insert(sig) {
+                    let r = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(r.as_bytes()).await?;
+                    return Ok(());
+                }
+            }
+        }
         if let Some(loc) = cfg.redirects.get(&route) {
+            let loc = if cfg.signed_redirects { format!("{loc}?sig={}", self.counter.fetch_add(1, Ordering::SeqCst)) } else { loc.clone() };
             let r = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             sock.write_all(r.as_bytes()).await?;
             return Ok(());
@@ -177,6 +203,7 @@ impl Server {
             if let Some(r) = headers.get("range").and_then(|v| v.strip_prefix("bytes=")) {
                 let fresh = match headers.get("if-range") {
                     None => true,
+                    Some(_) if cfg.etag_per_request => false,
                     Some(v) => Some(v) == cfg.etag.as_ref() || Some(v) == cfg.last_modified.as_ref(),
                 };
                 if fresh {
@@ -203,7 +230,9 @@ impl Server {
         if cfg.ranges {
             h.push_str("Accept-Ranges: bytes\r\n");
         }
-        if let Some(e) = &cfg.etag {
+        if cfg.etag_per_request {
+            h.push_str(&format!("ETag: \"b{}\"\r\n", self.counter.fetch_add(1, Ordering::SeqCst)));
+        } else if let Some(e) = &cfg.etag {
             h.push_str(&format!("ETag: {e}\r\n"));
         }
         if let Some(lm) = &cfg.last_modified {

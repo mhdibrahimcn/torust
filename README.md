@@ -98,7 +98,7 @@ torust browser status
 torust browser uninstall
 ```
 
-`install` registers torust as the browser's native messaging host (`dev.mhdibrahimcn.torust`). The torust extension then hands each download to `torust native-host`, which puts it in torust's inbox. The running app downloads it with the referrer and cookies of the site the link came from. These are sent only to that site and to redirects within the same domain.
+`install` registers torust as the browser's native messaging host (`dev.mhdibrahimcn.torust`). The torust extension then hands each download to `torust native-host`, which puts it in torust's inbox. The running app downloads it with the referrer and cookies of the site the link came from. Cookies are sent only to that exact host, the referrer only within the same site (full Public Suffix List), and nothing goes from https to http. When torust is not running and can't be started, the extension is told so and the browser keeps the download. Files fetched this way are marked as downloaded from the internet (quarantine on macOS, Mark-of-the-Web on Windows).
 
 When no app is running, the host starts `torust-gui` if it is installed. Otherwise the link waits in the inbox. On Windows, `install` prints the `reg add` lines to run.
 

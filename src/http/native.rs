@@ -3,13 +3,19 @@
 //! Wire format (Chrome and Firefox): a 4-byte native-endian length, then
 //! that many bytes of UTF-8 JSON, both ways. Requests:
 //!   {"v":1,"type":"ping"}
-//!   {"v":1,"type":"download","url":"https://...","filename":..,"referrer":..,
-//!    "user_agent":..,"cookies":"k=v; k2=v2","size":..,"mime":..,"source":"chrome"}
+//!   {"v":1,"type":"download","id":"<client id>","url":"https://...","filename":..,
+//!    "referrer":..,"user_agent":..,"cookies":"k=v; k2=v2","size":..,"mime":..,
+//!    "source":"chrome","private":false}
+//!   {"v":1,"type":"withdraw","id":"<client id>"}
 //! Replies: {"ok":true,"id":".."} / {"ok":true,"version":"0.1.0","app_running":b}
-//! / {"ok":false,"error":".."}.
+//! / {"ok":true,"withdrawn":b} / {"ok":false,"error":".."}.
 //! A valid download goes into the inbox (inbox::push); when no app is
-//! draining it, the desktop app is started if installed. Nothing from the
-//! request is ever executed.
+//! draining it, the desktop app is started if installed. "ok":true means an
+//! app is draining the inbox; otherwise the request is taken back and the
+//! reply is ok:false, so the browser keeps its own download. "withdraw"
+//! takes back a request no app has claimed yet (after a browser timeout);
+//! withdrawn:false means an app already has it. Nothing from the request is
+//! ever executed.
 use super::{inbox, DownloadRequest, MAX_URL_LEN};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -19,6 +25,8 @@ use std::path::Path;
 pub const MAX_IN: usize = 1024 * 1024;
 /// Chrome's cap on host-to-browser messages.
 pub const MAX_OUT: usize = 1024 * 1024;
+/// How long a download waits for a just-started app to show up.
+pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_COOKIES: usize = 16 * 1024;
 const MAX_FIELD: usize = 4 * 1024;
 
@@ -93,8 +101,16 @@ pub fn parse_download(v: &Value) -> Result<DownloadRequest, String> {
     if cookies.as_deref().is_some_and(|c| c.chars().any(|ch| ch.is_control())) {
         return Err("invalid cookies".into());
     }
+    // The browser's own id lets it withdraw the request after a timeout.
+    let id = opt_str(v, "id", 64)?.filter(|i| i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    let private = match v.get("private") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("private must be a boolean".into()),
+    };
     Ok(DownloadRequest {
-        id: Some(super::new_id()),
+        id: Some(id.unwrap_or_else(super::new_id)),
+        private,
         url,
         filename: opt_str(v, "filename", MAX_FIELD)?.map(|f| super::names::sanitize_filename(&f)),
         referrer,
@@ -113,6 +129,10 @@ pub fn parse_download(v: &Value) -> Result<DownloadRequest, String> {
 /// Handle one message. `inbox_dir` is where downloads go; `launch` is called
 /// when no app is draining the inbox.
 pub fn handle_message(body: &[u8], inbox_dir: &Path, launch: &dyn Fn() -> bool) -> Value {
+    handle_message_wait(body, inbox_dir, launch, LAUNCH_WAIT)
+}
+
+pub fn handle_message_wait(body: &[u8], inbox_dir: &Path, launch: &dyn Fn() -> bool, wait: std::time::Duration) -> Value {
     let v: Value = match serde_json::from_slice(body) {
         Ok(v @ Value::Object(_)) => v,
         _ => return err("message is not a JSON object"),
@@ -130,15 +150,29 @@ pub fn handle_message(body: &[u8], inbox_dir: &Path, launch: &dyn Fn() -> bool) 
                 Err(e) => return err(e),
             };
             let id = req.id.clone().unwrap_or_default();
-            if let Err(e) = inbox::push_in(inbox_dir, &req) {
-                return err(format!("could not queue the download: {e}"));
-            }
+            let file = match inbox::push_in(inbox_dir, &req) {
+                Ok(f) => f,
+                Err(e) => return err(format!("could not queue the download: {e}")),
+            };
             if !inbox::app_running_in(inbox_dir) {
-                // Queued either way; the app picks it up when it starts.
-                let _ = launch();
+                let t0 = std::time::Instant::now();
+                if launch() {
+                    while !inbox::app_running_in(inbox_dir) && t0.elapsed() < wait {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                // Nobody will fetch it: take it back so the browser keeps
+                // its own download. A failed delete means an app claimed it.
+                if !inbox::app_running_in(inbox_dir) && std::fs::remove_file(&file).is_ok() {
+                    return err("torust is not running and could not be started");
+                }
             }
             json!({"ok": true, "id": id})
         }
+        Some("withdraw") => match v.get("id").and_then(Value::as_str) {
+            Some(id) => json!({"ok": true, "withdrawn": inbox::withdraw_in(inbox_dir, id)}),
+            None => err("missing id"),
+        },
         Some(t) => err(format!("unknown message type '{t}'")),
         None => err("missing type"),
     }

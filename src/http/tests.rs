@@ -363,6 +363,16 @@ fn site_rules() {
     assert!(!same_site(&u("https://example.com/a"), &u("https://example.net/b")));
     assert!(!same_site(&u("https://a.github.io/"), &u("https://b.github.io/")));
     assert!(!same_site(&u("https://www.example.com/"), &u("http://dl.example.com/")));
+    // Same host, https -> http: nothing goes out in cleartext.
+    assert!(!same_site(&u("https://files.example.com/x"), &u("http://files.example.com/x")));
+    assert!(!scope::same_host(&u("https://files.example.com/x"), &u("http://files.example.com/x")));
+    // Private suffixes from the full PSL are separate sites.
+    assert!(!same_site(&u("https://victim.duckdns.org/"), &u("https://attacker.duckdns.org/")));
+    assert!(!same_site(&u("https://a.r2.dev/"), &u("https://b.r2.dev/")));
+    assert_ne!(rd("a.s3.us-east-1.amazonaws.com"), rd("b.s3.us-east-1.amazonaws.com"));
+    // Cookies stay on the exact host, not sibling subdomains.
+    assert!(scope::same_host(&u("https://dl.example.com/a"), &u("https://DL.example.com/b")));
+    assert!(!scope::same_host(&u("https://www.example.com/"), &u("https://dl.example.com/")));
 }
 
 #[test]
@@ -430,7 +440,20 @@ fn native_host_messages() {
     assert_eq!(pong["ok"], true);
     assert_eq!(pong["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(pong["app_running"], false);
-    let ok = h(r#"{"v":1,"type":"download","url":"https://example.com/a.zip","filename":"../a.zip","cookies":"k=v","size":12,"source":"chrome"}"#);
+    let dl = r#"{"v":1,"type":"download","url":"https://example.com/a.zip","filename":"../a.zip","cookies":"k=v","size":12,"source":"chrome"}"#;
+    // No app and none could be started: refused and taken back, so the
+    // browser keeps its own download.
+    let no_app = h(dl);
+    assert_eq!(no_app["ok"], false, "{no_app}");
+    assert_eq!(launched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(inbox::drain_in(&dir).is_empty(), "refused request left in the inbox");
+    // A started app that never shows up: refused too.
+    let r = native::handle_message_wait(dl.as_bytes(), &dir, &|| true, Duration::from_millis(200));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(inbox::drain_in(&dir).is_empty());
+    // An app is draining the inbox.
+    std::fs::write(dir.join(".app-alive"), "1").unwrap();
+    let ok = h(dl);
     assert_eq!(ok["ok"], true, "{ok}");
     let id = ok["id"].as_str().unwrap().to_string();
     assert_eq!(launched.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -456,6 +479,21 @@ fn native_host_messages() {
     assert_eq!(got[0].filename.as_deref(), Some("a.zip"));
     assert_eq!(got[0].cookies.as_deref(), Some("k=v"));
     assert_eq!(got[0].size, Some(12));
+    assert!(!got[0].private);
+
+    // The browser's id is kept, a waiting request can be withdrawn once, and
+    // the private flag comes through.
+    let r = h(r#"{"v":1,"type":"download","id":"rq-1","url":"https://example.com/b.zip","private":true}"#);
+    assert_eq!(r["id"], "rq-1");
+    assert_eq!(h(r#"{"v":1,"type":"withdraw","id":"rq-1"}"#)["withdrawn"], true);
+    assert_eq!(h(r#"{"v":1,"type":"withdraw","id":"rq-1"}"#)["withdrawn"], false);
+    assert!(inbox::drain_in(&dir).is_empty());
+    h(r#"{"v":1,"type":"download","id":"rq-2","url":"https://example.com/c.zip","private":true}"#);
+    let got = inbox::drain_in(&dir);
+    assert!(got[0].private);
+    // Already claimed by the app: not withdrawn.
+    assert_eq!(h(r#"{"v":1,"type":"withdraw","id":"rq-2"}"#)["withdrawn"], false);
+    assert_eq!(h(r#"{"v":1,"type":"download","url":"https://e.com/x","private":"yes"}"#)["ok"], false);
 }
 
 #[test]
@@ -514,9 +552,14 @@ async fn inbox_watch_feeds_requests() {
     let dir = temp_dir("watch");
     let mut rx = inbox::watch_in(dir.clone());
     inbox::push_in(&dir, &DownloadRequest::new("https://example.com/w")).unwrap();
-    let r = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(r.url, "https://example.com/w");
+    let c = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(c.request.url, "https://example.com/w");
     assert!(inbox::app_running_in(&dir));
+    // The claim file stays until the request is safely queued.
+    let claims = || std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".claim-")).count();
+    assert_eq!(claims(), 1);
+    c.done();
+    assert_eq!(claims(), 0);
 }
 
 #[test]
@@ -532,6 +575,15 @@ fn browser_manifests() {
     let f = browser::manifest_json(browser::Browser::Firefox, launcher, &id);
     assert_eq!(f["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
     assert!(f.get("allowed_origins").is_none());
+    // The pinned key is the extension's: same id as packaging/browser/EXTENSION_ID.
+    assert_eq!(id, browser::EXTENSION_ID);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(m) = crate::config::read_json::<serde_json::Value>(&root.join("extension/chrome/manifest.json")) {
+        assert_eq!(m["key"].as_str(), Some(browser::EXTENSION_PUBLIC_KEY), "engine key differs from the extension manifest");
+    }
+    if let Ok(pinned) = std::fs::read_to_string(root.join("packaging/browser/EXTENSION_ID")) {
+        assert_eq!(pinned.trim(), browser::EXTENSION_ID);
+    }
 }
 
 /// cargo test --release -p torust bench_512mb -- --ignored --nocapture
@@ -551,4 +603,224 @@ async fn bench_512mb() {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+}
+
+/// Start a slow download, cancel it once `at` bytes are in. Returns the progress.
+async fn run_until(req: &DownloadRequest, o: &DownloadOptions, at: u64) -> (Result<std::path::PathBuf, DlError>, Arc<Progress>) {
+    let progress = Progress::new();
+    let cancel = CancellationToken::new();
+    let (p2, c2) = (progress.clone(), cancel.clone());
+    tokio::spawn(async move {
+        while p2.downloaded() < at {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        c2.cancel();
+    });
+    let r = download::run(req, o, &progress, &cancel).await;
+    (r, progress)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numbered_partial_is_taken_over() {
+    let body = pattern_body(8 * MIB, 20);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(2 * MIB), ..Default::default() }).await;
+    let dir = temp_dir("takeover");
+    std::fs::write(dir.join("t.bin"), b"someone else's").unwrap();
+    let req = DownloadRequest::new(s.url("/t.bin"));
+    let (r, _) = run_until(&req, &opts(&dir, 2), 2 * MIB).await;
+    assert!(matches!(r, Err(DlError::Cancelled)), "{r:?}");
+    assert!(dir.join("t (1).bin.part").exists());
+    s.set(|c| c.per_conn_rate = None);
+    s.log.lock().clear();
+    let p = fetch(&req, &opts(&dir, 2)).await.unwrap();
+    assert_eq!(p, dir.join("t (1).bin"), "resumed under its numbered name");
+    assert!(std::fs::read(&p).unwrap() == body.to_vec());
+    assert!(!dir.join("t (2).bin").exists() && !dir.join("t (2).bin.part").exists());
+    assert_eq!(range_starts(&s).iter().filter(|x| **x == 0).count(), 1, "only the probe starts at 0");
+}
+
+#[test]
+fn speed_meter_ignores_resumed_bytes() {
+    let p = Progress::new();
+    let mut m = download::SpeedMeter::default();
+    assert_eq!(m.sample_progress(&p), 0);
+    // Resume loads 3 GB of saved progress at once.
+    p.set_downloaded(3 << 30);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(m.sample_progress(&p), 0, "loaded bytes are not speed");
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(m.sample_progress(&p), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_signed_url_is_re_resolved() {
+    let body = pattern_body(8 * MIB, 21);
+    let s = Server::start(Cfg { body: body.clone(), signed_redirects: true, ..Default::default() }).await;
+    s.set(|c| {
+        c.redirects.insert("/dl".into(), "/blob".into());
+    });
+    let dir = temp_dir("signed");
+    let p = fetch(&DownloadRequest::new(s.url("/dl")), &opts(&dir, 4)).await.unwrap();
+    assert!(std::fs::read(&p).unwrap() == body.to_vec());
+    let origin_hits = s.log.lock().iter().filter(|l| l.path == "/dl").count();
+    assert!(origin_hits >= 2, "segments went back through the origin ({origin_hits})");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unstable_etag_same_size_falls_back_to_one_stream() {
+    let body = pattern_body(4 * MIB, 22);
+    let s = Server::start(Cfg { body: body.clone(), etag_per_request: true, ..Default::default() }).await;
+    let dir = temp_dir("lbetag");
+    let progress = Progress::new();
+    let p = download::run(&DownloadRequest::new(s.url("/m.bin")), &opts(&dir, 4), &progress, &CancellationToken::new()).await.unwrap();
+    assert!(std::fs::read(&p).unwrap() == body.to_vec());
+    assert!(!progress.resumable());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_validator_never_resumes() {
+    let body = pattern_body(8 * MIB, 23);
+    let s = Server::start(Cfg { body, etag: None, per_conn_rate: Some(2 * MIB), ..Default::default() }).await;
+    let dir = temp_dir("novalid");
+    let req = DownloadRequest::new(s.url("/n.bin"));
+    let (r, progress) = run_until(&req, &opts(&dir, 2), 2 * MIB).await;
+    assert!(matches!(r, Err(DlError::Cancelled)));
+    assert!(!progress.resumable(), "no validator: not resumable");
+    // Replaced by another file of the same size.
+    let new = pattern_body(8 * MIB, 24);
+    s.set(|c| {
+        c.body = new.clone();
+        c.per_conn_rate = None;
+    });
+    let p = fetch(&req, &opts(&dir, 2)).await.unwrap();
+    assert_eq!(p, dir.join("n.bin"));
+    assert!(std::fs::read(&p).unwrap() == new.to_vec(), "old and new bytes mixed");
+}
+
+#[tokio::test]
+async fn fixed_name_never_takes_foreign_partial() {
+    let body = pattern_body(2 * MIB, 25);
+    let s = Server::start(Cfg { body: body.clone(), ..Default::default() }).await;
+    let dir = temp_dir("fixed");
+    std::fs::write(dir.join("x.bin.part"), vec![7u8; 100]).unwrap();
+    let foreign = Sidecar {
+        v: 1,
+        url: "https://other.example/a".into(),
+        final_url: "https://other.example/a".into(),
+        etag: None,
+        last_modified: None,
+        size: Some(100),
+        ranges: true,
+        segments: vec![],
+    };
+    std::fs::write(dir.join("x.bin.part.torust"), serde_json::to_vec(&foreign).unwrap()).unwrap();
+    let mut o = opts(&dir, 2);
+    o.name = Some("x.bin".into());
+    let e = fetch(&DownloadRequest::new(s.url("/x.bin")), &o).await.unwrap_err();
+    assert!(e.to_string().contains("another download"), "{e}");
+    assert_eq!(std::fs::read(dir.join("x.bin.part")).unwrap(), vec![7u8; 100], "foreign .part untouched");
+
+    // Same URL but the .part is locked by another process: refused too.
+    let url = s.url("/x.bin");
+    let mine = Sidecar { url: url.clone(), final_url: url.clone(), ..foreign };
+    std::fs::write(dir.join("x.bin.part.torust"), serde_json::to_vec(&mine).unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new().write(true).open(dir.join("x.bin.part")).unwrap();
+    held.try_lock().unwrap();
+    let e = fetch(&DownloadRequest::new(url), &o).await.unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    assert_eq!(std::fs::read(dir.join("x.bin.part")).unwrap(), vec![7u8; 100]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_come_back_after_progress() {
+    // Six cuts, a budget of two: fine, since all but the last made progress.
+    let body = pattern_body(32 * MIB, 26);
+    let s = Server::start(Cfg { body: body.clone(), cut_next: 6, ..Default::default() }).await;
+    let dir = temp_dir("refill");
+    let mut o = opts(&dir, 1);
+    o.max_retries = 2;
+    let p = fetch(&DownloadRequest::new(s.url("/long.bin")), &o).await.unwrap();
+    assert!(std::fs::read(&p).unwrap() == body.to_vec());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_is_never_downgraded_to_pause() {
+    let body = pattern_body(8 * MIB, 27);
+    let s = Server::start(Cfg { body, per_conn_rate: Some(MIB), ..Default::default() }).await;
+    let root = temp_dir("sticky");
+    let m = HttpManager::start(HttpConfig::under(&root));
+    let id = m.add(DownloadRequest::new(s.url("/s.bin"))).unwrap();
+    wait_for(&m, &id, |i| i.downloaded > 0 && i.name.is_some(), 10).await;
+    assert!(m.cancel(&id));
+    assert!(m.retry(&id));
+    assert!(m.pause(&id));
+    let dir = root.join("downloads");
+    let t0 = std::time::Instant::now();
+    loop {
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "cancelled data kept: {left:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let it = m.item(&id).unwrap();
+    assert_eq!(it.status, HttpStatus::Paused);
+    assert_eq!(it.downloaded, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_cookies_stay_off_disk() {
+    let body = pattern_body(2 * MIB, 28);
+    let s = Server::start(Cfg { body, per_conn_rate: Some(2 * MIB), ..Default::default() }).await;
+    let root = temp_dir("private");
+    let cfg = HttpConfig::under(&root);
+    let m = HttpManager::start(cfg.clone());
+    let mut req = DownloadRequest::new(s.url("/p.bin"));
+    req.cookies = Some("sid=PRIVATE".into());
+    req.private = true;
+    let a = m.add(req).unwrap();
+    let mut req = DownloadRequest::new(s.url("/q.bin"));
+    req.cookies = Some("sid=NORMAL".into());
+    let b = m.add(req).unwrap();
+    let saved = std::fs::read_to_string(&cfg.state_file).unwrap();
+    assert!(!saved.contains("PRIVATE"), "private cookies saved");
+    assert!(saved.contains("NORMAL"), "a normal download keeps its cookies for a restart");
+    assert_eq!(m.item(&a).unwrap().request.cookies.as_deref(), Some("sid=PRIVATE"), "still used in memory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&cfg.state_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    for id in [&a, &b] {
+        let it = wait_for(&m, id, |i| i.status == HttpStatus::Completed, 20).await;
+        assert!(it.request.cookies.is_none(), "finished items drop the session");
+    }
+    m.shutdown().await;
+    let saved = std::fs::read_to_string(&cfg.state_file).unwrap();
+    assert!(!saved.contains("sid="), "{saved}");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn browser_downloads_are_quarantined() {
+    let body = pattern_body(1000, 29);
+    let s = Server::start(Cfg { body, ..Default::default() }).await;
+    let dir = temp_dir("quarantine");
+    let xattr = |p: &std::path::Path| {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let mut buf = [0u8; 256];
+        // SAFETY: valid C strings and buffer.
+        let n = unsafe { libc::getxattr(c.as_ptr(), c"com.apple.quarantine".as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+        (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+    };
+    let mut req = DownloadRequest::new(s.url("/payload.dmg"));
+    req.source = Some("chrome".into());
+    let p = fetch(&req, &opts(&dir, 1)).await.unwrap();
+    let q = xattr(&p).expect("quarantine flag set");
+    assert!(q.starts_with("0083;") && q.contains(";torust;"), "{q}");
+    req.source = Some("cli".into());
+    let p = fetch(&req, &opts(&dir, 1)).await.unwrap();
+    assert!(xattr(&p).is_none(), "cli downloads are the user's own");
 }

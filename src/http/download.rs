@@ -36,6 +36,9 @@ pub const MAX_CONNECTIONS: usize = 16;
 const SIDECAR_EVERY: Duration = Duration::from_secs(2);
 const STEAL_MIN_SECONDS: f64 = 3.0;
 const SEGMENT_ATTEMPTS: u32 = 8;
+/// A connection that wrote this much since its last error gets its retries
+/// back (see segment_worker).
+const REFILL_AFTER: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
@@ -66,6 +69,9 @@ pub struct Progress {
     resumable: AtomicBool,
     name: Mutex<Option<String>>,
     started: Mutex<Option<Instant>>,
+    /// Bumped whenever `downloaded` is set rather than added to (a resume
+    /// from saved progress, a restart from 0), so speed meters start over.
+    epoch: AtomicU64,
 }
 
 impl Progress {
@@ -91,8 +97,16 @@ impl Progress {
     pub fn name(&self) -> Option<String> {
         self.name.lock().clone()
     }
+    /// Changes whenever the byte count jumps (see `SpeedMeter::sample_progress`).
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(SeqCst)
+    }
     fn add(&self, n: u64) {
         self.downloaded.fetch_add(n, SeqCst);
+    }
+    pub(crate) fn set_downloaded(&self, n: u64) {
+        self.downloaded.store(n, SeqCst);
+        self.epoch.fetch_add(1, SeqCst);
     }
 }
 
@@ -101,6 +115,7 @@ impl Progress {
 pub struct SpeedMeter {
     last: Option<(Instant, u64)>,
     ema: f64,
+    epoch: u64,
 }
 
 impl SpeedMeter {
@@ -121,6 +136,17 @@ impl SpeedMeter {
     }
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+    /// Sample a download's progress. A jump of the byte count (resumed bytes
+    /// loaded, a restart from 0) starts the meter over instead of counting
+    /// as speed.
+    pub fn sample_progress(&mut self, p: &Progress) -> u64 {
+        let e = p.epoch();
+        if e != self.epoch {
+            self.reset();
+            self.epoch = e;
+        }
+        self.sample(p.downloaded())
     }
 }
 
@@ -530,7 +556,9 @@ pub fn pick_steal(segs: &[(u64, u64)]) -> Option<(usize, u64)> {
 struct Ctx {
     req: DownloadRequest,
     origin: url::Url,
-    url: url::Url,
+    /// Where range requests go: the probe's final URL, re-resolved from
+    /// `origin` when a signed redirect target expires.
+    url: Mutex<url::Url>,
     file: Arc<std::fs::File>,
     total: u64,
     validator: Option<Validator>,
@@ -560,7 +588,18 @@ async fn open_range(ctx: &Ctx, pos: u64, end: u64) -> Result<reqwest::Response, 
     if let Some(val) = &ctx.validator {
         extra.insert(IF_RANGE, val.header());
     }
-    let (resp, _) = send(&ctx.req, &ctx.origin, &ctx.url, &extra).await?;
+    let url = ctx.url.lock().clone();
+    let (mut resp, _) = send(&ctx.req, &ctx.origin, &url, &extra).await?;
+    if matches!(resp.status().as_u16(), 401 | 403 | 404 | 410) && url != ctx.origin {
+        // Presigned redirect targets (S3, CDN tokens) expire. Go through the
+        // origin again for a fresh one; If-Range and the total below still
+        // check that it is the same file.
+        drop(resp);
+        let (r, fresh) = send(&ctx.req, &ctx.origin, &ctx.origin, &extra).await?;
+        tracing::debug!(target: "torust::http", "range request refused, re-resolved through the original URL");
+        *ctx.url.lock() = fresh;
+        resp = r;
+    }
     let status = resp.status().as_u16();
     if status == 200 {
         // The range was ignored: with If-Range that means a new file.
@@ -625,6 +664,8 @@ async fn pump_segment(ctx: &Ctx, seg: &Seg, mut resp: reqwest::Response, cancel:
 async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Response>, cancel: CancellationToken) -> Result<(), DlError> {
     let mut first = first;
     let mut attempt = 0u32;
+    // Where the last error happened: progress since then earns the retries back.
+    let mut last_fail_pos = seg.pos.load(SeqCst);
     loop {
         if seg.remaining() == 0 {
             return Ok(());
@@ -648,8 +689,17 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<reqwest::Res
         match r {
             Ok(()) => return Ok(()),
             Err(e) if e.retryable() => {
+                let pos = seg.pos.load(SeqCst);
+                // A connection that moved REFILL_AFTER since its last error
+                // worked fine for a while: a fresh failure is a new incident,
+                // not one more retry of the same one.
+                let progressed = pos >= last_fail_pos + REFILL_AFTER;
+                last_fail_pos = pos;
+                if progressed {
+                    attempt = 0;
+                }
                 attempt += 1;
-                let had_budget = ctx.retries_left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+                let had_budget = progressed || ctx.retries_left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
                 if attempt >= SEGMENT_ATTEMPTS || !had_budget {
                     return Err(e);
                 }
@@ -719,7 +769,7 @@ async fn run_segmented(
                 match res {
                     Ok(()) if fatal.is_none() && !cancel.is_cancelled() => {
                         // Work stealing: split the biggest running segment.
-                        let speed = meter.sample(ctx.progress.downloaded());
+                        let speed = meter.sample_progress(&ctx.progress);
                         let idx: Vec<usize> = active.iter().copied().collect();
                         let views: Vec<(u64, u64)> = idx.iter().map(|j| (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst))).collect();
                         if let Some((k, mid)) = pick_steal(&views) {
@@ -752,7 +802,7 @@ async fn run_segmented(
                 }
             }
             _ = tick.tick() => {
-                meter.sample(ctx.progress.downloaded());
+                meter.sample_progress(&ctx.progress);
                 let st: Vec<SegState> = segs.iter().map(|s| s.state()).collect();
                 sidecar.flush(&ctx.file, st).await?;
             }
@@ -807,7 +857,7 @@ async fn run_single(
                 }
             };
             file.set_len(0)?;
-            progress.downloaded.store(0, SeqCst);
+            progress.set_downloaded(0);
             let mut pos = 0u64;
             loop {
                 let chunk = tokio::select! {
@@ -843,38 +893,80 @@ async fn run_single(
     }
 }
 
-fn open_part(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
+/// Open (or create) the `.part` and take an exclusive lock on it, so a
+/// second process (the app and `torust get`) can never write the same file.
+/// Truncates only once the lock is held.
+fn open_part(path: &Path, truncate: bool) -> Result<std::fs::File, DlError> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(true).create(true);
-    if truncate {
-        o.truncate(true);
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o644);
     }
-    o.open(path)
+    let f = o.open(path)?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return Err(DlError::Fatal(format!("{name} is in use by another torust download")));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            // Filesystems without locks (some network mounts): go on unlocked.
+            tracing::debug!(target: "torust::http", "no lock on the .part: {e}");
+        }
+    }
+    if truncate {
+        f.set_len(0)?;
+    }
+    Ok(f)
+}
+
+/// Run blocking file work off the async workers (fsync of GBs to a slow
+/// disk can take many seconds).
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, DlError> + Send + 'static) -> Result<T, DlError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| DlError::Io(e.to_string()))?
 }
 
 /// Pick the file name and reserve it. A leftover sidecar for this same URL
-/// under the natural name is taken over (resumed) rather than numbered past.
+/// under the natural name or one of its numbered variants ("x (1).bin") is
+/// taken over (resumed) rather than numbered past.
 fn pick_name(req: &DownloadRequest, origin: &url::Url, probe: &Probe, opts: &DownloadOptions) -> Result<(String, Reservation), DlError> {
     if let Some(fixed) = &opts.name {
         let name = names::sanitize_filename(fixed);
         let p = opts.dir.join(&name);
+        // Never take over another download's partial data.
+        let part = names::part_path(&p);
+        let side = names::sidecar_path(&p);
+        if part.exists() || side.exists() {
+            let ours = Sidecar::load(&side).is_some_and(|sc| sc.url == origin.as_str());
+            if !ours {
+                return Err(DlError::Fatal(format!("{name}.part belongs to another download; pick another name")));
+            }
+        }
         let r = Reservation::take(p).ok_or_else(|| DlError::Fatal(format!("{name} is already downloading")))?;
         return Ok((name, r));
     }
     let mime = probe.mime.as_deref().or(req.mime.as_deref());
     let base = names::choose_name(req.filename.as_deref(), probe.disposition.as_deref(), Some(&probe.final_url), mime);
-    let p = opts.dir.join(&base);
-    if !p.exists() {
-        if let Some(sc) = Sidecar::load(&names::sidecar_path(&p)) {
-            if sc.url == origin.as_str() {
-                if let Some(r) = Reservation::take(p) {
-                    return Ok((base, r));
-                }
+    for n in 0..10_000 {
+        let cand = names::numbered(&base, n);
+        let p = opts.dir.join(&cand);
+        let side = names::sidecar_path(&p);
+        let has_partial = side.exists() || names::part_path(&p).exists();
+        if !has_partial {
+            if p.exists() {
+                continue;
+            }
+            // The first free slot: unique_name below picks it anyway.
+            break;
+        }
+        if p.exists() {
+            continue;
+        }
+        if Sidecar::load(&side).is_some_and(|sc| sc.url == origin.as_str()) {
+            if let Some(r) = Reservation::take(p) {
+                return Ok((cand, r));
             }
         }
     }
@@ -910,20 +1002,33 @@ pub async fn run(req: &DownloadRequest, opts: &DownloadOptions, progress: &Arc<P
     let origin = req.validate().map_err(|e| DlError::Fatal(e.to_string()))?;
     std::fs::create_dir_all(&opts.dir)?;
     *progress.started.lock() = Some(Instant::now());
-    let mut restarts = 0;
+    let mut changed = 0;
+    let mut restarted = false;
     let mut single = false;
+    let mut last_total: Option<u64> = None;
     let mut fixed: Option<String> = opts.name.clone();
     loop {
         let mut o = opts.clone();
         o.name = fixed.clone();
-        match attempt(req, &origin, &o, progress, cancel, single, restarts > 0).await {
-            Err(DlError::Changed) if restarts < 3 => {
-                restarts += 1;
-                tracing::info!(target: "torust::http", "{}: file changed on the server, restarting", origin.host_str().unwrap_or(""));
+        match attempt(req, &origin, &o, progress, cancel, single, restarted).await {
+            Err(DlError::Changed) if changed < 3 => {
+                changed += 1;
+                restarted = true;
+                let total = progress.total();
+                if changed >= 2 && !single && total.is_some() && total == last_total {
+                    // The same size every time but the validator never holds:
+                    // mirrors whose backends send different ETags. One stream
+                    // needs no validator.
+                    single = true;
+                    tracing::info!(target: "torust::http", "{}: validator keeps changing at the same size, using one connection", origin.host_str().unwrap_or(""));
+                } else {
+                    tracing::info!(target: "torust::http", "{}: file changed on the server, restarting", origin.host_str().unwrap_or(""));
+                }
+                last_total = total;
             }
             Err(DlError::RangesBroken) if !single => {
                 single = true;
-                restarts += 1;
+                restarted = true;
             }
             other => return other,
         }
@@ -952,8 +1057,10 @@ async fn attempt(
         progress.total.store(t, SeqCst);
     }
     let ranged = probe.ranged_total.is_some() && !force_single;
-    progress.resumable.store(ranged, SeqCst);
     let validator = probe.validator();
+    // Without an ETag or Last-Modified a same-size replacement can't be told
+    // apart, so saved progress is only trusted with a validator.
+    progress.resumable.store(ranged && validator.is_some(), SeqCst);
 
     // Resume from the sidecar when it is the same file.
     let old = if discard_old { None } else { Sidecar::load(&side) };
@@ -961,7 +1068,7 @@ async fn attempt(
         let same_file = match (&sc.etag, &sc.last_modified) {
             (Some(e), _) => probe.etag.as_deref() == Some(e.as_str()),
             (None, Some(lm)) => probe.last_modified.as_deref() == Some(lm.as_str()),
-            (None, None) => true,
+            (None, None) => false,
         };
         sc.url == origin.as_str()
             && sc.ranges
@@ -970,6 +1077,7 @@ async fn attempt(
             && same_file
             && std::fs::metadata(&part).map(|m| Some(m.len()) == total).unwrap_or(false)
     });
+    let resume = resume.filter(|_| validator.is_some());
     if resume.is_none() && Sidecar::load(&side).is_some() {
         tracing::info!(target: "torust::http", "{name}: saved progress does not match the server file, starting over");
     }
@@ -991,16 +1099,22 @@ async fn attempt(
         let (file, segs, first) = match resume {
             Some(sc) => {
                 drop(probe.resp);
-                let file = open_part(&part, false)?;
+                let p = part.clone();
+                let file = blocking(move || open_part(&p, false)).await?;
                 let segs: Vec<Arc<Seg>> = sc.segments.iter().map(|s| Seg::new(s.start, s.pos.min(s.end), s.end)).collect();
-                progress.downloaded.store(sc.done_bytes(), SeqCst);
+                progress.set_downloaded(sc.done_bytes());
                 (file, segs, None)
             }
             None => {
-                let file = open_part(&part, true)?;
-                file.set_len(total)?;
+                let p = part.clone();
+                let file = blocking(move || {
+                    let f = open_part(&p, true)?;
+                    f.set_len(total)?;
+                    Ok(f)
+                })
+                .await?;
                 let segs: Vec<Arc<Seg>> = plan_segments(total, opts.connections).into_iter().map(|(s, e)| Seg::new(s, s, e)).collect();
-                progress.downloaded.store(0, SeqCst);
+                progress.set_downloaded(0);
                 (file, segs, Some(probe.resp))
             }
         };
@@ -1008,7 +1122,7 @@ async fn attempt(
         let ctx = Arc::new(Ctx {
             req: req.clone(),
             origin: origin.clone(),
-            url: probe.final_url.clone(),
+            url: Mutex::new(probe.final_url.clone()),
             file: file.clone(),
             total,
             validator,
@@ -1019,13 +1133,15 @@ async fn attempt(
         // Write the sidecar up front so even an instant crash can resume.
         writer.flush(&file, segs.iter().map(|s| s.state()).collect()).await?;
         run_segmented(ctx, segs, first, &writer, cancel).await?;
-        file.sync_all()?;
+        blocking(move || Ok(file.sync_all()?)).await?;
     } else {
-        let file = Arc::new(open_part(&part, true)?);
+        let p = part.clone();
+        let file = Arc::new(blocking(move || open_part(&p, true)).await?);
         // Not resumable, but marks the .part as ours.
         writer.flush(&file, vec![]).await?;
         run_single(req, origin, probe.resp, &file, total, progress, opts, cancel).await?;
-        file.sync_all()?;
+        let f = file.clone();
+        blocking(move || Ok(f.sync_all()?)).await?;
         if total.is_none() {
             progress.total.store(progress.downloaded(), SeqCst);
         }
@@ -1041,8 +1157,52 @@ async fn attempt(
         }
     }
     let _ = std::fs::remove_file(&side);
-    let done = names::finalize_rename(&part, &opts.dir, &name)?;
+    let (p, dir, n) = (part.clone(), opts.dir.clone(), name.clone());
+    let done = blocking(move || Ok(names::finalize_rename(&p, &dir, &n)?)).await?;
+    if req.source.as_deref() != Some("cli") {
+        mark_downloaded(&done, req, origin);
+    }
     Ok(done)
+}
+
+/// Tag a file fetched for the browser (or the app) as downloaded from the
+/// internet, as the browser itself would: the com.apple.quarantine xattr on
+/// macOS (Gatekeeper checks it), a Zone.Identifier stream on Windows
+/// (SmartScreen). Best effort; failures are logged.
+pub fn mark_downloaded(path: &Path, req: &DownloadRequest, origin: &url::Url) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (req, origin);
+        use std::os::unix::ffi::OsStrExt;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        // flags;hex time;agent;event id. 0083 = downloaded, user-approved
+        // launch still required (the browser's own value).
+        let value = format!("0083;{secs:08x};torust;");
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return };
+        let name = c"com.apple.quarantine";
+        // SAFETY: valid C strings and a buffer of the given length.
+        let r = unsafe { libc::setxattr(cpath.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) };
+        if r != 0 {
+            tracing::warn!(target: "torust::http", "could not set the quarantine flag: {}", std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        let mut body = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+        if let Some(r) = req.referrer.as_deref().filter(|r| !r.contains(['\r', '\n'])) {
+            body.push_str(&format!("ReferrerUrl={r}\r\n"));
+        }
+        body.push_str(&format!("HostUrl={origin}\r\n"));
+        if let Err(e) = std::fs::write(std::path::PathBuf::from(ads), body) {
+            tracing::warn!(target: "torust::http", "could not write Zone.Identifier: {e}");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (path, req, origin);
+    }
 }
 
 /// Remove a download's `.part` and sidecar.

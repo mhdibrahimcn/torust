@@ -54,6 +54,7 @@ parking_lot = "0.12"
 encoding_rs = "0.8"
 network-interface = "2"
 unicode-width = "0.2"
+psl = "2"
 
 [workspace]
 members = [".", "gui"]

@@ -141,10 +141,12 @@ pub enum HttpEvent {
     Removed { id: String },
 }
 
+// Ordered by strength: a stop only ever moves up (fetch_max), so a later
+// pause or shutdown can't turn a cancel's discard back into a keep.
 const STOP_NONE: u8 = 0;
 const STOP_PAUSE: u8 = 1;
-const STOP_DISCARD: u8 = 2;
-const STOP_SHUTDOWN: u8 = 3;
+const STOP_SHUTDOWN: u8 = 2;
+const STOP_DISCARD: u8 = 3;
 
 struct Running {
     cancel: CancellationToken,
@@ -300,7 +302,7 @@ impl HttpManager {
                     st.items[i].eta_secs = None;
                     st.items[i].connections = 0;
                     if let Some(r) = st.running.get(id) {
-                        r.stop.store(STOP_PAUSE, Ordering::SeqCst);
+                        r.stop.fetch_max(STOP_PAUSE, Ordering::SeqCst);
                         r.cancel.cancel();
                     }
                     true
@@ -358,7 +360,7 @@ impl HttpManager {
         let ok = {
             let mut st = self.state.lock();
             let running = st.running.get(id).map(|r| {
-                r.stop.store(STOP_DISCARD, Ordering::SeqCst);
+                r.stop.fetch_max(STOP_DISCARD, Ordering::SeqCst);
                 r.cancel.cancel();
             });
             let Some(it) = st.items.iter_mut().find(|x| x.id == id) else { return false };
@@ -394,7 +396,7 @@ impl HttpManager {
             let it = st.items.remove(i);
             match st.running.get(id) {
                 Some(r) => {
-                    r.stop.store(if delete_files { STOP_DISCARD } else { STOP_PAUSE }, Ordering::SeqCst);
+                    r.stop.fetch_max(if delete_files { STOP_DISCARD } else { STOP_PAUSE }, Ordering::SeqCst);
                     r.cancel.cancel();
                 }
                 None if delete_files => match (&it.path, &it.name) {
@@ -428,7 +430,7 @@ impl HttpManager {
             st.running
                 .values_mut()
                 .filter_map(|r| {
-                    r.stop.store(STOP_SHUTDOWN, Ordering::SeqCst);
+                    r.stop.fetch_max(STOP_SHUTDOWN, Ordering::SeqCst);
                     r.cancel.cancel();
                     r.join.take()
                 })
@@ -446,10 +448,20 @@ impl HttpManager {
         let weak = Arc::downgrade(self);
         let mut rx = super::inbox::watch();
         tokio::spawn(async move {
-            while let Some(req) = rx.recv().await {
+            while let Some(claim) = rx.recv().await {
+                // Dropping a claim unfinished keeps its file: it is picked up
+                // again later, so a hand-off is never lost.
                 let Some(m) = weak.upgrade() else { break };
-                if let Err(e) = m.add(req) {
-                    tracing::warn!(target: "torust::http", "inbox request refused: {e}");
+                match m.add(claim.request.clone()) {
+                    // add() has saved the queue: the inbox copy can go.
+                    Ok(_) => claim.done(),
+                    Err(e) if m.state.lock().closed => {
+                        tracing::debug!(target: "torust::http", "inbox request kept for the next start: {e}");
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "torust::http", "inbox request refused: {e}");
+                        claim.done();
+                    }
                 }
             }
         });
@@ -515,6 +527,10 @@ impl HttpManager {
                     it.connections = 0;
                     it.error = None;
                     it.completed_at = Some(crate::util::format::now_unix_secs());
+                    // Finished: the browser's session is no longer needed.
+                    it.request.cookies = None;
+                    it.request.user_agent = None;
+                    it.request.referrer = None;
                     HttpEvent::Completed { id: id.into(), path }
                 }),
                 Err(DlError::Cancelled) => {
@@ -570,7 +586,7 @@ impl HttpManager {
                     continue;
                 }
                 let d = r.progress.downloaded();
-                let speed = r.meter.sample(d);
+                let speed = r.meter.sample_progress(&r.progress);
                 it.downloaded = d;
                 it.total = r.progress.total();
                 it.speed = speed;
@@ -600,7 +616,13 @@ impl HttpManager {
     }
 
     fn save(&self) {
-        let (file, items) = { (self.cfg.lock().state_file.clone(), self.state.lock().items.clone()) };
+        let (file, mut items) = { (self.cfg.lock().state_file.clone(), self.state.lock().items.clone()) };
+        // A private-window download's session never reaches the disk; after a
+        // restart it continues without the browser's cookies.
+        for it in items.iter_mut().filter(|i| i.request.private) {
+            it.request.cookies = None;
+            it.request.referrer = None;
+        }
         if let Err(e) = crate::config::write_json_atomic(&file, &items) {
             tracing::warn!(target: "torust::http", "saving the download list failed: {e}");
         }

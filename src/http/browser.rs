@@ -8,8 +8,10 @@ use super::{FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME};
 use std::path::{Path, PathBuf};
 
 /// The public key in extension/chrome/manifest.json ("key"). It pins the
-/// Chrome extension id; the private key is not kept anywhere.
-pub const EXTENSION_PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtkGV+slhiUXXdLeFmwhIYV78hMbfTnS97wTr0EsV0daldUtZ3xoGVSc0zzzX/Qpji5//bSPzfT+PoELM5aFgjd2pMePvB+u5Ep56/b0e1fBtV582emLuKoYXF6/+CuxnrwxoDkAmzpCE0wWW9/Qkw5MB/1E2OeWAFQxNtlHys+reuUy8qIJCPYZinrPzIcQ3uOA0smdqFm7JueZhlhJNZmU/ewPF9bs3c2dGBEmzOxeazJCuwmIqn4n1kWFzbtEB491qDLqTKwVVpqbpO4QGi/340PcGnGbMeZs2Vv6PvoIvYG47GD54BTdase8i+kOS4sCC+6tSutu+MM89QLZnzQIDAQAB";
+/// Chrome extension id; the private key is kept outside the repository.
+pub const EXTENSION_PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoqNNmg5aF2rOXGc88ATk0PeAu2o3NfQ//lNAjkteVpdNT3l0gbbt5Oghl+5k+if10UIl7bsn+BSona9+DBjr0UDvYSWESUloih3Bk5EWmnC5SB/T2PpPLZYle6EbPG9B/OIftXxJTKwereWqIcHBu9wW1z8+GzWZq7WY77aJNdj/9O5Ni1FCLKmGNGskF68fzeW8rmNiapbT3Qw8bM2quL+FTJifUA9Xm9cvKuAv8bKEw1Byw42Iccf9L3CQbjGTI+j11l7z1lppPjzg7MnWFRW3u8XItOGXfqcG4qrZwdwLRTI0MapaiitYZNOsApkwZ9yUse3j4hMk+Pw3YwPzLQIDAQAB";
+/// The id that key gives (packaging/browser/EXTENSION_ID).
+pub const EXTENSION_ID: &str = "pifnkoklaalmjkpehgeiggnbnchbjhjm";
 
 /// Chrome's extension id for a manifest "key": the first 16 bytes of the
 /// SHA-256 of the DER public key, as hex with 0-f written a-p.
@@ -24,11 +26,17 @@ pub fn extension_id_from_key(b64: &str) -> Option<String> {
 /// The Chromium-family extension id: TORUST_EXTENSION_ID, else the one the
 /// committed key gives.
 pub fn chrome_extension_id() -> String {
+    extension_id_override().unwrap_or_else(|| EXTENSION_ID.to_string())
+}
+
+/// A valid TORUST_EXTENSION_ID that differs from the published id (for a
+/// development build of the extension). Callers warn when it is set.
+pub fn extension_id_override() -> Option<String> {
     std::env::var("TORUST_EXTENSION_ID")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| s.len() == 32 && s.bytes().all(|b| (b'a'..=b'p').contains(&b)))
-        .unwrap_or_else(|| extension_id_from_key(EXTENSION_PUBLIC_KEY).expect("valid key"))
+        .filter(|s| s != EXTENSION_ID)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -135,11 +135,20 @@ pub fn save_config(cfg: &Config) -> anyhow::Result<()> {
 pub fn write_json_atomic(file: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     if let Some(dir) = file.parent() { std::fs::create_dir_all(dir)?; }
     let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    // Created 0600 from the start (it may hold cookies), never readable by
+    // others even for a moment. A stale temp from a crash is replaced.
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut f = o.open(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(value)?)?;
     }
     std::fs::rename(&tmp, file)?;
     Ok(())

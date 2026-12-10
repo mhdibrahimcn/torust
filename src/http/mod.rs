@@ -62,6 +62,10 @@ pub struct DownloadRequest {
     /// Expected SHA-256 (hex). A `#sha256=<hex>` URL fragment also works.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// From a private (incognito) window: cookies are kept in memory only,
+    /// never in the saved queue.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 impl std::fmt::Debug for DownloadRequest {
@@ -79,6 +83,7 @@ impl std::fmt::Debug for DownloadRequest {
             .field("dir", &self.dir)
             .field("connections", &self.connections)
             .field("sha256", &self.sha256)
+            .field("private", &self.private)
             .finish()
     }
 }

@@ -86,7 +86,7 @@ pub async fn run_get(c: GetCmd) -> anyhow::Result<()> {
             }
             _ = tick.tick() => {
                 if tty {
-                    let speed = meter.sample(progress.downloaded());
+                    let speed = meter.sample_progress(&progress);
                     let name = progress.name().unwrap_or_else(|| "connecting".into());
                     let line = progress_line(&name, progress.downloaded(), progress.total(), speed, progress.connections(), 79);
                     eprint!("\r\x1b[2K{line}");
@@ -124,6 +124,9 @@ pub fn run_browser(c: BrowserCmd) -> anyhow::Result<()> {
     let list: Vec<browser::Browser> = c.browsers.iter().filter_map(|b| browser::Browser::from_flag(b)).collect();
     let lines = match c.action {
         BrowserAction::Install => {
+            if let Some(id) = browser::extension_id_override() {
+                eprintln!("warning: TORUST_EXTENSION_ID is set: the browser manifests allow extension {id}, not the published torust extension ({})", browser::EXTENSION_ID);
+            }
             let mut l = browser::install(&list)?;
             l.push(format!("extension id {}", browser::chrome_extension_id()));
             l

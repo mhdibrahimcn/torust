@@ -9,57 +9,49 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_REDIRECTS: usize = 10;
 
-/// Second-level suffixes where the registrable domain takes three labels.
-/// A short list, not the full Public Suffix List: it only has to keep a
-/// browser's cookies from following a redirect to a different site.
-const MULTI_LABEL_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "com.au", "net.au", "org.au", "edu.au", "co.jp", "ne.jp",
-    "or.jp", "co.nz", "co.in", "co.kr", "co.za", "co.id", "co.il", "com.br", "com.cn", "com.mx", "com.tr", "com.sg",
-    "com.hk", "com.tw", "com.ar", "com.my", "com.pk", "com.ua", "github.io", "gitlab.io", "herokuapp.com",
-    "appspot.com", "blogspot.com", "cloudfront.net", "s3.amazonaws.com", "azurewebsites.net", "netlify.app",
-    "vercel.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "fly.dev", "onrender.com",
-];
-
-/// "dl.cdn.example.co.uk" -> "example.co.uk"; IPs and single labels stay as
-/// they are.
+/// "dl.cdn.example.co.uk" -> "example.co.uk", from the full Public Suffix
+/// List (private suffixes included, so "a.duckdns.org" and "b.duckdns.org"
+/// are different sites). IPs, single labels and bare suffixes stay as they
+/// are.
 pub fn registrable_domain(host: &str) -> String {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     if h.parse::<std::net::IpAddr>().is_ok() || h.starts_with('[') {
         return h;
     }
-    let labels: Vec<&str> = h.split('.').collect();
-    if labels.len() <= 2 {
-        return h;
+    match psl::domain_str(&h) {
+        Some(d) => d.to_string(),
+        None => h,
     }
-    let suffix_len = MULTI_LABEL_SUFFIXES
-        .iter()
-        .map(|s| s.split('.').count())
-        .zip(MULTI_LABEL_SUFFIXES)
-        .filter(|(n, s)| labels.len() > *n && labels[labels.len() - n..].join(".") == **s)
-        .map(|(n, _)| n)
-        .max()
-        .unwrap_or(1);
-    let take = suffix_len + 1;
-    labels[labels.len().saturating_sub(take)..].join(".")
 }
 
-/// True when the browser's headers may go to `target`: the same host as the
-/// request URL, or the same registrable domain.
+/// True when the browser's referrer and user agent may go to `target`: the
+/// same registrable domain as the request URL, never from https to http.
 pub fn same_site(origin: &url::Url, target: &url::Url) -> bool {
-    let (Some(a), Some(b)) = (origin.host_str(), target.host_str()) else { return false };
-    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-    if a == b {
-        return true;
-    }
-    // Never relax from https to http for credentials.
-    if origin.scheme() == "https" && target.scheme() == "http" {
+    // Never relax from https to http, not even on the same host.
+    if origin.scheme() == "https" && target.scheme() != "https" {
         return false;
     }
-    registrable_domain(&a) == registrable_domain(&b)
+    let (Some(a), Some(b)) = (origin.host_str(), target.host_str()) else { return false };
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    a == b || registrable_domain(&a) == registrable_domain(&b)
 }
 
-/// The headers one request to `target` carries. Browser headers only when
-/// `target` is the same site as the request's own URL.
+/// True when the browser's cookies may go to `target`: the exact host of the
+/// request URL (cookies the browser gave are scoped to it, host-only ones
+/// included), never from https to http.
+pub fn same_host(origin: &url::Url, target: &url::Url) -> bool {
+    if origin.scheme() == "https" && target.scheme() != "https" {
+        return false;
+    }
+    match (origin.host_str(), target.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) && origin.port_or_known_default() == target.port_or_known_default(),
+        _ => false,
+    }
+}
+
+/// The headers one request to `target` carries. Referrer and user agent only
+/// when `target` is the same site as the request's own URL; cookies only to
+/// its exact host.
 pub fn headers_for(req: &DownloadRequest, origin: &url::Url, target: &url::Url) -> HeaderMap {
     let mut h = HeaderMap::new();
     // Byte ranges and sizes are of the stored bytes, so never decode.
@@ -76,7 +68,7 @@ pub fn headers_for(req: &DownloadRequest, origin: &url::Url, target: &url::Url) 
         if let Some(v) = req.referrer.as_deref().filter(|r| r.starts_with("http")).and_then(|v| HeaderValue::from_str(v).ok()) {
             h.insert(REFERER, v);
         }
-        if let Some(c) = req.cookies.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        if let Some(c) = req.cookies.as_deref().map(str::trim).filter(|c| !c.is_empty() && same_host(origin, target)) {
             if let Ok(mut v) = HeaderValue::from_str(c) {
                 v.set_sensitive(true);
                 h.insert(COOKIE, v);

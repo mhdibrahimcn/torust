@@ -39,7 +39,10 @@ pub fn push_in(dir: &Path, req: &DownloadRequest) -> std::io::Result<PathBuf> {
     static N: AtomicU64 = AtomicU64::new(0);
     ensure_dir(dir)?;
     let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let stem = format!("{ms:013}-{}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed), super::new_id());
+    // Ends in the request id so a writer can take back a request nobody has
+    // claimed yet (withdraw_in).
+    let tag = req.id.clone().filter(|i| valid_tag(i)).unwrap_or_else(super::new_id);
+    let stem = format!("{ms:013}-{}-{}-{tag}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
     let tmp = dir.join(format!(".{stem}.tmp"));
     let target = dir.join(format!("{stem}.json"));
     let body = serde_json::to_vec(req).map_err(std::io::Error::other)?;
@@ -60,12 +63,60 @@ pub fn push_in(dir: &Path, req: &DownloadRequest) -> std::io::Result<PathBuf> {
     Ok(target)
 }
 
+fn valid_tag(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Take back the request with this id if no reader has claimed it yet.
+/// True when it was still waiting (and is now gone).
+pub fn withdraw_in(dir: &Path, id: &str) -> bool {
+    if !valid_tag(id) {
+        return false;
+    }
+    let suffix = format!("-{id}.json");
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.') && n.ends_with(&suffix))
+        .any(|n| std::fs::remove_file(dir.join(n)).is_ok())
+}
+
+/// One request taken from the inbox. Its file stays (as a hidden claim)
+/// until `done()`, so a crash before the request is safely queued loses
+/// nothing: the claim goes stale and is read again.
+#[derive(Debug)]
+pub struct Claim {
+    pub request: DownloadRequest,
+    path: PathBuf,
+}
+
+impl Claim {
+    /// The request is safe elsewhere (queued and saved): delete the file.
+    pub fn done(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Take every waiting request, oldest first. Unreadable files are dropped.
 pub fn drain() -> Vec<DownloadRequest> {
     drain_in(&dir())
 }
 
+/// Take and delete every waiting request (for callers that need no
+/// crash safety; the app uses `drain_claims_in`).
 pub fn drain_in(dir: &Path) -> Vec<DownloadRequest> {
+    drain_claims_in(dir)
+        .into_iter()
+        .map(|c| {
+            let r = c.request.clone();
+            c.done();
+            r
+        })
+        .collect()
+}
+
+/// Claim every waiting request, oldest first, without deleting them.
+pub fn drain_claims_in(dir: &Path) -> Vec<Claim> {
     static N: AtomicU64 = AtomicU64::new(0);
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut names: Vec<String> = rd
@@ -82,15 +133,19 @@ pub fn drain_in(dir: &Path) -> Vec<DownloadRequest> {
         if std::fs::rename(&src, &claim).is_err() {
             continue;
         }
+        // Fresh mtime: a claim is stale only 5 min after it was taken.
+        let _ = std::fs::File::options().write(true).open(&claim).and_then(|f| f.set_modified(SystemTime::now()));
         let parsed = std::fs::metadata(&claim)
             .ok()
             .filter(|m| m.len() <= MAX_FILE)
             .and_then(|_| std::fs::read(&claim).ok())
             .and_then(|b| serde_json::from_slice::<DownloadRequest>(&b).ok());
-        let _ = std::fs::remove_file(&claim);
         match parsed {
-            Some(r) => out.push(r),
-            None => tracing::warn!(target: "torust::http", "dropped an unreadable inbox file {n}"),
+            Some(r) => out.push(Claim { request: r, path: claim }),
+            None => {
+                let _ = std::fs::remove_file(&claim);
+                tracing::warn!(target: "torust::http", "dropped an unreadable inbox file {n}");
+            }
         }
     }
     out
@@ -127,11 +182,13 @@ fn heartbeat(dir: &Path) {
 /// Watch the inbox: every request pushed (and any already waiting) arrives
 /// on the receiver. Keeps the app-running heartbeat fresh. Needs a tokio
 /// runtime; stops when the receiver is dropped.
-pub fn watch() -> tokio::sync::mpsc::Receiver<DownloadRequest> {
+/// Call `Claim::done` once each request is safely queued; a claim dropped
+/// without it is read again once it is 5 minutes old.
+pub fn watch() -> tokio::sync::mpsc::Receiver<Claim> {
     watch_in(dir())
 }
 
-pub fn watch_in(dir: PathBuf) -> tokio::sync::mpsc::Receiver<DownloadRequest> {
+pub fn watch_in(dir: PathBuf) -> tokio::sync::mpsc::Receiver<Claim> {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(async move {
         let _ = ensure_dir(&dir);
@@ -152,8 +209,10 @@ pub fn watch_in(dir: PathBuf) -> tokio::sync::mpsc::Receiver<DownloadRequest> {
                 heartbeat(&dir);
                 last_beat = Some(std::time::Instant::now());
             }
-            for r in drain_in(&dir) {
-                if tx.send(r).await.is_err() {
+            for c in drain_claims_in(&dir) {
+                // On a closed receiver the claims are dropped, not done: their
+                // files stay and are read again later.
+                if tx.send(c).await.is_err() {
                     return;
                 }
             }
