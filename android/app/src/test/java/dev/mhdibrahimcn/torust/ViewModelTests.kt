@@ -1,0 +1,385 @@
+package dev.mhdibrahimcn.torust
+
+import dev.mhdibrahimcn.torust.data.AppPrefs
+import dev.mhdibrahimcn.torust.data.EngineSettings
+import dev.mhdibrahimcn.torust.data.FakeTorustRepository
+import dev.mhdibrahimcn.torust.data.FixedDeviceConditions
+import dev.mhdibrahimcn.torust.data.InMemoryStore
+import dev.mhdibrahimcn.torust.data.RuleReason
+import dev.mhdibrahimcn.torust.data.TransferRules
+import dev.mhdibrahimcn.torust.ui.add.AddOutcome
+import dev.mhdibrahimcn.torust.ui.add.AddViewModel
+import dev.mhdibrahimcn.torust.ui.add.INVALID_INPUT
+import dev.mhdibrahimcn.torust.ui.add.LINKS_SOON
+import dev.mhdibrahimcn.torust.ui.downloads.DownloadFilter
+import dev.mhdibrahimcn.torust.ui.downloads.DownloadsViewModel
+import dev.mhdibrahimcn.torust.ui.downloads.SeedingViewModel
+import dev.mhdibrahimcn.torust.ui.search.SearchMessage
+import dev.mhdibrahimcn.torust.ui.search.SearchViewModel
+import dev.mhdibrahimcn.torust.ui.search.SourceStatus
+import dev.mhdibrahimcn.torust.ui.settings.HistoryRow
+import dev.mhdibrahimcn.torust.ui.settings.HistoryViewModel
+import dev.mhdibrahimcn.torust.ui.settings.SettingsViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+abstract class VmTest {
+    protected val dispatcher = StandardTestDispatcher()
+    protected lateinit var repoScope: CoroutineScope
+    protected lateinit var store: InMemoryStore
+    protected lateinit var repo: FakeTorustRepository
+    protected lateinit var prefs: AppPrefs
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(dispatcher)
+        repoScope = CoroutineScope(SupervisorJob() + dispatcher)
+        store = InMemoryStore()
+        repo = FakeTorustRepository(repoScope, store, defaultDir = java.io.File("build/test-files").absolutePath, simulate = false, searchDelayMs = 10)
+        prefs = AppPrefs(InMemoryStore())
+    }
+
+    @After
+    fun tearDown() {
+        repoScope.cancel()
+        Dispatchers.resetMain()
+    }
+
+    protected fun test(block: suspend TestScope.() -> Unit) = runTest(dispatcher) { block() }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SearchViewModelTest : VmTest() {
+    @Test
+    fun mergesDuplicatesSortsBySeedersAndKeepsOfflineChipVisible() = test {
+        val vm = SearchViewModel(repo, prefs) { 200L * 1024 * 1024 * 1024 }
+        advanceUntilIdle()
+        vm.onQueryChange("ubuntu")
+        vm.submit()
+        advanceUntilIdle()
+        val s = vm.state.value
+        assertFalse(s.loading)
+        val top = s.results.first()
+        assertEquals("ubuntu-26.04-desktop-amd64.iso", top.primary.name)
+        assertEquals(3, top.sources.size) // TPB +2
+        assertEquals(1, s.results.count { it.primary.name == top.primary.name })
+        assertEquals(0, s.results.last().primary.seeders) // zero seeders sink
+        assertTrue(s.results.dropLast(1).zipWithNext().all { (a, b) -> a.primary.seeders >= b.primary.seeders })
+        val fit = s.sources.indexOfFirst { it.id == "fitgirl" }
+        assertEquals(SourceStatus.FAILED, s.sources[fit].status)
+        assertEquals(2, fit) // right after the first two chips
+        assertEquals("ubuntu", prefs.value.recentSearches.first().query)
+    }
+
+    @Test
+    fun markTwoAndBatchDownload() = test {
+        val vm = SearchViewModel(repo, prefs) { Long.MAX_VALUE }
+        val messages = mutableListOf<SearchMessage>()
+        val job = launch { vm.messages.collect { messages += it } }
+        advanceUntilIdle()
+        vm.submit("ubuntu")
+        advanceUntilIdle()
+        val picks = vm.state.value.results.filter { it.primary.name.startsWith("kubuntu") || it.primary.name.contains("live-server") }
+        picks.forEach { vm.toggleSelect(it.key) }
+        assertEquals(2, vm.state.value.selected.size)
+        vm.downloadSelected()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.selected.isEmpty())
+        val names = repo.downloads.value.map { it.name }
+        assertTrue(names.contains("kubuntu-26.04-desktop-amd64.iso"))
+        assertTrue(names.contains("ubuntu-26.04-live-server-amd64.iso"))
+        assertEquals(SearchMessage.Added(2), messages.last())
+        job.cancel()
+    }
+
+    @Test
+    fun notEnoughSpaceBlocksBatch() = test {
+        val vm = SearchViewModel(repo, prefs) { 1024L }
+        advanceUntilIdle()
+        vm.submit("ubuntu")
+        advanceUntilIdle()
+        vm.toggleSelect(vm.state.value.results.first().key)
+        assertTrue(vm.state.value.notEnoughSpace)
+        val before = repo.downloads.value.size
+        vm.downloadSelected()
+        advanceUntilIdle()
+        assertEquals(before, repo.downloads.value.size)
+    }
+
+    @Test
+    fun magnetInSearchFieldOpensAddSheet() = test {
+        val vm = SearchViewModel(repo, prefs)
+        val messages = mutableListOf<SearchMessage>()
+        val job = launch { vm.messages.collect { messages += it } }
+        advanceUntilIdle()
+        vm.onQueryChange("magnet:?xt=urn:btih:" + "a".repeat(40))
+        assertTrue(vm.state.value.isLink)
+        vm.submit()
+        advanceUntilIdle()
+        assertTrue(messages.single() is SearchMessage.OpenAdd)
+        job.cancel()
+    }
+
+    @Test
+    fun noResultsAndRetrySource() = test {
+        val vm = SearchViewModel(repo, prefs)
+        advanceUntilIdle()
+        vm.submit("sintel 8k")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.finished)
+        assertTrue(vm.state.value.results.isEmpty())
+        assertEquals(listOf("fitgirl"), vm.state.value.failedSources.map { it.id })
+        vm.retrySource("fitgirl")
+        advanceUntilIdle()
+        assertEquals(SourceStatus.FAILED, vm.state.value.sources.first { it.id == "fitgirl" }.status)
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class DownloadsViewModelTest : VmTest() {
+    @Test
+    fun ordersActiveQueuedPausedFailedAndCounts() = test {
+        val vm = DownloadsViewModel(repo)
+        advanceUntilIdle()
+        val s = vm.state.value
+        assertEquals(6, s.count(DownloadFilter.ALL))
+        assertEquals(3, s.activeCount)
+        assertEquals(listOf(DownloadStatus.DOWNLOADING, DownloadStatus.DOWNLOADING, DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.PAUSED, DownloadStatus.FAILED), s.items.map { it.status })
+        assertEquals(4, s.badge)
+        vm.setFilter(DownloadFilter.PAUSED)
+        advanceUntilIdle()
+        assertEquals(listOf("Night of the Living Dead (1968)"), vm.state.value.items.map { it.name })
+    }
+
+    @Test
+    fun pauseAndResumeToggle() = test {
+        val vm = DownloadsViewModel(repo)
+        advanceUntilIdle()
+        val id = repo.downloads.value.first { it.name.startsWith("Big Buck") }.id
+        vm.togglePause(id)
+        advanceUntilIdle()
+        assertEquals(DownloadStatus.PAUSED, repo.downloads.value.first { it.id == id }.status)
+        vm.togglePause(id)
+        advanceUntilIdle()
+        assertEquals(DownloadStatus.DOWNLOADING, repo.downloads.value.first { it.id == id }.status)
+    }
+
+    @Test
+    fun removeHidesThenUndoOrCommit() = test {
+        val vm = DownloadsViewModel(repo)
+        advanceUntilIdle()
+        val id = repo.downloads.value.first { it.status == DownloadStatus.QUEUED }.id
+        vm.remove(id)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.all.none { it.id == id })
+        assertTrue(repo.downloads.value.any { it.id == id })
+        vm.undoRemove(id)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.all.any { it.id == id })
+        vm.remove(id)
+        vm.commitRemove(id)
+        advanceUntilIdle()
+        assertTrue(repo.downloads.value.none { it.id == id })
+    }
+
+    @Test
+    fun retryFailed() = test {
+        val vm = DownloadsViewModel(repo)
+        advanceUntilIdle()
+        val id = repo.downloads.value.first { it.status == DownloadStatus.FAILED }.id
+        vm.retry(id)
+        advanceUntilIdle()
+        val d = repo.downloads.value.first { it.id == id }
+        assertEquals(DownloadStatus.DOWNLOADING, d.status)
+        assertNull(d.error)
+    }
+
+    @Test
+    fun simulationCompletesIntoSeedingAndHistory() = test {
+        val name = "blender-4.3.2-linux-x64.tar.xz"
+        repeat(80) { repo.tick(1.0) }
+        assertTrue(repo.downloads.value.none { it.name == name })
+        assertTrue(repo.seeds.value.any { it.name == name })
+        assertTrue(repo.history.value.any { it.name == name })
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SeedingAndHistoryViewModelTest : VmTest() {
+    @Test
+    fun seedingTotalsAndGoal() = test {
+        val vm = SeedingViewModel(repo, prefs)
+        advanceUntilIdle()
+        val s = vm.state.value
+        assertEquals(4, s.items.size)
+        assertEquals(2, s.seedingCount)
+        assertTrue(s.isDone(s.items.first { it.name.startsWith("Cosmos") }))
+        assertTrue(s.overallRatio > 0.8 && s.overallRatio < 1.2)
+    }
+
+    @Test
+    fun historyGroupsAndClear() = test {
+        val vm = HistoryViewModel(repo, prefs)
+        advanceUntilIdle()
+        val groups = vm.groups.value
+        assertTrue(groups.first().label in setOf("Today", "Yesterday"))
+        assertTrue(groups.flatMap { it.rows }.any { it is HistoryRow.Search })
+        vm.clear()
+        advanceUntilIdle()
+        assertTrue(vm.groups.value.isEmpty())
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AddViewModelTest : VmTest() {
+    @Test
+    fun invalidInputShowsError() = test {
+        val vm = AddViewModel(repo)
+        vm.open(null)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.canSubmit)
+        vm.setText("not a magnet")
+        assertNull(vm.state.value.error) // no red while typing
+        vm.submit(paused = false)
+        advanceUntilIdle()
+        assertEquals(INVALID_INPUT, vm.state.value.error)
+    }
+
+    @Test
+    fun directHttpLinkIsNotYetSupported() = test {
+        val vm = AddViewModel(repo)
+        vm.open(null)
+        vm.paste("https://download.blender.org/release/blender-4.3.2-linux-x64.tar.xz")
+        assertEquals(LINKS_SOON, vm.state.value.error)
+        assertFalse(vm.state.value.canSubmit)
+    }
+
+    @Test
+    fun validMagnetAddsPaused() = test {
+        val vm = AddViewModel(repo)
+        val outcomes = mutableListOf<AddOutcome>()
+        val job = launch { vm.outcomes.collect { outcomes += it } }
+        vm.open(dev.mhdibrahimcn.torust.AddRequest(text = "magnet:?xt=urn:btih:${"b".repeat(40)}&dn=Pioneer+One+S01E01"))
+        advanceUntilIdle()
+        assertTrue(vm.state.value.canSubmit)
+        vm.submit(paused = true)
+        advanceUntilIdle()
+        assertEquals(AddOutcome.Added("Pioneer One S01E01", true), outcomes.single())
+        assertEquals(DownloadStatus.PAUSED, repo.downloads.value.first { it.id == "b".repeat(40) }.status)
+        job.cancel()
+    }
+
+    @Test
+    fun duplicateIsDetected() = test {
+        val vm = AddViewModel(repo)
+        val existing = repo.downloads.value.first { it.name.startsWith("ubuntu") }
+        vm.open(dev.mhdibrahimcn.torust.AddRequest(text = FakeTorustRepository.magnetOf(existing.id, existing.name)))
+        advanceUntilIdle()
+        assertNotNull(vm.state.value.duplicate)
+        assertFalse(vm.state.value.canSubmit)
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SettingsViewModelTest : VmTest() {
+    @Test
+    fun engineSettingsPersistAcrossRepositories() = test {
+        val engine = EngineSettings(repo, repoScope)
+        val vm = SettingsViewModel(repo, engine, prefs)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.engine!!.wifiOnly)
+        vm.setWifiOnly(false)
+        vm.setMaxDownloads(5)
+        vm.setSeedOnlyWhileCharging(true)
+        advanceUntilIdle()
+        assertFalse(vm.state.value.engine!!.wifiOnly)
+        val reopened = FakeTorustRepository(repoScope, store, simulate = false)
+        assertEquals(5, reopened.settings().maxDownloads)
+        assertFalse(reopened.settings().wifiOnly)
+        assertTrue(vm.state.value.ui.seedOnlyWhileCharging)
+    }
+
+    @Test
+    fun sourceToggleHidesChipInSearch() = test {
+        val engine = EngineSettings(repo, repoScope)
+        val vm = SettingsViewModel(repo, engine, prefs)
+        val search = SearchViewModel(repo, prefs)
+        advanceUntilIdle()
+        vm.toggleSource("fitgirl")
+        advanceUntilIdle()
+        assertTrue(search.state.value.sources.none { it.id == "fitgirl" })
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class TransferRulesTest : VmTest() {
+    @Test
+    fun wifiOnlyPausesOnMeteredAndResumesAfter() = test {
+        val conditions = FixedDeviceConditions(metered = false)
+        val engine = EngineSettings(repo, repoScope)
+        val rules = TransferRules(repo, engine, prefs, conditions, repoScope)
+        rules.start()
+        advanceUntilIdle()
+        assertNull(rules.reason.value)
+        conditions.metered.value = true
+        advanceUntilIdle()
+        assertEquals(RuleReason.METERED, rules.reason.value)
+        assertTrue(repo.downloads.value.none { it.status == DownloadStatus.DOWNLOADING })
+        conditions.metered.value = false
+        advanceUntilIdle()
+        assertNull(rules.reason.value)
+        assertEquals(3, repo.downloads.value.count { it.status == DownloadStatus.DOWNLOADING })
+        // still paused by the user
+        assertEquals(DownloadStatus.PAUSED, repo.downloads.value.first { it.name.startsWith("Night") }.status)
+    }
+
+    @Test
+    fun resumeAnywayOverridesUntilRuleClears() = test {
+        val conditions = FixedDeviceConditions(metered = true)
+        val engine = EngineSettings(repo, repoScope)
+        val rules = TransferRules(repo, engine, prefs, conditions, repoScope)
+        rules.start()
+        advanceUntilIdle()
+        assertEquals(RuleReason.METERED, rules.reason.value)
+        rules.resumeAnyway()
+        advanceUntilIdle()
+        assertNull(rules.reason.value)
+        assertTrue(repo.downloads.value.any { it.status == DownloadStatus.DOWNLOADING })
+    }
+
+    @Test
+    fun lowBatteryPauses() = test {
+        val conditions = FixedDeviceConditions(battery = 12, charging = false)
+        val rules = TransferRules(repo, EngineSettings(repo, repoScope), prefs, conditions, repoScope)
+        rules.start()
+        advanceUntilIdle()
+        assertEquals(RuleReason.BATTERY, rules.reason.value)
+        conditions.charging.value = true
+        advanceUntilIdle()
+        assertNull(rules.reason.value)
+    }
+}
+
+@Suppress("unused")
+private suspend fun <T> kotlinx.coroutines.flow.Flow<T>.firstValue() = first()
