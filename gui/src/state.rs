@@ -1,11 +1,14 @@
 //! App state and the pure update function. No I/O here: `update` mutates the
 //! state and returns `Effect`s that `main.rs` turns into engine calls. That
 //! keeps everything below unit-testable without a running Queue.
+use crate::links::Link;
 use crate::prefs::{Form, Prefs};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use torust::sources::magnet::{self, ParsedMagnet};
+use torust::http::browser::{Browser, HostState};
+use torust::http::{DownloadRequest, HttpItem, HttpStatus};
 use torust::sources::SourceReport;
 use torust::types::*;
 
@@ -20,6 +23,7 @@ pub enum View {
     Downloads,
     Seeding,
     History,
+    Integration,
     Settings,
 }
 
@@ -238,9 +242,12 @@ pub enum AddRequest {
     Magnet(ParsedMagnet),
     TorrentFile(PathBuf),
     TorrentLink(String),
+    /// Any other http(s) link: a direct download.
+    Http(String),
 }
 
-/// Magnet / bare info hash / http(s) .torrent link / local .torrent path.
+/// Magnet / bare info hash / http(s) .torrent link / other http(s) link /
+/// local .torrent path / torust://add link.
 pub fn classify_input(text: &str) -> Option<AddRequest> {
     let t = text.trim();
     if t.is_empty() {
@@ -250,11 +257,91 @@ pub fn classify_input(text: &str) -> Option<AddRequest> {
         return Some(AddRequest::Magnet(m));
     }
     let lower = t.to_ascii_lowercase();
-    if (lower.starts_with("http://") || lower.starts_with("https://")) && !t.contains(char::is_whitespace) {
-        return Some(AddRequest::TorrentLink(t.to_string()));
+    if (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("torust:")) && !t.contains(char::is_whitespace) {
+        return match crate::links::parse_link(t).ok()? {
+            Link::Magnet(m) => Some(AddRequest::Magnet(m)),
+            Link::TorrentFile(p) => Some(AddRequest::TorrentFile(p)),
+            Link::TorrentUrl(u) => Some(AddRequest::TorrentLink(u)),
+            Link::Http(u) => Some(AddRequest::Http(u)),
+        };
     }
     torust::sources::resolve_torrent_path(t).map(AddRequest::TorrentFile)
 }
+
+/// HTTP queue states in the torrent list's terms (filters, bars, chips).
+pub fn http_status(s: HttpStatus) -> DownloadStatus {
+    match s {
+        HttpStatus::Queued => DownloadStatus::Queued,
+        HttpStatus::Running => DownloadStatus::Downloading,
+        HttpStatus::Paused => DownloadStatus::Paused,
+        HttpStatus::Completed => DownloadStatus::Completed,
+        HttpStatus::Failed => DownloadStatus::Failed,
+    }
+}
+
+/// The name an HTTP item shows: its file name once known, else the URL's.
+pub fn http_name(it: &HttpItem) -> String {
+    let n = it.name.clone().or_else(|| it.request.filename.clone()).unwrap_or_else(|| crate::links::url_name(it.url()));
+    crate::links::display_safe(&n)
+}
+
+/// One card in the Downloads list.
+#[derive(Debug, Clone, Copy)]
+pub enum DlRow<'a> {
+    Torrent(&'a QueueItem),
+    Http(&'a HttpItem),
+}
+
+impl DlRow<'_> {
+    pub fn status(&self) -> DownloadStatus {
+        match self {
+            DlRow::Torrent(i) => i.status,
+            DlRow::Http(h) => http_status(h.status),
+        }
+    }
+    /// Unix ms (torrents keep ms, the HTTP queue seconds).
+    pub fn added_ms(&self) -> i64 {
+        match self {
+            DlRow::Torrent(i) => i.added_at,
+            DlRow::Http(h) => h.added_at * 1000,
+        }
+    }
+}
+
+/// A direct-download queue call (run synchronously by the app shell: the
+/// manager only flips state and saves a small file).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HttpOp {
+    Add(DownloadRequest),
+    Pause(String),
+    Resume(String),
+    Retry(String),
+    Cancel(String),
+    Remove { id: String, delete_files: bool },
+    Configure { connections: usize, speed_limit: Option<u64>, dir: PathBuf },
+}
+
+/// What the Integration panel shows (gathered off the UI thread).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Integration {
+    pub loaded: bool,
+    pub browsers: Vec<(Browser, HostState)>,
+    /// The unpacked extension, when this install can find it.
+    pub extension_dir: Option<PathBuf>,
+    pub extension_id: String,
+    /// An app drained the browser inbox in the last 15 s.
+    pub inbox_live: bool,
+}
+
+/// A link opened from outside, waiting for "Add download?".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Incoming {
+    pub link: Link,
+}
+
+/// Links accepted from outside per minute; more are dropped (a page can't
+/// bury the app in sheets).
+pub const LINKS_PER_MINUTE: usize = 20;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -286,6 +373,26 @@ pub enum Message {
     ConfirmCancel,
     OpenFolder(String),
     CopyMagnet(String),
+    CopyLink(String),
+    /// Stop a direct download and drop its partial data.
+    Cancel(String),
+    // direct downloads
+    /// Handled by the app shell (keeps the manager); the state flips a flag.
+    HttpReady(crate::engine::HttpHandle),
+    HttpItems(Vec<HttpItem>, Instant),
+    // links opened from outside
+    LinksOpened(Vec<String>),
+    IncomingAdd,
+    IncomingAddAll,
+    IncomingSkip,
+    // integration
+    IntegrationLoaded(Integration),
+    /// None = every browser.
+    InstallBrowser(Option<Browser>),
+    RemoveBrowser(Option<Browser>),
+    BrowserDone(Result<String, String>),
+    RegisterHandlers,
+    HandlersDone(Result<String, String>),
     // seeding / history
     ToggleSeed(String),
     StartSeed(String),
@@ -321,6 +428,8 @@ pub enum Message {
     FormTrackers(String),
     FormIface(String),
     FormSeedTime(String),
+    FormHttpConnections(String),
+    FormHttpLimit(String),
     PickDir,
     DirPicked(Option<PathBuf>),
     SaveSettings,
@@ -363,6 +472,14 @@ pub enum Effect {
     ApplyNetwork(Option<String>),
     DismissLater(u64),
     CheckDisk(PathBuf),
+    Http(HttpOp),
+    LoadIntegration,
+    /// Empty = every browser.
+    InstallBrowsers(Vec<Browser>),
+    UninstallBrowsers(Vec<Browser>),
+    RegisterHandlers,
+    /// Bring the window to the front (a link was opened from outside).
+    Raise,
 }
 
 /// `LoadedTorrent` compared by info hash (Effect derives PartialEq for tests).
@@ -430,6 +547,19 @@ pub struct State {
     pub toasts: Vec<Toast>,
     pub next_toast: u64,
     pub disk: Option<(u64, u64)>,
+
+    /// Direct downloads, in add order.
+    pub http: Vec<HttpItem>,
+    /// The HTTP queue is running (false while starting and in demo mode).
+    pub http_ready: bool,
+    pub last_http_sample: Option<Instant>,
+    pub integration: Integration,
+    /// An install / remove for the browsers is running.
+    pub integration_busy: bool,
+    /// Links opened from outside, oldest first; the sheet shows the front.
+    pub incoming: VecDeque<Incoming>,
+    /// When recent outside links arrived (rate limit).
+    pub link_times: VecDeque<Instant>,
 }
 
 impl State {
@@ -477,17 +607,40 @@ impl State {
             toasts: vec![],
             next_toast: 1,
             disk: None,
+            http: vec![],
+            http_ready: false,
+            last_http_sample: None,
+            integration: Integration::default(),
+            integration_busy: false,
+            incoming: VecDeque::new(),
+            link_times: VecDeque::new(),
         }
     }
 
     // ---- derived -----------------------------------------------------------
 
+    /// Torrents and direct downloads matching `f`.
     pub fn count(&self, f: DlFilter) -> usize {
-        self.items.iter().filter(|i| f.matches(i.status)).count()
+        self.items.iter().filter(|i| f.matches(i.status)).count() + self.http.iter().filter(|h| f.matches(http_status(h.status))).count()
     }
 
+    #[cfg(test)]
     pub fn visible_items(&self) -> Vec<&QueueItem> {
         self.items.iter().filter(|i| self.filter.matches(i.status)).collect()
+    }
+
+    /// Torrents and direct downloads under the current filter, newest first.
+    pub fn visible_rows(&self) -> Vec<DlRow<'_>> {
+        let mut v: Vec<DlRow<'_>> = self.items.iter().map(DlRow::Torrent).chain(self.http.iter().map(DlRow::Http)).collect();
+        v.retain(|r| self.filter.matches(r.status()));
+        v.sort_by_key(|r| std::cmp::Reverse(r.added_ms()));
+        v
+    }
+
+    /// Cards in the Downloads list (finished direct downloads stay there;
+    /// finished torrents move to History).
+    pub fn download_count(&self) -> usize {
+        self.items.len() + self.http.iter().filter(|h| h.status != HttpStatus::Completed).count()
     }
 
     pub fn selected_item(&self) -> Option<&QueueItem> {
@@ -495,8 +648,24 @@ impl State {
         self.items.iter().find(|i| i.id == id)
     }
 
+    pub fn selected_http(&self) -> Option<&HttpItem> {
+        let id = self.selected.as_deref()?;
+        self.http.iter().find(|i| i.id == id)
+    }
+
+    fn is_http(&self, id: &str) -> bool {
+        self.http.iter().any(|h| h.id == id)
+    }
+
     pub fn total_down(&self) -> u64 {
-        self.items.iter().filter(|i| i.status == DownloadStatus::Downloading).map(|i| i.speed).sum()
+        self.items.iter().filter(|i| i.status == DownloadStatus::Downloading).map(|i| i.speed).sum::<u64>()
+            + self.http.iter().filter(|h| h.status == HttpStatus::Running).map(|h| h.speed).sum::<u64>()
+    }
+
+    /// Direct downloads transferring now, and their open connections.
+    pub fn http_active(&self) -> (usize, usize) {
+        let run = self.http.iter().filter(|h| h.status == HttpStatus::Running);
+        (run.clone().count(), run.map(|h| h.connections).sum())
     }
 
     pub fn total_up(&self) -> u64 {
@@ -670,7 +839,7 @@ impl State {
         if sample {
             self.last_sample = Some(s.at);
         }
-        let live: HashSet<&str> = s.items.iter().map(|i| i.id.as_str()).collect();
+        let live: HashSet<&str> = s.items.iter().map(|i| i.id.as_str()).chain(self.http.iter().map(|h| h.id.as_str())).collect();
         self.shown.retain(|k, _| live.contains(k.as_str()));
         self.samples.retain(|k, _| live.contains(k.as_str()));
         for it in &s.items {
@@ -690,6 +859,74 @@ impl State {
         self.seeds = s.seeds;
         self.history = s.history;
         self.net = s.net;
+    }
+
+    /// A fresh list from the HTTP queue: speed samples (1/s) and selection.
+    pub fn apply_http(&mut self, items: Vec<HttpItem>, at: Instant) {
+        let sample = self.last_http_sample.is_none_or(|t| at.saturating_duration_since(t) >= Duration::from_millis(900));
+        if sample {
+            self.last_http_sample = Some(at);
+        }
+        let gone: Vec<String> = self.http.iter().filter(|o| !items.iter().any(|n| n.id == o.id)).map(|o| o.id.clone()).collect();
+        for id in &gone {
+            self.samples.remove(id);
+            if self.selected.as_deref() == Some(id) {
+                self.selected = None;
+            }
+            if self.hovered.as_deref() == Some(id) {
+                self.hovered = None;
+            }
+        }
+        if sample {
+            for it in items.iter().filter(|i| i.status != HttpStatus::Completed) {
+                let q = self.samples.entry(it.id.clone()).or_default();
+                q.push_back(if it.status == HttpStatus::Running { it.speed as f32 } else { 0.0 });
+                while q.len() > SAMPLE_CAP {
+                    q.pop_front();
+                }
+            }
+        }
+        self.http = items;
+    }
+
+    fn route_link(&mut self, link: Link, out: &mut Vec<Effect>) {
+        match link {
+            Link::Magnet(m) => out.push(Effect::AddMagnet { magnet: m, source: None, size: None }),
+            Link::TorrentFile(p) => out.push(Effect::LoadTorrentFile(p)),
+            Link::TorrentUrl(u) => out.push(Effect::LoadTorrentLink(u)),
+            Link::Http(u) => out.push(Effect::Http(HttpOp::Add(DownloadRequest { source: Some("link".into()), ..DownloadRequest::new(u) }))),
+        }
+    }
+
+    /// Links from argv, a second launch or the OS: each valid one waits for
+    /// "Add download?"; bad ones and a flood past the rate limit are dropped.
+    fn links_opened(&mut self, batch: Vec<String>, now: Instant, out: &mut Vec<Effect>) {
+        out.push(Effect::Raise);
+        while self.link_times.front().is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(60)) {
+            self.link_times.pop_front();
+        }
+        let (mut dropped, mut bad) = (0usize, None::<String>);
+        for raw in batch {
+            if self.link_times.len() >= LINKS_PER_MINUTE {
+                dropped += 1;
+                continue;
+            }
+            match crate::links::parse_link(&raw) {
+                Ok(link) => {
+                    self.link_times.push_back(now);
+                    if !self.incoming.iter().any(|i| i.link.same(&link)) {
+                        self.incoming.push_back(Incoming { link });
+                    }
+                }
+                Err(e) => bad = Some(e),
+            }
+        }
+        if let Some(e) = bad {
+            out.push(self.toast(format!("Can't open that link: {e}"), true));
+        }
+        if dropped > 0 {
+            out.push(self.toast(format!("Too many links at once: {dropped} ignored"), true));
+        }
     }
 
     /// Ease the drawn progress toward the real one (~150ms time constant).
@@ -746,6 +983,7 @@ impl State {
             AddRequest::Magnet(m) => out.push(Effect::AddMagnet { magnet: m, source: None, size: None }),
             AddRequest::TorrentFile(p) => out.push(Effect::LoadTorrentFile(p)),
             AddRequest::TorrentLink(u) => out.push(Effect::LoadTorrentLink(u)),
+            AddRequest::Http(u) => out.push(Effect::Http(HttpOp::Add(DownloadRequest::new(u)))),
         }
     }
 
@@ -757,6 +995,9 @@ impl State {
                 if v == View::Settings {
                     self.form = Form::from_prefs(&self.prefs);
                     self.form_error = None;
+                }
+                if v == View::Integration && self.engine != EngineState::Demo {
+                    out.push(Effect::LoadIntegration);
                 }
             }
             Message::EngineReady(_) => out = self.engine_ready(),
@@ -795,6 +1036,38 @@ impl State {
             Message::CloseInspector => self.selected = None,
             Message::Tab(t) => self.tab = t,
             Message::Range(r) => self.range = r,
+            Message::Pause(id) if self.is_http(&id) => {
+                if let Some(h) = self.http.iter_mut().find(|h| h.id == id && matches!(h.status, HttpStatus::Running | HttpStatus::Queued)) {
+                    h.status = HttpStatus::Paused;
+                    h.speed = 0;
+                    h.eta_secs = None;
+                    h.connections = 0;
+                }
+                out.push(Effect::Http(HttpOp::Pause(id)));
+            }
+            Message::Resume(id) if self.is_http(&id) => {
+                if let Some(h) = self.http.iter_mut().find(|h| h.id == id && h.status == HttpStatus::Paused) {
+                    h.status = HttpStatus::Queued;
+                }
+                out.push(Effect::Http(HttpOp::Resume(id)));
+            }
+            Message::Retry(id) if self.is_http(&id) => {
+                if let Some(h) = self.http.iter_mut().find(|h| h.id == id && matches!(h.status, HttpStatus::Failed | HttpStatus::Paused)) {
+                    h.status = HttpStatus::Queued;
+                    h.error = None;
+                }
+                out.push(Effect::Http(HttpOp::Retry(id)));
+            }
+            Message::Cancel(id) => {
+                if let Some(h) = self.http.iter_mut().find(|h| h.id == id && !matches!(h.status, HttpStatus::Completed | HttpStatus::Failed)) {
+                    h.status = HttpStatus::Failed;
+                    h.error = Some("cancelled".into());
+                    h.downloaded = 0;
+                    h.speed = 0;
+                    h.connections = 0;
+                    out.push(Effect::Http(HttpOp::Cancel(id)));
+                }
+            }
             Message::Pause(id) => {
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                     it.status = DownloadStatus::Paused;
@@ -826,7 +1099,8 @@ impl State {
                     .find(|i| i.id == id)
                     .map(|i| i.name.clone())
                     .or_else(|| self.seeds.iter().find(|s| s.id == id).map(|s| s.name.clone()))
-                    .or_else(|| self.history.iter().find(|h| h.id == id).map(|h| h.name.clone()));
+                    .or_else(|| self.history.iter().find(|h| h.id == id).map(|h| h.name.clone()))
+                    .or_else(|| self.http.iter().find(|h| h.id == id).map(http_name));
                 if let Some(name) = name {
                     self.confirm = Some(Confirm { kind: ConfirmKind::Remove, id, name, delete_files: false });
                 }
@@ -845,6 +1119,16 @@ impl State {
             Message::ConfirmOk => {
                 if let Some(c) = self.confirm.take() {
                     match c.kind {
+                        ConfirmKind::Remove if self.is_http(&c.id) => {
+                            self.http.retain(|h| h.id != c.id);
+                            self.samples.remove(&c.id);
+                            if self.selected.as_deref() == Some(&c.id) {
+                                self.selected = None;
+                            }
+                            out.push(Effect::Http(HttpOp::Remove { id: c.id, delete_files: c.delete_files }));
+                            let msg = if c.delete_files { "Removed with files" } else { "Removed" };
+                            out.push(self.toast(format!("{msg}: {}", c.name), false));
+                        }
                         ConfirmKind::Remove => {
                             self.items.retain(|i| i.id != c.id);
                             self.seeds.retain(|s| s.id != c.id);
@@ -870,6 +1154,54 @@ impl State {
             Message::CopyMagnet(m) => {
                 out.push(Effect::WriteClipboard(m));
                 out.push(self.toast("Magnet link copied", false));
+            }
+            Message::CopyLink(u) => {
+                out.push(Effect::WriteClipboard(u));
+                out.push(self.toast("Link copied", false));
+            }
+            Message::HttpReady(_) => self.http_ready = true,
+            Message::HttpItems(items, at) => self.apply_http(items, at),
+            Message::LinksOpened(batch) => self.links_opened(batch, Instant::now(), &mut out),
+            Message::IncomingAdd => {
+                if let Some(i) = self.incoming.pop_front() {
+                    self.route_link(i.link, &mut out);
+                }
+            }
+            Message::IncomingAddAll => {
+                for i in std::mem::take(&mut self.incoming) {
+                    self.route_link(i.link, &mut out);
+                }
+            }
+            Message::IncomingSkip => {
+                self.incoming.pop_front();
+            }
+            Message::IntegrationLoaded(i) => self.integration = i,
+            Message::InstallBrowser(b) => {
+                self.integration_busy = true;
+                out.push(Effect::InstallBrowsers(b.into_iter().collect()));
+            }
+            Message::RemoveBrowser(b) => {
+                self.integration_busy = true;
+                out.push(Effect::UninstallBrowsers(b.into_iter().collect()));
+            }
+            Message::BrowserDone(r) => {
+                self.integration_busy = false;
+                let (text, err) = match r {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                };
+                out.push(self.toast(text, err));
+                if self.engine != EngineState::Demo {
+                    out.push(Effect::LoadIntegration);
+                }
+            }
+            Message::RegisterHandlers => out.push(Effect::RegisterHandlers),
+            Message::HandlersDone(r) => {
+                let (text, err) = match r {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                };
+                out.push(self.toast(text, err));
             }
 
             Message::ToggleSeed(id) => {
@@ -977,7 +1309,7 @@ impl State {
                     self.add_open = false;
                     self.add_request(req, &mut out);
                 }
-                None => out.push(self.toast("That is not a magnet link, info hash or .torrent", true)),
+                None => out.push(self.toast("That is not a magnet, info hash, .torrent or web link", true)),
             },
             Message::BrowseTorrent => out.push(Effect::PickTorrent),
             Message::PasteShortcut => {
@@ -990,7 +1322,7 @@ impl State {
                     self.add_open = false;
                     self.add_request(req, &mut out);
                 }
-                None => out.push(self.toast("Clipboard has no magnet link or .torrent", true)),
+                None => out.push(self.toast("Clipboard has no magnet, .torrent or web link", true)),
             },
             Message::FileHover(h) => self.file_hover = h,
             Message::FileDropped(p) => {
@@ -1019,6 +1351,8 @@ impl State {
             Message::FormTrackers(s) => self.form.trackers = s,
             Message::FormIface(s) => self.form.vpn_interface = s,
             Message::FormSeedTime(s) => self.form.seed_time = s,
+            Message::FormHttpConnections(s) => self.form.http_connections = s,
+            Message::FormHttpLimit(s) => self.form.http_speed_limit = s,
             Message::PickDir => out.push(Effect::PickDir),
             Message::DirPicked(Some(p)) => self.form.download_dir = p.to_string_lossy().into_owned(),
             Message::DirPicked(None) => {}
@@ -1034,6 +1368,13 @@ impl State {
                     }
                     if old.download_dir != p.download_dir {
                         out.push(Effect::CheckDisk(p.download_dir.clone()));
+                    }
+                    if (old.http_connections, old.http_speed_limit, &old.download_dir) != (p.http_connections, p.http_speed_limit, &p.download_dir) {
+                        out.push(Effect::Http(HttpOp::Configure {
+                            connections: p.http_connections,
+                            speed_limit: p.http_speed_limit,
+                            dir: p.download_dir.clone(),
+                        }));
                     }
                     let note = if old.max_downloads != p.max_downloads {
                         "Settings saved. Max downloads applies after a restart"
@@ -1061,11 +1402,18 @@ impl State {
             Message::Toast(text, err) => out.push(self.toast(text, err)),
             Message::DismissToast(id) => self.toasts.retain(|t| t.id != id),
             Message::Frame(now) => self.step_animation(now),
-            Message::DiskTick => out.push(Effect::CheckDisk(self.prefs.download_dir.clone())),
+            Message::DiskTick => {
+                out.push(Effect::CheckDisk(self.prefs.download_dir.clone()));
+                if self.view == View::Integration && self.engine != EngineState::Demo {
+                    out.push(Effect::LoadIntegration);
+                }
+            }
             Message::DiskFree(d) => self.disk = d,
             Message::Escape => {
                 if self.confirm.is_some() {
                     self.confirm = None;
+                } else if !self.incoming.is_empty() {
+                    self.incoming.pop_front();
                 } else if self.add_open {
                     self.add_open = false;
                 } else if self.selected.is_some() {

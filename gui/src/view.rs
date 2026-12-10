@@ -13,6 +13,11 @@ use iced::{Alignment, Color, Element, Font, Length, Padding};
 use torust::types::*;
 use torust::util::format::{format_bytes_per_sec, format_eta_short, format_relative};
 
+mod http;
+mod integration;
+use http::{http_card, http_inspector, incoming_sheet};
+use integration::integration_view;
+
 type El<'a> = Element<'a, Message>;
 
 const FILL: Length = Length::Fill;
@@ -262,7 +267,7 @@ fn header<'a>(title: &'a str, sub: El<'a>, action: Option<El<'a>>) -> El<'a> {
 
 fn fab<'a>() -> El<'a> {
     button(
-        row![icon_w(Icon::Plus, 16.0, Color::WHITE, 2.6), one_line("Add torrent", 14.0, Color::WHITE, INTER_SEMIBOLD)]
+        row![icon_w(Icon::Plus, 16.0, Color::WHITE, 2.6), one_line("Add download", 14.0, Color::WHITE, INTER_SEMIBOLD)]
             .spacing(8)
             .align_y(Alignment::Center),
     )
@@ -312,6 +317,7 @@ pub fn view(s: &State) -> El<'_> {
         View::Downloads => downloads_view(s),
         View::Seeding => seeding_view(s),
         View::History => history_view(s),
+        View::Integration => integration_view(s),
         View::Settings => settings_view(s),
     };
     let body = row![sidebar(s), container(main).width(FILL).height(FILL).style(theme::bg(BG))].height(FILL);
@@ -323,6 +329,9 @@ pub fn view(s: &State) -> El<'_> {
     }
     if s.add_open {
         layers.push(modal(add_dialog(s), Message::CloseAdd));
+    }
+    if let Some(i) = s.incoming.front() {
+        layers.push(modal(incoming_sheet(s, i), Message::IncomingSkip));
     }
     if let Some(c) = &s.confirm {
         layers.push(modal(confirm_dialog(c), Message::ConfirmCancel));
@@ -380,7 +389,7 @@ fn toasts(s: &State) -> El<'_> {
 }
 
 fn add_dialog(s: &State) -> El<'_> {
-    let input = text_input("Paste a magnet link, info hash or .torrent URL", &s.magnet_input)
+    let input = text_input("Paste a magnet, info hash, .torrent or https:// link", &s.magnet_input)
         .on_input(Message::MagnetInput)
         .on_submit(Message::SubmitMagnet)
         .padding([13, 16])
@@ -392,7 +401,7 @@ fn add_dialog(s: &State) -> El<'_> {
         column![
             row![
                 container(icon(Icon::Magnet, 22.0, ORANGE_TEXT)).padding(12).style(theme::tile(ORANGE)),
-                column![ts("Add a torrent", 22.0, TEXT), t("Magnet, info hash, .torrent link or file", 13.0, TEXT2)].spacing(4),
+                column![ts("Add a download", 22.0, TEXT), t("Torrents go to the torrent engine, other web links download directly", 13.0, TEXT2)].spacing(4),
             ]
             .spacing(14)
             .align_y(Alignment::Center),
@@ -520,10 +529,11 @@ fn sidebar(s: &State) -> El<'_> {
         column![
             container(logo(96.0)).padding(Padding { top: 6.0, right: 0.0, bottom: 26.0, left: 14.0 }),
             nav(Icon::Search, "Search", View::Search, None),
-            nav(Icon::Down, "Downloads", View::Downloads, Some(s.items.len())),
+            nav(Icon::Down, "Downloads", View::Downloads, Some(s.download_count())),
             nav(Icon::Up, "Seeding", View::Seeding, Some(s.seeding_count())),
             nav(Icon::History, "History", View::History, Some(s.history.len())),
             container(hline()).padding([10, 12]),
+            nav(Icon::Plug, "Integration", View::Integration, None),
             nav(Icon::Gear, "Settings", View::Settings, None),
             space::vertical(),
             disk,
@@ -583,6 +593,7 @@ fn status_bar(s: &State) -> El<'_> {
             item(Icon::Down, ORANGE_TEXT, rate(s.total_down()), INTER_SEMIBOLD),
             item(Icon::Up, TAN, rate(s.total_up()), INTER_SEMIBOLD),
             item(Icon::Peers, TEXT2, format!("{} peers", s.total_peers()), INTER),
+            if s.http_active().0 > 0 { item(Icon::Link, TEXT2, format!("{} connections", s.http_active().1), INTER) } else { space().into() },
             item(Icon::Hdd, TEXT2, free, INTER),
             hfill(),
             engine,
@@ -607,7 +618,7 @@ fn downloads_view(s: &State) -> El<'_> {
     let paused = s.count(DlFilter::Paused);
     let failed = s.count(DlFilter::Failed);
     let mut spans: Vec<Span<'_, (), Font>> = Vec::new();
-    if s.items.is_empty() {
+    if s.items.is_empty() && s.http.is_empty() {
         spans.push(sp("Nothing in the queue", TEXT2, INTER));
     } else {
         spans.push(sp(format!("{downloading} downloading"), TEXT2, INTER));
@@ -628,21 +639,24 @@ fn downloads_view(s: &State) -> El<'_> {
         Message::Filter,
     );
 
-    let list: El<'_> = if s.items.is_empty() {
+    let list: El<'_> = if s.items.is_empty() && s.http.is_empty() {
         empty_state(
             Icon::Down,
             "Nothing downloading yet",
-            "Search every source at once, paste a magnet with ⌘V, or drop a .torrent anywhere on this window.",
+            "Search every source at once, paste a magnet or any download link with ⌘V, or drop a .torrent anywhere on this window.",
             Some(pill(Some(Icon::Search), "Search torrents", Some(Message::Nav(View::Search)), theme::tonal, TEXT).into()),
         )
     } else {
         let mut col = Column::new().spacing(10);
-        let visible = s.visible_items();
+        let visible = s.visible_rows();
         if visible.is_empty() {
             col = col.push(container(t("Nothing here with this filter.", 13.5, TEXT2)).padding(24));
         }
-        for it in visible {
-            col = col.push(download_card(s, it));
+        for row in visible {
+            col = col.push(match row {
+                DlRow::Torrent(it) => download_card(s, it),
+                DlRow::Http(h) => http_card(s, h),
+            });
         }
         if !s.history.is_empty() {
             col = col.push(gap(10.0));
@@ -679,9 +693,10 @@ fn downloads_view(s: &State) -> El<'_> {
     .padding(Padding { top: 30.0, right: 14.0, bottom: 0.0, left: 32.0 })
     .width(FILL);
 
-    let right: El<'_> = match s.selected_item() {
-        Some(it) => inspector(s, it),
-        None => container(vscroll(column![drop_tile(s), shortcuts_card()].spacing(16)))
+    let right: El<'_> = match (s.selected_item(), s.selected_http()) {
+        (Some(it), _) => inspector(s, it),
+        (None, Some(h)) => http_inspector(s, h),
+        (None, None) => container(vscroll(column![drop_tile(s), shortcuts_card()].spacing(16)))
             .padding([28, 22])
             .width(344)
             .height(FILL)
@@ -979,7 +994,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
 }
 
 fn drop_tile(s: &State) -> El<'_> {
-    let input = text_input("magnet:?xt=urn:btih:…", &s.magnet_input)
+    let input = text_input("magnet:… or https://…", &s.magnet_input)
         .on_input(Message::MagnetInput)
         .on_submit(Message::SubmitMagnet)
         .padding([10, 14])
@@ -990,7 +1005,7 @@ fn drop_tile(s: &State) -> El<'_> {
         container(center(icon(Icon::File, 28.0, TAN))).width(60).height(60).style(theme::raised_box(20.0)),
         gap(2.0),
         ts("Drop a .torrent here", 15.5, TEXT),
-        ts("or paste a magnet", 15.5, TEXT),
+        ts("or paste a link", 15.5, TEXT),
         t("Works anywhere in the window.", 12.5, TEXT2),
         gap(4.0),
         row![input, kbd("⌘V")].spacing(8).align_y(Alignment::Center),
@@ -1016,7 +1031,7 @@ fn shortcuts_card<'a>() -> El<'a> {
     container(
         column![
             ts("Shortcuts", 13.0, TEXT2),
-            line("⌘V", "Add the magnet on your clipboard"),
+            line("⌘V", "Add the magnet or link on your clipboard"),
             line("Esc", "Close panels and dialogs"),
             line("Click", "Select a download to inspect it"),
         ]
@@ -1614,6 +1629,7 @@ fn settings_view(s: &State) -> El<'_> {
         header("Settings", t("Saved to torust's config folder", 13.0, TEXT2).into(), None),
         section(Icon::Down, "Downloads", downloads.into()),
         section(Icon::Up, "Seeding", seeding),
+        section(Icon::Globe, "Direct downloads", integration::http_settings(s, field)),
         section(Icon::Shield, "Network", network.into()),
         section(Icon::Peers, "Trackers", trackers),
         section(Icon::Check, "Privacy", privacy),

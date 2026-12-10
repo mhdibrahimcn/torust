@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use torust::engine::{AddOutcome, Queue, QueueOptions};
+use torust::http::{HttpConfig, HttpEvent, HttpManager};
 use torust::types::*;
 
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -73,6 +74,142 @@ pub fn start(prefs: &Prefs) -> Task<Message> {
             Err(e) => Message::EngineFailed(format!("{e:#}")),
         }
     })
+}
+
+/// The direct-download queue (one per process).
+#[derive(Clone)]
+pub struct HttpHandle(pub Arc<HttpManager>);
+
+impl std::fmt::Debug for HttpHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpHandle")
+    }
+}
+
+impl Hash for HttpHandle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        "torust-http".hash(state);
+    }
+}
+
+/// Start the HTTP queue (inside the runtime) and feed it the browser
+/// inbox: requests already waiting are drained first, new ones as they land.
+pub fn start_http() -> Task<Message> {
+    Task::future(async move {
+        let cfg = tokio::task::spawn_blocking(HttpConfig::from_config).await.unwrap_or_else(|_| HttpConfig::from_config());
+        let m = HttpManager::start(cfg);
+        m.watch_inbox();
+        Message::HttpReady(HttpHandle(m))
+    })
+}
+
+/// HTTP queue events -> item lists (coalesced, ~150 ms) and notices.
+pub fn http_events(h: &HttpHandle) -> impl Stream<Item = Message> + use<> {
+    let m = h.0.clone();
+    iced::stream::channel(32, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut rx = m.subscribe();
+        let _ = out.send(Message::HttpItems(m.items(), Instant::now())).await;
+        let notice = |m: &HttpManager, ev: &HttpEvent| -> Option<Notice> {
+            match ev {
+                HttpEvent::Completed { id, .. } => {
+                    let it = m.item(id)?;
+                    Some(Notice::Completed { name: http_name(&it) })
+                }
+                HttpEvent::Failed { id, error } if error != "cancelled" => {
+                    let it = m.item(id)?;
+                    Some(Notice::Failed { name: http_name(&it), error: error.clone() })
+                }
+                _ => None,
+            }
+        };
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Some(n) = notice(&m, &ev) {
+                        let _ = out.send(Message::Notice(n)).await;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            while let Ok(ev) = rx.try_recv() {
+                if let Some(n) = notice(&m, &ev) {
+                    let _ = out.send(Message::Notice(n)).await;
+                }
+            }
+            if out.send(Message::HttpItems(m.items(), Instant::now())).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+pub fn http_subscription(h: &HttpHandle) -> iced::Subscription<Message> {
+    iced::Subscription::run_with(h.clone(), http_events)
+}
+
+/// Links from argv, later launches (single-instance socket) and the OS.
+fn link_events() -> impl Stream<Item = Message> {
+    iced::stream::channel(16, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
+        let Some(mut rx) = crate::links::take_receiver() else { return };
+        tokio::spawn(crate::links::serve());
+        while let Some(batch) = rx.recv().await {
+            if out.send(Message::LinksOpened(batch)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+pub fn links_subscription() -> iced::Subscription<Message> {
+    iced::Subscription::run(link_events)
+}
+
+fn integration() -> Integration {
+    use torust::http::browser;
+    Integration {
+        loaded: true,
+        browsers: browser::ALL.iter().map(|b| (*b, browser::host_state(*b))).collect(),
+        extension_dir: crate::links::extension_dir(),
+        extension_id: browser::chrome_extension_id(),
+        inbox_live: torust::http::inbox::app_running(),
+    }
+}
+
+fn http_op(m: &Arc<HttpManager>, op: HttpOp) -> Option<Message> {
+    match op {
+        HttpOp::Add(req) => {
+            let name = crate::links::display_safe(&crate::links::url_name(&req.url));
+            let result = match m.add(req) {
+                Ok(_) => AddResult::Added,
+                Err(e) => AddResult::Error(e.to_string()),
+            };
+            return Some(Message::Added { name, result });
+        }
+        HttpOp::Pause(id) => {
+            m.pause(&id);
+        }
+        HttpOp::Resume(id) => {
+            m.resume(&id);
+        }
+        HttpOp::Retry(id) => {
+            m.retry(&id);
+        }
+        HttpOp::Cancel(id) => {
+            m.cancel(&id);
+        }
+        HttpOp::Remove { id, delete_files } => {
+            m.remove(&id, delete_files);
+        }
+        HttpOp::Configure { connections, speed_limit, dir } => {
+            m.set_connections(connections);
+            m.set_speed_limit(speed_limit);
+            m.set_download_dir(dir);
+        }
+    }
+    None
 }
 
 /// `at` is taken before reading, so a snapshot whose `at` is later than an
@@ -299,7 +436,7 @@ pub fn save_in_order<E>(seq: u64, lock: &Mutex<u64>, write: impl FnOnce() -> Res
 
 /// Run one effect. `queue` is None while the engine starts, after it failed,
 /// or in demo mode.
-pub fn run(effect: Effect, queue: Option<Queue>, prefs: &Prefs, state: &EngineState) -> Task<Message> {
+pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>, prefs: &Prefs, state: &EngineState) -> Task<Message> {
     let prefs = prefs.clone();
     let demo = *state == EngineState::Demo;
     let failed = match state {
@@ -450,6 +587,50 @@ pub fn run(effect: Effect, queue: Option<Queue>, prefs: &Prefs, state: &EngineSt
             }
             Task::future(async move { Message::DiskFree(tokio::task::spawn_blocking(move || disk_free(&p)).await.ok().flatten()) })
         }
+        Effect::Http(op) => match http {
+            Some(m) => http_op(&m, op).map(Task::done).unwrap_or_else(Task::none),
+            None if demo => not_ready(true, None),
+            None if matches!(op, HttpOp::Add(_)) => {
+                Task::done(Message::Toast("Direct downloads are still starting, try again in a moment".into(), true))
+            }
+            None => Task::none(),
+        },
+        Effect::LoadIntegration => Task::future(async move {
+            match tokio::task::spawn_blocking(integration).await {
+                Ok(i) => Message::IntegrationLoaded(i),
+                Err(_) => Message::Noop,
+            }
+        }),
+        Effect::InstallBrowsers(list) => {
+            if demo {
+                return Task::done(Message::BrowserDone(Err("Demo mode: nothing is installed".into())));
+            }
+            Task::future(async move {
+                let r = tokio::task::spawn_blocking(move || torust::http::browser::install(&list).map_err(|e| format!("Install failed: {e:#}")))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                Message::BrowserDone(r.map(|_| "Browser connection installed. Restart the browser if the extension was open".into()))
+            })
+        }
+        Effect::UninstallBrowsers(list) => {
+            if demo {
+                return Task::done(Message::BrowserDone(Err("Demo mode: nothing is removed".into())));
+            }
+            Task::future(async move {
+                let r = tokio::task::spawn_blocking(move || torust::http::browser::uninstall(&list)).await;
+                Message::BrowserDone(r.map(|_| "Browser connection removed".to_string()).map_err(|e| e.to_string()))
+            })
+        }
+        Effect::RegisterHandlers => {
+            if demo {
+                return Task::done(Message::HandlersDone(Err("Demo mode: nothing is registered".into())));
+            }
+            Task::future(async move {
+                let r = tokio::task::spawn_blocking(crate::links::register_handlers).await.unwrap_or_else(|e| Err(e.to_string()));
+                Message::HandlersDone(r)
+            })
+        }
+        Effect::Raise => iced::window::latest().and_then(iced::window::gain_focus),
     }
 }
 
