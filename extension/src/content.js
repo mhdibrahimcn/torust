@@ -1,4 +1,5 @@
-// Runs in every page: Alt/Option-click bypass, magnet: links, selection links.
+// Registered for every page once the user grants site access (background.js):
+// Alt/Option-click bypass, magnet: links, selection links.
 (() => {
   "use strict";
   const api = globalThis.browser ?? globalThis.chrome;
@@ -33,7 +34,8 @@
 
   // Download events don't say which keys were held, so report Alt/Option clicks first.
   const onPointer = (e) => {
-    if (!cfg.altBypass || !e.altKey || e.button !== 0) return;
+    // Only real user input: a page can dispatch synthetic events.
+    if (!e.isTrusted || !cfg.altBypass || !e.altKey || e.button !== 0) return;
     tell({ t: "bypass", url: linkOf(e) || null }).catch(() => {});
   };
   document.addEventListener("mousedown", onPointer, true);
@@ -41,7 +43,7 @@
   document.addEventListener(
     "click",
     (e) => {
-      if (e.button !== 0 || e.defaultPrevented) return;
+      if (!e.isTrusted || e.button !== 0 || e.defaultPrevented) return;
       if (!cfg.enabled || !cfg.magnets) return;
       if (e.altKey && cfg.altBypass) return; // let the OS handler take it
       const href = linkOf(e);

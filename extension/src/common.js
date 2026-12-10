@@ -98,6 +98,31 @@
     }
   }
 
+  // Approximate registrable domain ("dl.example.co.uk" -> "example.co.uk").
+  // Errs towards "different site", which only means fewer cookies are sent.
+  function siteOf(host) {
+    host = String(host || "").toLowerCase().replace(/\.$/, "");
+    if (!host || /^[\d.]+$/.test(host) || host.includes(":")) return host;
+    const l = host.split(".");
+    if (l.length <= 2) return host;
+    const sld = l[l.length - 2];
+    const take = l[l.length - 1].length === 2 && (sld.length <= 3 || ["com", "net", "org", "gov", "edu", "ac", "co"].includes(sld)) ? 3 : 2;
+    return l.slice(-take).join(".");
+  }
+
+  function sameSite(a, b) {
+    const ha = hostOf(a);
+    const hb = hostOf(b);
+    return !!ha && !!hb && (ha === hb || siteOf(ha) === siteOf(hb));
+  }
+
+  // A fresh id per request, so a timed-out request can be withdrawn.
+  function requestId() {
+    const b = new Uint8Array(9);
+    crypto.getRandomValues(b);
+    return "x" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+
   function hostBlocked(host, list) {
     if (!host) return false;
     return list.some((e) => host === e || host.endsWith("." + e));
@@ -150,7 +175,7 @@
         clearTimeout(timer);
         resolve(r);
       };
-      const timer = setTimeout(() => finish({ ok: false, error: "torust did not answer in time" }), timeoutMs);
+      const timer = setTimeout(() => finish({ ok: false, error: "torust did not answer in time", timeout: true }), timeoutMs);
       try {
         Promise.resolve(api.runtime.sendNativeMessage(HOST, msg)).then(
           (r) => finish(r && typeof r === "object" ? r : { ok: false, error: "bad reply from torust" }),
@@ -182,7 +207,7 @@
 
   g.TORUST = {
     api, IS_FIREFOX, HOST, MAX_URL, MB, DEFAULTS, DEFAULT_EXTENSIONS,
-    getSettings, setSettings, parseList, basename, nameFromUrl, hostOf,
+    getSettings, setSettings, parseList, basename, nameFromUrl, hostOf, siteOf, sameSite, requestId,
     isFetchable, isMagnet, matchesRules, sendNative, prettySize,
   };
 })(globalThis);

@@ -28,8 +28,27 @@ const ready = (async () => {
   try {
     askedAccess = !!(await api.storage.local.get("askedAccess")).askedAccess;
   } catch {}
+  await syncContentScript();
   updateBadge();
 })();
+
+// The content script (magnet clicks, Alt-click bypass, selection links) runs
+// only after the user grants site access: no static <all_urls> injection and
+// no install-time "read and change all your data" warning.
+const CONTENT_ID = "torust-content";
+async function syncContentScript() {
+  if (!api.scripting?.registerContentScripts) return;
+  try {
+    const have = await api.scripting.getRegisteredContentScripts({ ids: [CONTENT_ID] });
+    if (hasHostAccess && !have.length) {
+      await api.scripting.registerContentScripts([
+        { id: CONTENT_ID, matches: ["<all_urls>"], js: ["content.js"], runAt: "document_start", allFrames: true },
+      ]);
+    } else if (!hasHostAccess && have.length) {
+      await api.scripting.unregisterContentScripts({ ids: [CONTENT_ID] });
+    }
+  } catch {}
+}
 
 api.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.settings) {
@@ -39,13 +58,21 @@ api.storage.onChanged.addListener((changes, area) => {
 });
 api.permissions.onAdded?.addListener(async () => {
   hasHostAccess = await api.permissions.contains(ALL_URLS).catch(() => false);
+  await syncContentScript();
 });
 api.permissions.onRemoved?.addListener(async () => {
   hasHostAccess = await api.permissions.contains(ALL_URLS).catch(() => false);
+  await syncContentScript();
 });
 
-// Alt/Option-click bypass, reported by the content script just before the click.
-const bypass = { until: 0, urls: new Map() };
+// Alt/Option-click bypass, reported by the content script just before the click:
+// the clicked link's URL, or (no link) downloads whose referrer is that page.
+// Never a blanket "skip the next download in any tab".
+const bypass = { urls: new Map(), pages: new Map() };
+// Magnet messages per tab, to stop a page from flooding the host.
+const magnetLog = new Map();
+const MAGNETS_PER_WINDOW = 3;
+const MAGNET_WINDOW_MS = 10000;
 // URLs we hand back to the browser ourselves; never capture those again.
 const retriggered = new Map();
 
@@ -60,13 +87,21 @@ function take(map, key) {
   map.delete(key);
   return exp >= Date.now();
 }
-function bypassed(url) {
+function bypassed(url, referrer) {
   if (take(bypass.urls, url)) return true;
-  if (Date.now() < bypass.until) {
-    bypass.until = 0;
-    return true;
+  return !!referrer && take(bypass.pages, referrer);
+}
+
+function magnetAllowed(tabId) {
+  const now = Date.now();
+  const recent = (magnetLog.get(tabId) || []).filter((t) => now - t < MAGNET_WINDOW_MS);
+  if (recent.length >= MAGNETS_PER_WINDOW) {
+    magnetLog.set(tabId, recent);
+    return false;
   }
-  return false;
+  recent.push(now);
+  magnetLog.set(tabId, recent);
+  return true;
 }
 
 // ---------------------------------------------------------------- helpers
@@ -77,27 +112,36 @@ function storeIdFor(item) {
   return item.incognito ? "1" : "0"; // Chromium
 }
 
-async function cookiesFor(url, storeId) {
+// The cookies the browser itself would send with this download. cookies.getAll
+// ignores SameSite, so SameSite=Strict cookies are dropped unless the download
+// came from a page of the same site (a cross-site page must not get them
+// replayed). Lax and None cookies go with top-level downloads in the browser too.
+async function cookiesFor(url, storeId, initiator) {
   if (!hasHostAccess || !api.cookies || !T.isFetchable(url)) return undefined;
   try {
     const q = { url };
     if (storeId) q.storeId = storeId;
     if (T.IS_FIREFOX) q.firstPartyDomain = null; // needed when first-party isolation is on
-    const list = await api.cookies.getAll(q);
+    let list = await api.cookies.getAll(q);
     if (!list || !list.length) return undefined;
+    const sameSite = !!initiator && T.sameSite(initiator, url);
+    if (!sameSite) list = list.filter((c) => String(c.sameSite || "").toLowerCase() !== "strict");
+    if (!list.length) return undefined;
     return list.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {
     return undefined;
   }
 }
 
-async function buildRequest({ url, filename, referrer, size, mime, storeId }) {
-  const req = { v: 1, type: "download", url, source: SOURCE };
+async function buildRequest({ url, filename, referrer, size, mime, storeId, incognito }) {
+  const req = { v: 1, type: "download", id: T.requestId(), url, source: SOURCE };
+  // Private windows: torust keeps the cookies in memory only.
+  if (incognito) req.private = true;
   const name = T.basename(filename);
   if (name) req.filename = name;
   if (referrer && /^https?:/i.test(referrer)) req.referrer = referrer;
   req.user_agent = navigator.userAgent;
-  const cookies = await cookiesFor(url, storeId);
+  const cookies = await cookiesFor(url, storeId, referrer);
   if (cookies) req.cookies = cookies;
   if (Number(size) > 0) req.size = Math.floor(Number(size));
   if (mime) req.mime = String(mime);
@@ -125,8 +169,19 @@ function updateBadge() {
   api.action.setBadgeText({ text: off ? "off" : "" }).catch?.(() => {});
 }
 
-async function send(req, label) {
+// Send one request. On a timeout the host may still have queued it, so take it
+// back: withdrawn means the browser keeps its download; not withdrawn means an
+// app already has it, which counts as sent (no second copy).
+async function deliver(req) {
   const resp = await T.sendNative(req);
+  if (!resp.timeout || !req.id) return resp;
+  const w = await T.sendNative({ v: 1, type: "withdraw", id: req.id });
+  if (w && w.ok && w.withdrawn === false) return { ok: true, id: req.id, late: true };
+  return resp;
+}
+
+async function send(req, label) {
+  const resp = await deliver(req);
   await record({
     url: req.url,
     name: req.filename || T.nameFromUrl(req.url) || req.url,
@@ -144,7 +199,7 @@ function skipItem(item) {
   if (item.byExtensionId && item.byExtensionId === SELF_ID) return true;
   if (take(retriggered, item.url) || (item.finalUrl && take(retriggered, item.finalUrl))) return true;
   if (item.state && item.state !== "in_progress") return true;
-  if (settings.altBypass && (bypassed(item.url) || (item.finalUrl && bypassed(item.finalUrl)))) return true;
+  if (settings.altBypass && (bypassed(item.url, item.referrer) || (item.finalUrl && bypassed(item.finalUrl)))) return true;
   return false;
 }
 
@@ -157,6 +212,7 @@ function itemInfo(item) {
     size: item.totalBytes > 0 ? item.totalBytes : item.fileSize > 0 ? item.fileSize : undefined,
     referrer: item.referrer,
     storeId: storeIdFor(item),
+    incognito: !!item.incognito,
   };
 }
 
@@ -265,13 +321,13 @@ function tabStore(tab) {
 
 async function sendUrl(url, ctx) {
   if (T.isMagnet(url)) {
-    return send({ v: 1, type: "download", url, source: SOURCE }, "magnet");
+    return send({ v: 1, type: "download", id: T.requestId(), url, source: SOURCE }, "magnet");
   }
   if (!T.isFetchable(url)) {
     flash("!", "#e0475b");
     return { ok: false, error: "torust can only fetch http(s) and magnet links" };
   }
-  const req = await buildRequest({ url, referrer: ctx.pageUrl, storeId: ctx.storeId });
+  const req = await buildRequest({ url, referrer: ctx.pageUrl, storeId: ctx.storeId, incognito: ctx.incognito });
   return send(req, ctx.label);
 }
 
@@ -286,7 +342,7 @@ api.contextMenus.onClicked.addListener((info, tab) => {
       if (p && p.then) p.then((g) => (hasHostAccess = !!g), () => {});
     } catch {}
   }
-  const ctx = { pageUrl: info.pageUrl || info.frameUrl, storeId: tabStore(tab), label: "menu" };
+  const ctx = { pageUrl: info.pageUrl || info.frameUrl, storeId: tabStore(tab), incognito: !!tab?.incognito, label: "menu" };
   (async () => {
     await ready;
     if (info.menuItemId === "torust-link" && info.linkUrl) {
@@ -319,14 +375,15 @@ async function onMessage(msg, sender) {
   switch (msg.t) {
     case "bypass":
       await ready;
-      if (!settings.altBypass) return { ok: true };
-      bypass.until = Date.now() + 2500;
-      if (typeof msg.url === "string") remember(bypass.urls, msg.url, 10000);
+      if (!settings.altBypass || !fromPage) return { ok: true };
+      if (typeof msg.url === "string" && msg.url) remember(bypass.urls, msg.url, 10000);
+      else if (typeof sender.url === "string") remember(bypass.pages, sender.url, 2500);
       return { ok: true };
     case "magnet": {
       await ready;
       if (!settings.enabled || !settings.magnets || !T.isMagnet(msg.url)) return { ok: false, error: "off" };
-      return send({ v: 1, type: "download", url: msg.url, source: SOURCE }, "magnet");
+      if (fromPage && !magnetAllowed(sender.tab.id)) return { ok: false, error: "too many magnet links from this page" };
+      return send({ v: 1, type: "download", id: T.requestId(), url: msg.url, source: SOURCE, private: !!sender?.tab?.incognito || undefined }, "magnet");
     }
     case "ping":
       if (fromPage) return undefined;

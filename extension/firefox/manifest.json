@@ -19,14 +19,6 @@
   },
   "options_ui": { "page": "options.html", "open_in_tab": true },
   "background": { "scripts": ["common.js", "background.js"] },
-  "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies"],
-  "optional_host_permissions": ["<all_urls>"],
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_start",
-      "all_frames": true
-    }
-  ]
+  "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies", "scripting"],
+  "optional_host_permissions": ["<all_urls>"]
 }

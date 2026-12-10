@@ -59,8 +59,10 @@ How it captures depends on the browser:
 
 - **Chromium:** it uses `downloads.onDeterminingFilename`. The browser holds the download
   (before the Save As dialog) while torust is asked. The browser's copy is cancelled and erased
-  only after the host replies `{"ok":true}`. If the host is missing, times out (8 s), or replies
-  `ok:false`, the browser keeps the download as usual.
+  only after the host replies `{"ok":true}`. If the host is missing or replies `ok:false`, the
+  browser keeps the download as usual. On a timeout (8 s) the extension sends
+  `{"type":"withdraw","id":…}`: if the request was still waiting it is taken back and the
+  browser keeps the download; if an app already claimed it, it counts as sent (no second copy).
 - **Firefox:** there is no `onDeterminingFilename`, so it uses `downloads.onCreated`. The
   download is paused, then sent to torust. If the host replies ok, the download is cancelled
   and erased. Otherwise it is resumed. If it can't be resumed, it is started again with
@@ -68,7 +70,8 @@ How it captures depends on the browser:
 
 The extension also does the following:
 
-- **Magnet links:** a content script catches clicks on `magnet:` links and sends
+- **Magnet links:** a content script catches real (trusted) clicks on `magnet:` links, at most
+  3 per tab per 10 s, and sends
   `{"type":"download","url":"magnet:?..."}`. If torust can't be reached, the link opens in the
   usual OS handler. **The native host must accept `magnet:` URLs as well as `http(s)`.** The
   core engine already handles magnets.
@@ -81,16 +84,23 @@ The extension also does the following:
 The extension follows the v1 contract:
 
 ```json
-{"v":1,"type":"download","url":"https://…","filename":"a.zip","referrer":"https://page/",
+{"v":1,"type":"download","id":"x3f…","url":"https://…","filename":"a.zip","referrer":"https://page/",
  "user_agent":"Mozilla/5.0 …","cookies":"k=v; k2=v2","size":123,"mime":"application/zip",
- "source":"chrome"}
+ "source":"chrome","private":false}
+{"v":1,"type":"withdraw","id":"x3f…"}
 {"v":1,"type":"ping"}
 ```
+
+- `id`: a random id per request, used by `withdraw` after a timeout.
+- `private`: the download came from an incognito/private window; torust keeps its cookies in
+  memory only.
 
 - `referrer`: the browser's referrer for the download, or the page URL for context-menu items.
 - `user_agent`: `navigator.userAgent`.
 - `cookies`: only the cookies for that one URL, from `cookies.getAll({url, storeId})`. It uses
-  the right store for incognito, private windows and Firefox containers. This field is sent
+  the right store for incognito, private windows and Firefox containers. `SameSite=Strict`
+  cookies are left out unless the download's referrer is the same site as the URL, as the
+  browser itself would do for a cross-site download. This field is sent
   only after the user grants the optional `<all_urls>` host permission. The popup and options
   page explain why and have an **Allow** button. The first context-menu use also asks once.
 
@@ -105,10 +115,14 @@ start or focus the desktop app the same way the host does for a download.
 - `contextMenus`: the "Download with torust" menu items.
 - `storage`: settings and the last 5 sent items.
 - `cookies`: read cookies for the file being sent. This only works after host access is granted.
-- `optional_host_permissions: <all_urls>`: asked for at runtime, only to read those cookies.
-- Content script on `<all_urls>`: needed for Alt/Option-click bypass, magnet clicks and
-  selection links. It reads no page data except the clicked link and the selected links.
-  Chrome shows a "read and change data on all sites" warning for it at install.
+- `scripting`: register the content script once host access is granted.
+- `optional_host_permissions: <all_urls>`: asked for at runtime, to read those cookies and to
+  run the content script. Nothing needs it at install, so there is no install-time "read and
+  change data on all sites" warning.
+- Content script: registered with `scripting.registerContentScripts` only after the grant
+  (and removed when it is revoked). It handles Alt/Option-click bypass, magnet clicks and
+  selection links, ignores synthetic (untrusted) events, and reads no page data except the
+  clicked link and the selected links. Without host access these three features are off.
 
 ## Native host manifests
 
