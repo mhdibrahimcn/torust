@@ -1,6 +1,6 @@
 [package]
 name = "torust-gui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "torust desktop app: torrent search and download manager, native Rust (iced)."
 license = "MIT"

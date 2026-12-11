@@ -212,10 +212,28 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  extension:
+    name: Browser extension (.zip)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+
+      - name: Package Chrome + Firefox
+        run: sh extension/build.sh
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: extension
+          path: extension/dist/*.zip
+          if-no-files-found: error
+
   # ---------------------------------------------------------------- publish
   publish:
     name: Publish GitHub release
-    needs: [cli, gui-macos, gui-windows, gui-linux]
+    needs: [cli, gui-macos, gui-windows, gui-linux, extension]
     # Only the CLI gates the release: a flaky GUI packaging job (hdiutil, AppImage)
     # must not hold back install.sh users. GUI assets that built are included.
     if: ${{ !cancelled() && needs.cli.result == 'success' }}
@@ -263,6 +281,15 @@ jobs:
 
           DESK
           fi
+          cat >> notes.md <<'MORE'
+
+          **Browser extension**: `torust-chrome-*.zip` (Chrome, Edge, Brave, Chromium) and `torust-firefox-*.zip`.
+          Unzip, then load it unpacked (`chrome://extensions`, Developer mode) or as a temporary add-on (`about:debugging`), and run `torust browser install` once.
+
+          **Android**: `torust-android-*.apk` (attached after the build; pick `arm64-v8a` for most phones, or the universal APK).
+          Sideload it: allow installs from your browser or file manager when Android asks.
+
+          MORE
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:

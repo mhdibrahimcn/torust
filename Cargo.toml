@@ -1,6 +1,6 @@
 [package]
 name = "torust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A sleek, zero-setup torrent finder and downloader that lives right in your terminal. Rust port of torlink."
 license = "MIT"

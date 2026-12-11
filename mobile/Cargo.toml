@@ -1,6 +1,6 @@
 [package]
 name = "torust-mobile"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "UniFFI bindings (Kotlin/Android) for the torust core: search, download queue, settings."
 license = "MIT"

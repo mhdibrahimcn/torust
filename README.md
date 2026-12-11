@@ -6,7 +6,9 @@
   █  █▄█ █▀▄ █▄█ ▄▄█  █
 ```
 
-A terminal torrent finder and downloader, written in Rust. One search checks a short list of sources at once, and whatever you pick downloads straight to your computer.
+A torrent finder and downloader, written in Rust, plus a fast multi-connection downloader for normal web links. One search checks a short list of sources at once, and whatever you pick downloads straight to your computer.
+
+It comes as a terminal app, a desktop app (macOS, Windows, Linux), an Android app, and a browser extension that hands your downloads to torust.
 
 torust is a Rust port of [torlink](https://github.com/baairon/torlink) by bairon (MIT). The same features, keys and JSON output as torlink, apart from the known gaps listed below. The download engine is [librqbit](https://github.com/ikatson/rqbit) instead of WebTorrent, and the interface is [ratatui](https://ratatui.rs) instead of ink.
 
@@ -14,7 +16,7 @@ torust is a Rust port of [torlink](https://github.com/baairon/torlink) by bairon
 
 ## How much faster than torlink
 
-Measured on one MacBook Pro (2018, Intel), torlink 1.12.0 against torust 0.1.0, same 2 GB file, downloaded over localhost. Both copies were checked byte for byte. Results will vary by machine and network. We have not compared torust against qBittorrent, Transmission, aria2 or rqbit.
+Measured on one MacBook Pro (2018, Intel), torlink 1.12.0 against torust 0.1.0, same 2 GB file, downloaded over localhost. Both copies were checked byte for byte. Results will vary by machine and network. We have not compared torust's torrent engine against qBittorrent, Transmission or rqbit; its web-link downloader is compared with aria2 and axel [below](#direct-downloads-compared-with-aria2-and-axel).
 
 | Test | torlink (TypeScript) | torust (Rust) | Change |
 | --- | --- | --- | --- |
@@ -28,6 +30,16 @@ Measured on one MacBook Pro (2018, Intel), torlink 1.12.0 against torust 0.1.0, 
 | Install | Node 22 + node_modules | one 16 MB binary | no Node runtime |
 
 On the real internet, peers and your own connection usually cap download speed, so expect the biggest gains in CPU, memory and startup.
+
+## Desktop app
+
+`torust-gui` has the same search, downloads, seeding and history as the terminal app, in a window: a grey-and-orange layout with live speed graphs, batch download from search results, and web-link downloads in the same list as torrents. An Integration page connects the browser extension and can make torust the default app for `magnet:` links, `.torrent` files and `torust://` links. Links opened from outside always ask "Add download?" first.
+
+Download the `.dmg` (macOS, Apple Silicon + Intel), `.zip` (Windows) or `.AppImage` (Linux) from [Releases](https://github.com/mhdibrahimcn/torust/releases). The builds are not signed, so the first launch needs one extra click (see the release notes).
+
+## Android app
+
+The same Rust engine runs on Android (arm64, armv7, x86_64) behind a Jetpack Compose interface: search every source, download several results at once, swipe to pause or remove, seeding and history, a progress notification, Wi-Fi-only and low-battery pausing, and "Export to Downloads". Tapping a magnet link or a `.torrent` file opens torust. Get `torust-android-*.apk` from [Releases](https://github.com/mhdibrahimcn/torust/releases) and sideload it (Android 8 and newer). Direct web-link downloads are not in the Android app yet.
 
 ## Install
 
@@ -90,6 +102,33 @@ torust get <url> [--dir D] [--connections N] [--out NAME] [--sha256 HEX] [--limi
 
 An existing file is never replaced: the new one is saved as `name (1).ext`. Set `"httpConnections"` and `"httpSpeedLimit"` in `config.json` to change the defaults (`torust help get`).
 
+What makes it fast:
+
+- **Zero-RTT start.** The first ranged requests go out on every connection at the same moment as the probe, instead of after it. A piece is kept only if the server confirms it is the same file (same size, URL and strong ETag / Last-Modified); anything else is thrown away and fetched normally. `TORUST_SPEC=0` turns this off.
+- **Slow connections are replaced.** Each connection's speed is tracked; one running well below the others is reconnected (a fresh TCP connection often lands on a faster path), but only after it has had time to ramp up.
+- **The last piece is split by time, not size**, so all connections finish together instead of one straggler holding the download.
+- **Connection limits are respected.** When a server answers 503 or 429 to extra connections, torust hands that piece back and carries on with fewer instead of failing.
+- **Several network links at once.** `--bond auto` (or `--bond en0,en7`, or `"httpBond": true`) spreads connections over Wi-Fi, Ethernet and a phone tether together, which no single-link downloader can do.
+
+### Direct downloads compared with aria2 and axel
+
+Medians of 3 runs each (MB/s) from one run of the whole table (torust 0.2.0, aria2c and axel back to back for every scenario) against a local test server that imitates real-world conditions, 16 connections, 1 GiB file unless noted. Linux box, also busy with other work, so treat small differences as noise. IDM runs only on Windows and is not in the table; torust uses the same techniques IDM does (segmenting, dynamic splitting, connection reuse) plus the ones above.
+
+| Scenario | aria2c 1.37 | axel 2.17 | torust 0.2 |
+| --- | --- | --- | --- |
+| 20 MiB file, 80 ms latency (slow start) | 14.9 | 18.1 | **26.5** |
+| 25% of connections slow | 33.9 | 43.4 | **59.2** |
+| Same, 32 connections | – | 75.2 | **100.9** |
+| 2% of connections dropped | 201.9 | 364.9 | **466.8** |
+| Server allows only 8 connections | 273.5 | 324.4 | **649.9** |
+| Real Debian ISO from the internet (2 runs) | 17.2 | 14.2 | **20.4** |
+| Server without Range support | 204.2 | **405.6** | 379.9 |
+| 120 ms latency | 178.5 | **226.2** | 184.6 |
+| No limits (localhost, CPU and disk bound) | 353.6 | **550.0** | 254.5 |
+| 2 MB/s cap per connection | 31.9 | 32.0 | 31.9 (the limit) |
+
+torust is fastest where servers or networks misbehave (slow, dropped or limited connections, short files on slow links) and behind axel on a clean localhost link and at 120 ms latency (not yet tracked down). Every run of every tool finished with a correct SHA-256. Peak memory: torust about 40 MB, aria2c about 25 MB, axel about 11 MB.
+
 ## Browser integration
 
 ```
@@ -105,6 +144,8 @@ When no app is running, the host starts `torust-gui` if it is installed. Otherwi
 ## Known gaps
 
 - `--daemon` is not supported on Windows yet.
+- The desktop app's Windows build and its link handling on Windows have not been tested on a real Windows machine.
+- Android: the detail sheet's Files, Peers and Trackers tabs show summaries only, there is no folder picker, and the speed-limit and encryption settings are saved but not applied yet.
 - Tracker error messages don't show on rows yet, and the incoming-peer count always reads 0.
 - In a localhost test, WebTorrent (torlink) could not download from a torust seeder. Under investigation.
 

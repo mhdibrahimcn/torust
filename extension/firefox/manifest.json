@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "torust",
   "short_name": "torust",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Send downloads, magnet links and torrent files to the torust download manager.",
   "browser_specific_settings": {
     "gecko": {

@@ -14,8 +14,8 @@ android {
         applicationId = "dev.mhdibrahimcn.torust"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Rust engine by default. `-Ptorust.demo=true` builds the demo app on FakeTorustRepository
         // (canned data, no native code needed); the Compose UI tests in androidTest expect it.

@@ -7508,7 +7508,7 @@ dependencies = [
 
 [[package]]
 name = "torust"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7553,7 +7553,7 @@ dependencies = [
 
 [[package]]
 name = "torust-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -7573,7 +7573,7 @@ dependencies = [
 
 [[package]]
 name = "torust-mobile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures",
