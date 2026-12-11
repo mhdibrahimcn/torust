@@ -1,42 +1,55 @@
 //! Colors, fonts and per-widget style functions. Every color lives here.
 //!
-//! Neutral grey grounds, tonal elevation (lighter grey = higher), Rust orange
-//! only as an accent. Shapes follow Material 3 Expressive: pill buttons and
-//! chips, 22px cards, 15px inputs, thick fully-rounded progress bars.
+//! AMOLED black: a true black window, grey-black panels one tonal step apart
+//! (lighter = higher), and one orange accent kept for the main action, the
+//! active download's progress and focus. Everything else is neutral.
+//!
+//! One radius scale: 6 (checkboxes, kbd), 10 (segment items, tree rows, small
+//! chips), 14 (buttons, inputs, list rows, cards inside a modal), 20 (lists,
+//! panels, settings cards), 24 (modals) and a full pill only for progress
+//! bars, dots and round icon buttons. Inner radius = outer minus padding.
 use iced::border::{Border, Radius};
 use iced::font::{Family, Weight};
 use iced::widget::{button, container, progress_bar, scrollable, svg, text_input};
 use iced::{color, Background, Color, Font, Shadow, Theme, Vector};
 
-pub const BG: Color = color!(0x1c1c1e);
-pub const SIDE: Color = color!(0x1f1f22);
-pub const SURFACE: Color = color!(0x26262a);
-pub const RAISED: Color = color!(0x2f2f34);
-pub const HOVER: Color = color!(0x34343a);
-pub const INSPECTOR: Color = color!(0x222225);
-pub const LINE: Color = color!(0x3a3a40);
-pub const LINE_SOFT: Color = color!(0x2e2e33);
-pub const TRACK: Color = color!(0x37373d);
+pub const BG: Color = color!(0x000000);
+pub const SIDE: Color = color!(0x0a0a0a);
+pub const SURFACE: Color = color!(0x111111);
+pub const RAISED: Color = color!(0x1a1a1a);
+pub const HOVER: Color = color!(0x222222);
+pub const MODAL: Color = color!(0x141414);
+pub const LINE: Color = color!(0x262626);
+pub const LINE_SOFT: Color = color!(0x1c1c1c);
+pub const TRACK: Color = color!(0x262626);
+/// The edge of a selected list row.
+pub const SELECT_LINE: Color = color!(0x2e2e2e);
 /// Placeholder rows while a list loads.
-pub const SKELETON_BAR: Color = color!(0x323238);
+pub const SKELETON_BAR: Color = color!(0x222222);
 
-pub const TEXT: Color = color!(0xececef);
-pub const TEXT2: Color = color!(0xa1a1aa);
-pub const TEXT3: Color = color!(0x6e6e76);
+pub const TEXT: Color = color!(0xededed);
+pub const TEXT2: Color = color!(0xb3b3b3);
+/// Tertiary text: 5.7:1 on SURFACE, still readable for hints and meta lines.
+pub const TEXT3: Color = color!(0x8c8c8c);
 
-pub const ORANGE: Color = color!(0xf74c00);
-/// Orange for small text (passes contrast on the grey grounds).
-pub const ORANGE_TEXT: Color = color!(0xff6a2e);
-pub const TAN: Color = color!(0xdea584);
-pub const GOLD: Color = color!(0xffd166);
+pub const ACCENT: Color = color!(0xf26a1b);
+/// Accent for small text and thin strokes.
+pub const ACCENT_TEXT: Color = color!(0xff8a4c);
+/// Ink on an accent fill (6.1:1; white on this orange is only ~3:1).
+pub const ON_ACCENT: Color = color!(0x1a0e06);
+/// Upload rates.
+pub const TEAL: Color = color!(0x5cc2b2);
+/// Done, connected.
+pub const GREEN: Color = color!(0x62c08f);
 pub const RED: Color = color!(0xe5484d);
 pub const RED_TEXT: Color = color!(0xff7b7f);
-pub const PAUSED_FILL: Color = color!(0x8a7566);
 
-pub const R_CARD: f32 = 22.0;
-pub const R_INPUT: f32 = 15.0;
+pub const R_XS: f32 = 6.0;
+pub const R_SM: f32 = 10.0;
+pub const R_MD: f32 = 14.0;
+pub const R_LG: f32 = 20.0;
+pub const R_XL: f32 = 24.0;
 pub const R_PILL: f32 = 999.0;
-pub const R_TILE: f32 = 14.0;
 
 pub const INTER: Font = Font { family: Family::Name("Inter"), ..Font::DEFAULT };
 pub const INTER_MEDIUM: Font = Font { family: Family::Name("Inter"), weight: Weight::Medium, ..Font::DEFAULT };
@@ -50,7 +63,7 @@ pub const FONT_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.
 pub fn theme() -> Theme {
     Theme::custom(
         "torust",
-        iced::theme::Palette { background: BG, text: TEXT, primary: ORANGE, success: GOLD, warning: TAN, danger: RED },
+        iced::theme::Palette { background: BG, text: TEXT, primary: ACCENT, success: GREEN, warning: ACCENT_TEXT, danger: RED },
     )
 }
 
@@ -81,111 +94,67 @@ pub fn sidebar(_: &Theme) -> container::Style {
 }
 
 pub fn status_bar(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(SIDE.into()),
-        border: Border { color: LINE_SOFT, width: 0.0, radius: 0.0.into() },
-        ..Default::default()
-    }
+    container::Style { background: Some(BG.into()), ..Default::default() }
 }
 
 /// Settings' save bar, pinned under the scrolling page.
 pub fn save_bar(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(BG.into()),
-        border: Border { color: LINE_SOFT, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    }
+    container::Style { background: Some(BG.into()), ..Default::default() }
 }
 
-/// The picker's loading sweep track.
-pub fn inspector(_: &Theme) -> container::Style {
-    container::Style { background: Some(INSPECTOR.into()), ..Default::default() }
+/// A raised panel beside the list (inspector, search side column).
+pub fn panel(_: &Theme) -> container::Style {
+    container::Style { background: Some(SURFACE.into()), border: border(Color::TRANSPARENT, 0.0, R_LG), ..Default::default() }
 }
 
-pub fn card(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(SURFACE.into()),
-        border: border(LINE_SOFT, 1.0, R_CARD),
-        ..Default::default()
-    }
+/// A list or settings card: one surface step over the black window.
+pub fn card(t: &Theme) -> container::Style {
+    card_r(R_LG)(t)
 }
 
 pub fn card_r(radius: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(SURFACE.into()),
-        border: border(LINE_SOFT, 1.0, radius),
-        ..Default::default()
-    }
+    move |_| container::Style { background: Some(SURFACE.into()), border: border(Color::TRANSPARENT, 0.0, radius), ..Default::default() }
+}
+
+/// A well inside a modal or card: back down to black (file tree, folder, URL).
+pub fn well(radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style { background: Some(BG.into()), border: border(Color::TRANSPARENT, 0.0, radius), ..Default::default() }
 }
 
 pub fn raised_box(radius: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style { background: Some(RAISED.into()), border: border(LINE_SOFT, 1.0, radius), ..Default::default() }
-}
-
-pub fn tile(tint: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(alpha(tint, 0.10).into()),
-        border: border(alpha(tint, 0.18), 1.0, R_TILE),
-        ..Default::default()
-    }
-}
-
-pub fn chip(fg: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(alpha(fg, 0.14).into()),
-        text_color: Some(fg),
-        border: border(Color::TRANSPARENT, 0.0, R_PILL),
-        ..Default::default()
-    }
-}
-
-pub fn outline_chip(fg: Color, bgc: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(bgc.into()),
-        text_color: Some(fg),
-        border: border(alpha(fg, 0.45), 1.0, R_PILL),
-        ..Default::default()
-    }
-}
-
-pub fn pill_box(_: &Theme) -> container::Style {
-    container::Style { background: Some(SIDE.into()), border: border(LINE_SOFT, 1.0, R_PILL), ..Default::default() }
+    move |_| container::Style { background: Some(RAISED.into()), border: border(Color::TRANSPARENT, 0.0, radius), ..Default::default() }
 }
 
 pub fn batch_tray(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(RAISED.into()),
-        border: border(alpha(ORANGE, 0.45), 1.0, R_CARD),
-        shadow: Shadow { color: alpha(Color::BLACK, 0.35), offset: Vector::new(0.0, 6.0), blur_radius: 18.0 },
-        ..Default::default()
-    }
+    container::Style { background: Some(RAISED.into()), border: border(LINE, 1.0, R_LG), ..Default::default() }
 }
 
 pub fn modal(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(RAISED.into()),
-        border: border(LINE, 1.0, 28.0),
-        shadow: Shadow { color: alpha(Color::BLACK, 0.5), offset: Vector::new(0.0, 12.0), blur_radius: 32.0 },
+        background: Some(MODAL.into()),
+        border: border(LINE, 1.0, R_XL),
+        shadow: Shadow { color: alpha(Color::BLACK, 0.45), offset: Vector::new(0.0, 18.0), blur_radius: 48.0 },
         ..Default::default()
     }
 }
 
 pub fn scrim(_: &Theme) -> container::Style {
-    container::Style { background: Some(alpha(Color::BLACK, 0.55).into()), ..Default::default() }
+    container::Style { background: Some(Color::from_rgba8(5, 6, 8, 0.66).into()), ..Default::default() }
 }
 
 pub fn toast(error: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(color!(0x3a3a40).into()),
+        background: Some(RAISED.into()),
         text_color: Some(TEXT),
-        border: border(if error { alpha(RED, 0.6) } else { LINE }, 1.0, R_PILL),
-        shadow: Shadow { color: alpha(Color::BLACK, 0.4), offset: Vector::new(0.0, 8.0), blur_radius: 24.0 },
+        border: border(if error { alpha(RED, 0.5) } else { LINE }, 1.0, R_MD),
+        shadow: Shadow { color: alpha(Color::BLACK, 0.4), offset: Vector::new(0.0, 6.0), blur_radius: 18.0 },
         ..Default::default()
     }
 }
 
+/// Shown over the whole window while a file is dragged over it.
 pub fn drop_overlay(_: &Theme) -> container::Style {
-    container::Style { background: Some(alpha(BG, 0.86).into()), ..Default::default() }
+    container::Style { background: Some(alpha(BG, 0.88).into()), ..Default::default() }
 }
 
 pub fn hairline(_: &Theme) -> container::Style {
@@ -194,15 +163,20 @@ pub fn hairline(_: &Theme) -> container::Style {
 
 /// An empty checkbox outline in a placeholder row.
 pub fn skeleton_box(_: &Theme) -> container::Style {
-    container::Style { border: border(color!(0x3a3a41), 1.5, 6.0), ..Default::default() }
+    container::Style { border: border(color!(0x333333), 1.5, R_XS), ..Default::default() }
 }
 
 pub fn dot(c: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style { background: Some(c.into()), border: border(Color::TRANSPARENT, 0.0, R_PILL), ..Default::default() }
 }
 
+/// A hollow dot (queued).
+pub fn ring(c: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style { border: border(c, 1.5, R_PILL), ..Default::default() }
+}
+
 pub fn kbd(_: &Theme) -> container::Style {
-    container::Style { border: border(LINE, 1.0, 6.0), text_color: Some(TEXT2), ..Default::default() }
+    container::Style { background: Some(BG.into()), border: border(LINE, 1.0, R_XS), text_color: Some(TEXT2), ..Default::default() }
 }
 
 // ---- buttons ------------------------------------------------------------------
@@ -217,26 +191,26 @@ fn btn(bgc: Option<Color>, fg: Color, line: Option<Color>, radius: f32) -> butto
     }
 }
 
-/// Filled orange pill: the one primary action per surface.
+fn hovered(s: button::Status) -> bool {
+    matches!(s, button::Status::Hovered | button::Status::Pressed)
+}
+
+/// The one filled accent button per surface; dark ink on orange.
 pub fn primary(_: &Theme, s: button::Status) -> button::Style {
-    let c = match s {
-        button::Status::Hovered => color!(0xff5f14),
-        button::Status::Pressed => color!(0xd94300),
-        button::Status::Disabled => alpha(ORANGE, 0.35),
-        button::Status::Active => ORANGE,
-    };
-    btn(Some(c), Color::WHITE, None, R_PILL)
+    match s {
+        button::Status::Hovered => btn(Some(color!(0xff7b2e)), ON_ACCENT, None, R_MD),
+        button::Status::Pressed => btn(Some(color!(0xd95a10)), ON_ACCENT, None, R_MD),
+        button::Status::Disabled => btn(Some(RAISED), TEXT3, None, R_MD),
+        button::Status::Active => btn(Some(ACCENT), ON_ACCENT, None, R_MD),
+    }
 }
 
-/// The "Add torrent" header button: a primary pill, tonal hover step, no shadow.
+/// The "Add download" header button.
 pub fn fab(t: &Theme, s: button::Status) -> button::Style {
-    let mut st = primary(t, s);
-    st.border.radius = Radius::from(R_PILL);
-    st.shadow = Shadow::default();
-    st
+    primary(t, s)
 }
 
-/// Tonal grey pill.
+/// Neutral raised button.
 pub fn tonal(_: &Theme, s: button::Status) -> button::Style {
     let c = match s {
         button::Status::Hovered => HOVER,
@@ -244,13 +218,14 @@ pub fn tonal(_: &Theme, s: button::Status) -> button::Style {
         _ => RAISED,
     };
     let fg = if s == button::Status::Disabled { TEXT3 } else { TEXT };
-    btn(Some(c), fg, Some(LINE_SOFT), R_PILL)
+    btn(Some(c), fg, None, R_MD)
 }
 
 pub fn ghost(_: &Theme, s: button::Status) -> button::Style {
-    match s {
-        button::Status::Hovered | button::Status::Pressed => btn(Some(RAISED), TEXT, None, R_PILL),
-        _ => btn(None, TEXT2, None, R_PILL),
+    if hovered(s) {
+        btn(Some(RAISED), TEXT, None, R_MD)
+    } else {
+        btn(None, TEXT2, None, R_MD)
     }
 }
 
@@ -260,178 +235,150 @@ pub fn danger(_: &Theme, s: button::Status) -> button::Style {
         button::Status::Pressed => color!(0xc93b40),
         _ => RED,
     };
-    btn(Some(c), Color::WHITE, None, R_PILL)
+    btn(Some(c), Color::WHITE, None, R_MD)
 }
 
-/// Round icon button; `accent` tints it orange on hover (download).
+/// Round icon button; `accent` warms its hover (the download action).
 pub fn icon_btn(accent: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, s| match (s, accent) {
-        (button::Status::Hovered | button::Status::Pressed, true) => btn(Some(ORANGE), Color::WHITE, None, R_PILL),
-        (button::Status::Hovered | button::Status::Pressed, false) => btn(Some(HOVER), TEXT, Some(LINE), R_PILL),
-        _ => btn(Some(RAISED), TEXT2, Some(LINE_SOFT), R_PILL),
+    move |_, s| match (hovered(s), accent) {
+        (true, true) => btn(Some(alpha(ACCENT, 0.18)), ACCENT_TEXT, None, R_PILL),
+        (true, false) => btn(Some(color!(0x2c2c2c)), TEXT, None, R_PILL),
+        _ => btn(Some(HOVER), TEXT2, None, R_PILL),
     }
 }
 
+/// A sidebar item: the active one is a neutral raised step, no accent.
 pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
         if active {
-            btn(Some(alpha(ORANGE, 0.16)), TEXT, None, R_PILL)
-        } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
-            btn(Some(RAISED), TEXT, None, R_PILL)
+            btn(Some(RAISED), TEXT, None, R_MD)
+        } else if hovered(s) {
+            btn(Some(alpha(RAISED, 0.6)), TEXT, None, R_MD)
         } else {
-            btn(None, TEXT2, None, R_PILL)
+            btn(None, TEXT2, None, R_MD)
         }
     }
 }
 
-/// Segment inside a segmented pill control.
+/// Segment inside a segmented control (the control is a SURFACE box, r 14, pad 4).
 pub fn segment(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
         if active {
-            let mut st = btn(Some(RAISED), TEXT, Some(LINE), R_PILL);
-            st.shadow = Shadow { color: alpha(Color::BLACK, 0.25), offset: Vector::new(0.0, 1.0), blur_radius: 3.0 };
-            st
-        } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
-            btn(Some(alpha(RAISED, 0.6)), TEXT, None, R_PILL)
+            btn(Some(HOVER), TEXT, None, R_SM)
+        } else if hovered(s) {
+            btn(Some(RAISED), TEXT, None, R_SM)
         } else {
-            btn(None, TEXT2, None, R_PILL)
+            btn(None, TEXT2, None, R_SM)
         }
     }
 }
 
-/// A download card. Hover lifts it one tonal step; selection gets an orange edge.
-pub fn card_btn(selected: bool, error: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// The box behind a segmented control: SURFACE on the window, BG inside a panel.
+pub fn segments_box(c: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style { background: Some(c.into()), border: border(Color::TRANSPARENT, 0.0, R_MD), ..Default::default() }
+}
+
+/// A row in a list container. Hover and selection lift it one tonal step;
+/// selection adds a faint neutral edge.
+pub fn row_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
-        let hovered = matches!(s, button::Status::Hovered | button::Status::Pressed);
-        let base = if error { mix(SURFACE, RED, 0.06) } else { SURFACE };
-        let bgc = if selected {
-            mix(SURFACE, RAISED, 0.7)
-        } else if hovered {
-            mix(base, RAISED, 0.8)
-        } else {
-            base
-        };
-        let line = if selected {
-            ORANGE
-        } else if error {
-            alpha(RED, 0.45)
-        } else {
-            LINE_SOFT
-        };
-        let mut st = btn(Some(bgc), TEXT, Some(line), R_CARD);
         if selected {
-            st.border.width = 1.5;
+            btn(Some(RAISED), TEXT, Some(SELECT_LINE), R_MD)
+        } else if hovered(s) {
+            btn(Some(mix(SURFACE, RAISED, 0.6)), TEXT, None, R_MD)
+        } else {
+            btn(None, TEXT, None, R_MD)
         }
-        st
     }
 }
 
-/// A search-result row (flat, tinted when marked or hovered).
+/// A search-result row (flat, a raised step when marked or hovered).
 pub fn row_btn(marked: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
-        let hovered = matches!(s, button::Status::Hovered | button::Status::Pressed);
-        let bgc = match (marked, hovered) {
-            (true, _) => Some(alpha(ORANGE, if hovered { 0.12 } else { 0.08 })),
-            (false, true) => Some(RAISED),
+        let bgc = match (marked, hovered(s)) {
+            (true, _) => Some(RAISED),
+            (false, true) => Some(mix(SURFACE, RAISED, 0.6)),
             _ => None,
         };
-        btn(bgc, TEXT, None, 16.0)
+        btn(bgc, TEXT, None, R_MD)
     }
 }
 
 /// A file / folder row in the picker's tree.
 pub fn tree_row(_: &Theme, s: button::Status) -> button::Style {
-    let hovered = matches!(s, button::Status::Hovered | button::Status::Pressed);
-    btn(hovered.then_some(RAISED), TEXT, None, 10.0)
+    btn(hovered(s).then_some(RAISED), TEXT, None, R_SM)
 }
 
-pub fn chip_btn(fg: Color, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// A filter chip (search sources, recent searches).
+pub fn chip_btn(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
-        let hovered = matches!(s, button::Status::Hovered | button::Status::Pressed);
-        let bgc = if hovered { RAISED } else { SURFACE };
-        let mut st = btn(Some(bgc), fg, Some(LINE_SOFT), R_PILL);
-        if !on {
-            st.background = Some(Background::Color(alpha(SURFACE, 0.4)));
-            st.text_color = TEXT3;
-        }
-        st
+        let bgc = if hovered(s) { HOVER } else if on { RAISED } else { Color::TRANSPARENT };
+        btn(Some(bgc), if on { TEXT } else { TEXT3 }, Some(if on { Color::TRANSPARENT } else { LINE }), R_SM)
     }
+}
+
+/// An offline source chip.
+pub fn chip_err(_: &Theme, s: button::Status) -> button::Style {
+    btn(Some(alpha(RED, if hovered(s) { 0.18 } else { 0.10 })), RED_TEXT, None, R_SM)
 }
 
 pub fn link_btn(_: &Theme, s: button::Status) -> button::Style {
     let fg = if matches!(s, button::Status::Hovered) { TEXT } else { TEXT2 };
-    btn(None, fg, None, 6.0)
+    btn(None, fg, None, R_XS)
 }
 
 // ---- inputs, bars, scrollables ------------------------------------------------------
 
 pub fn input(_: &Theme, s: text_input::Status) -> text_input::Style {
+    let focused = matches!(s, text_input::Status::Focused { .. });
     let line = match s {
-        text_input::Status::Focused { .. } => ORANGE,
-        text_input::Status::Hovered => color!(0x4a4a52),
+        text_input::Status::Focused { .. } => alpha(ACCENT, 0.6),
+        text_input::Status::Hovered => color!(0x333333),
         _ => LINE,
     };
-    let width = if matches!(s, text_input::Status::Focused { .. }) { 2.0 } else { 1.0 };
-    text_input::Style {
-        background: SURFACE.into(),
-        border: border(line, width, R_INPUT),
-        icon: TEXT2,
-        placeholder: TEXT3,
-        value: TEXT,
-        selection: alpha(ORANGE, 0.35),
-    }
-}
-
-/// The big search field: orange focus ring, slightly taller radius.
-pub fn search_input(t: &Theme, s: text_input::Status) -> text_input::Style {
-    let mut st = input(t, s);
-    st.border.radius = Radius::from(18.0);
-    st
-}
-
-/// Inline input sitting inside a tinted tile (magnet field).
-pub fn inset_input(_: &Theme, s: text_input::Status) -> text_input::Style {
-    let line = if matches!(s, text_input::Status::Focused { .. }) { ORANGE } else { LINE };
     text_input::Style {
         background: BG.into(),
-        border: border(line, 1.0, R_PILL),
+        border: border(line, if focused { 1.5 } else { 1.0 }, R_MD),
         icon: TEXT2,
         placeholder: TEXT3,
         value: TEXT,
-        selection: alpha(ORANGE, 0.35),
+        selection: alpha(ACCENT, 0.35),
     }
+}
+
+/// The big search field (same shape as every other input).
+pub fn search_input(t: &Theme, s: text_input::Status) -> text_input::Style {
+    let mut st = input(t, s);
+    st.background = SURFACE.into();
+    st
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fill {
-    Download,
-    Paused,
+    /// The download being looked at: the only accent bar on screen.
+    Accent,
+    /// Other running downloads.
+    Active,
+    /// Paused, queued, and the disk meter.
+    Dim,
     Error,
     Done,
-    Queued,
 }
 
-pub fn fill_background(fill: Fill) -> Background {
+pub fn fill_color(fill: Fill) -> Color {
     match fill {
-        Fill::Download => {
-            // Orange ember fading toward gold at the leading edge.
-            let g = iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
-                .add_stop(0.0, ORANGE)
-                .add_stop(0.75, color!(0xff7a1a))
-                .add_stop(1.0, color!(0xffa64d));
-            Background::Gradient(g.into())
-        }
-        Fill::Paused => PAUSED_FILL.into(),
-        Fill::Error => RED.into(),
-        Fill::Done => GOLD.into(),
-        Fill::Queued => TEXT3.into(),
+        Fill::Accent => ACCENT,
+        Fill::Active => alpha(TEXT2, 0.6),
+        Fill::Dim => alpha(TEXT3, 0.5),
+        Fill::Error => alpha(RED, 0.7),
+        Fill::Done => alpha(GREEN, 0.7),
     }
 }
 
 pub fn bar(fill: Fill) -> impl Fn(&Theme) -> progress_bar::Style {
     move |_| progress_bar::Style {
         background: TRACK.into(),
-        bar: fill_background(fill),
+        bar: fill_color(fill).into(),
         border: border(Color::TRANSPARENT, 0.0, R_PILL),
     }
 }
@@ -442,7 +389,7 @@ pub fn scroll(_: &Theme, s: scrollable::Status) -> scrollable::Style {
         background: None,
         border: border(Color::TRANSPARENT, 0.0, R_PILL),
         scroller: scrollable::Scroller {
-            background: (if hovered { color!(0x55555c) } else { color!(0x3f3f45) }).into(),
+            background: (if hovered { color!(0x3a3a3a) } else { color!(0x262626) }).into(),
             border: border(Color::TRANSPARENT, 0.0, R_PILL),
         },
     };

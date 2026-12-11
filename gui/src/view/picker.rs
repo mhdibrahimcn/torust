@@ -18,14 +18,13 @@ fn tree_height(win_h: f32, extra: f32) -> f32 {
 }
 
 pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
-    let ic = if p.source.has_magnet() { Icon::Magnet } else { Icon::File };
     let name = p.preview().map(|pv| pv.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| p.label.clone());
     let header = row![
-        container(icon(ic, 22.0, ORANGE_TEXT)).padding(12).style(theme::tile(ORANGE)),
-        column![ts("Choose files", 22.0, TEXT), ell(crate::links::display_safe(&name), 13.0, TEXT2, INTER)].spacing(4).width(FILL),
+        dialog_head("Choose files", ell(crate::links::display_safe(&name), 13.0, TEXT3, INTER)),
+        icon_button(Icon::X, Message::PickerCancel, false),
     ]
-    .spacing(14)
-    .align_y(Alignment::Center);
+    .spacing(16)
+    .align_y(Alignment::Start);
 
     let offers_default = p.dir != s.prefs.download_dir && p.dir_check == DirCheck::Ok;
     let existing = p.preview().and_then(|pv| pv.existing.clone()).filter(|e| !matches!(e.as_str(), "failed" | "seeding" | "seed-paused" | "seed-missing" | "completed"));
@@ -42,8 +41,8 @@ pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
     if let Some(st) = existing {
         col = col.push(
             row![
-                icon_w(Icon::Alert, 14.0, GOLD, 2.0),
-                ell(format!("Already in your list ({st}). Its folder and files stay as they are."), 12.5, GOLD, INTER)
+                icon_w(Icon::Alert, 14.0, ACCENT_TEXT, 2.0),
+                ell(format!("Already in your list ({st}). Its folder and files stay as they are."), 13.0, TEXT2, INTER)
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -76,7 +75,7 @@ fn skeleton<'a>() -> El<'a> {
             .align_y(Alignment::Center),
         )
     });
-    container(Column::with_children(rows).spacing(16)).padding([14, 16]).width(FILL).style(theme::card_r(16.0)).into()
+    container(Column::with_children(rows).spacing(16)).padding([14, 16]).width(FILL).style(theme::well(R_MD)).into()
 }
 
 fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
@@ -95,8 +94,8 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
         "Nothing downloads until you confirm."
     };
     let status = row![
-        spinner(p.phase, 22.0, ORANGE),
-        column![t(what, 14.0, TEXT), t(hint, 12.5, if p.slow { TEXT2 } else { TEXT3 })].spacing(4).width(FILL),
+        spinner(p.phase, 22.0, TEXT2),
+        column![t(what, 14.0, TEXT), t(hint, 13.0, if p.slow { TEXT2 } else { TEXT3 })].spacing(4).width(FILL),
     ]
     .spacing(14)
     .align_y(Alignment::Center);
@@ -105,8 +104,8 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
         let can = p.dir_check == DirCheck::Ok && s.engine != EngineState::Demo;
         c = c.push(
             row![
-                pill(Some(Icon::Down), "Add without choosing", can.then_some(Message::PickerAddAll), theme::tonal, TEXT),
-                t("Downloads every file", 12.5, TEXT3)
+                pill_sm(Some(Icon::Down), "Add without choosing", can.then_some(Message::PickerAddAll), theme::tonal, TEXT),
+                t("Downloads every file", 13.0, TEXT3)
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -116,10 +115,10 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
 }
 
 fn failed_body<'a>(p: &'a Picker, e: &'a str) -> El<'a> {
-    let mut actions = row![pill(Some(Icon::Refresh), "Try again", Some(Message::PickerRetry), theme::tonal, TEXT)].spacing(8).align_y(Alignment::Center);
+    let mut actions = row![pill_sm(Some(Icon::Refresh), "Try again", Some(Message::PickerRetry), theme::tonal, TEXT)].spacing(8).align_y(Alignment::Center);
     if p.source.has_magnet() {
         let can = p.dir_check == DirCheck::Ok;
-        actions = actions.push(pill(None, "Add without choosing", can.then_some(Message::PickerAddAll), theme::ghost, TEXT2));
+        actions = actions.push(pill_sm(None, "Add without choosing", can.then_some(Message::PickerAddAll), theme::ghost, TEXT2));
     }
     container(
         column![
@@ -130,7 +129,7 @@ fn failed_body<'a>(p: &'a Picker, e: &'a str) -> El<'a> {
     )
     .padding(18)
     .width(FILL)
-    .style(theme::card_r(16.0))
+    .style(theme::well(R_MD))
     .into()
 }
 
@@ -198,7 +197,7 @@ fn tree_rows<'a>(p: &'a Picker, pv: &'a TorrentPreview, n: &Node, depth: usize, 
                 button(check_tri(state)).padding([6, 4]).style(theme::link_btn).on_press(Message::PickerToggleFolder(d.prefix.clone())),
                 button(
                     row![
-                        icon_w(Icon::Folder, 15.0, TAN, 2.0),
+                        icon_w(Icon::Folder, 15.0, TEXT3, 1.9),
                         ell(d.name.clone(), 13.5, fg, INTER_MEDIUM),
                         one_line(size(d.bytes), 12.5, TEXT2, INTER).width(SIZE_W).align_x(Horizontal::Right),
                     ]
@@ -237,12 +236,12 @@ fn tree_rows<'a>(p: &'a Picker, pv: &'a TorrentPreview, n: &Node, depth: usize, 
 fn tree_body<'a>(p: &'a Picker, pv: &'a TorrentPreview, max_h: f32) -> El<'a> {
     let (n, m) = (p.selected_count(), pv.files.len());
     let summary = format!("{n} of {m} file{} · {}", if m == 1 { "" } else { "s" }, size(p.selected_bytes()));
-    let link = |label: &'static str, msg: Message| button(one_line(label, 13.0, ORANGE_TEXT, INTER_MEDIUM)).padding([4, 6]).style(theme::link_btn).on_press(msg);
+    let link = |label: &'static str, msg: Message| button(one_line(label, 13.0, TEXT2, INTER_MEDIUM)).padding([4, 6]).style(theme::link_btn).on_press(msg);
     let toolbar = row![
         link("Select all", Message::PickerAll(true)),
         link("Select none", Message::PickerAll(false)),
         hfill(),
-        one_line(summary, 12.5, TEXT2, INTER_MEDIUM),
+        one_line(summary, 13.0, TEXT2, INTER_MEDIUM),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -254,11 +253,11 @@ fn tree_body<'a>(p: &'a Picker, pv: &'a TorrentPreview, max_h: f32) -> El<'a> {
     )
     .max_height(max_h)
     .width(FILL)
-    .style(theme::card_r(16.0));
+    .style(theme::well(R_MD));
     let mut c = column![toolbar, list].spacing(8);
     if p.only_files().is_some() {
         // torrents cut data into pieces that can span two files
-        c = c.push(ell("Unticked files are skipped. One next to a ticked file may be partly saved (shared piece).".into(), 12.0, TEXT3, INTER));
+        c = c.push(ell("Unticked files are skipped. One next to a ticked file may be partly saved (shared piece).".into(), 12.5, TEXT3, INTER));
     }
     c.into()
 }
@@ -266,20 +265,20 @@ fn tree_body<'a>(p: &'a Picker, pv: &'a TorrentPreview, max_h: f32) -> El<'a> {
 fn folder_card<'a>(s: &'a State, p: &'a Picker, offers_default: bool) -> El<'a> {
     let free = p.disk.map(|(f, _)| f);
     let status: El<'a> = match &p.dir_check {
-        DirCheck::Err(e) => t(e.clone(), 12.0, RED_TEXT).into(),
-        DirCheck::Checking => ell("Checking the folder…".into(), 12.0, TEXT3, INTER),
+        DirCheck::Err(e) => t(e.clone(), 12.5, RED_TEXT).into(),
+        DirCheck::Checking => ell("Checking the folder…".into(), 12.5, TEXT3, INTER),
         DirCheck::Ok if p.short_of_space() => ell(
             format!("Not enough space: {} selected, {} free", size(p.selected_bytes()), size(free.unwrap_or(0))),
             12.0,
             RED_TEXT,
             INTER_MEDIUM,
         ),
-        DirCheck::Ok => ell(free.map(|f| format!("{} free", size(f))).unwrap_or_else(|| "Free space unknown".into()), 12.0, TEXT3, INTER),
+        DirCheck::Ok => ell(free.map(|f| format!("{} free", size(f))).unwrap_or_else(|| "Free space unknown".into()), 12.5, TEXT3, INTER),
     };
     let mut c = column![row![
-        icon_w(Icon::Folder, 18.0, TAN, 2.0),
-        column![ell(short_dir(&p.dir.to_string_lossy()), 13.5, TEXT, INTER_MEDIUM), status].spacing(3).width(FILL),
-        pill(None, "Change…", Some(Message::PickerChangeDir), theme::tonal, TEXT),
+        icon_w(Icon::Folder, 18.0, TEXT3, 1.9),
+        column![ell(short_dir(&p.dir.to_string_lossy()), 14.0, TEXT, INTER), status].spacing(3).width(FILL),
+        pill_sm(None, "Change…", Some(Message::PickerChangeDir), theme::tonal, TEXT),
     ]
     .spacing(12)
     .align_y(Alignment::Center)]
@@ -296,7 +295,7 @@ fn folder_card<'a>(s: &'a State, p: &'a Picker, offers_default: bool) -> El<'a> 
             .on_press(Message::PickerMakeDefault(!p.make_default)),
         );
     }
-    container(c).padding([12, 16]).width(FILL).style(theme::card_r(16.0)).into()
+    container(c).padding(Padding { top: 10.0, right: 10.0, bottom: 10.0, left: 16.0 }).width(FILL).style(theme::well(R_MD)).into()
 }
 
 fn footer<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
@@ -304,7 +303,7 @@ fn footer<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
     // links opened from outside that wait behind this one
     let more = if p.from_link { s.incoming.len() } else { 0 };
     if more > 0 {
-        r = r.push(t(format!("{more} more waiting"), 12.5, TEXT3));
+        r = r.push(t(format!("{more} more waiting"), 13.0, TEXT3));
     }
     let label = match p.only_files() {
         Some(_) => "Download selected",
@@ -312,12 +311,12 @@ fn footer<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
     };
     let go: El<'a> = if p.dir_check == DirCheck::Checking && p.preview().is_some() {
         // the folder is still being checked: wait for it, show that
-        button(row![spinner(p.phase, 15.0, Color::WHITE), one_line("Checking folder…", 13.5, Color::WHITE, INTER_SEMIBOLD)].spacing(8).align_y(Alignment::Center))
-            .padding([9, 18])
+        button(row![spinner(p.phase, 15.0, ON_ACCENT), one_line("Checking folder…", 14.0, ON_ACCENT, INTER_SEMIBOLD)].spacing(8).align_y(Alignment::Center))
+            .padding([11, 16])
             .style(theme::primary)
             .into()
     } else {
-        pill(Some(Icon::Down), label, p.can_download().then_some(Message::PickerConfirm), theme::primary, Color::WHITE).into()
+        pill(Some(Icon::Down), label, p.can_download().then_some(Message::PickerConfirm), theme::primary, ON_ACCENT).into()
     };
     r.push(hfill()).push(pill(None, "Cancel", Some(Message::PickerCancel), theme::ghost, TEXT2)).push(go).into()
 }

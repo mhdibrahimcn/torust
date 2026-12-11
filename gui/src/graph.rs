@@ -1,11 +1,12 @@
-//! Canvas pieces iced has no widget for: the speed graph with its area fill,
-//! the dashed outline of the drop zone, and a small loading spinner.
+//! Canvas pieces iced has no widget for: the speed graph and a small loading
+//! spinner.
 use crate::theme;
 use iced::mouse;
-use iced::widget::canvas::{self, gradient, path, Frame, Geometry, LineDash, Path, Stroke};
-use iced::{Point, Radians, Rectangle, Renderer, Size, Theme};
+use iced::widget::canvas::{self, path, Frame, Geometry, Path, Stroke};
+use iced::{Point, Radians, Rectangle, Renderer, Theme};
 
-/// Download speed over time: orange line, fading orange area, grid lines.
+/// Download speed over time: a thin accent line over a flat 10% fill and
+/// hairline grid.
 #[derive(Debug, Clone)]
 pub struct SpeedGraph {
     pub samples: Vec<f32>,
@@ -50,53 +51,17 @@ impl<Message> canvas::Program<Message> for SpeedGraph {
                 b.line_to(Point::new(w, h));
                 b.close();
             });
-            let fill = gradient::Linear::new(Point::new(0.0, 0.0), Point::new(0.0, h))
-                .add_stop(0.0, theme::alpha(theme::ORANGE, 0.34))
-                .add_stop(1.0, theme::alpha(theme::ORANGE, 0.0));
-            f.fill(&area, fill);
+            f.fill(&area, theme::alpha(theme::ACCENT, 0.10));
             f.stroke(
                 &line,
-                Stroke::default().with_color(theme::ORANGE_TEXT).with_width(2.0).with_line_join(canvas::LineJoin::Round),
+                Stroke::default().with_color(theme::ACCENT).with_width(1.5).with_line_join(canvas::LineJoin::Round),
             );
-            let last = pt(n - 1, self.samples[n - 1]);
-            f.fill(&Path::circle(last, 4.5), theme::INSPECTOR);
-            f.stroke(&Path::circle(last, 4.5), Stroke::default().with_color(theme::ORANGE_TEXT).with_width(2.0));
         }
         vec![f.into_geometry()]
     }
 }
 
-/// A rounded dashed outline (iced borders are solid only).
-#[derive(Debug, Clone)]
-pub struct Dashed {
-    pub radius: f32,
-    pub color: iced::Color,
-}
-
-impl<Message> canvas::Program<Message> for Dashed {
-    type State = ();
-
-    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let mut f = Frame::new(renderer, bounds.size());
-        let inset = 1.0;
-        let rect = Path::rounded_rectangle(
-            Point::new(inset, inset),
-            Size::new(bounds.width - inset * 2.0, bounds.height - inset * 2.0),
-            self.radius.into(),
-        );
-        f.fill(&rect, theme::alpha(self.color, 0.05));
-        f.stroke(
-            &rect,
-            Stroke {
-                line_dash: LineDash { segments: &[7.0, 6.0], offset: 0 },
-                ..Stroke::default().with_color(theme::alpha(self.color, 0.6)).with_width(1.5)
-            },
-        );
-        vec![f.into_geometry()]
-    }
-}
-
-/// A plain circular spinner: a grey ring with an orange quarter arc,
+/// A plain circular spinner: a faint ring with a quarter arc in `color`,
 /// turned by `phase` (0..1, one full turn).
 #[derive(Debug, Clone)]
 pub struct Spinner {
