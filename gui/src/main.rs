@@ -20,6 +20,10 @@ use state::{EngineState, Message, State};
 use std::time::Duration;
 use torust::engine::Queue;
 
+// Faster than the system allocator for view rebuilds and peer churn.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 struct App {
     state: State,
     queue: Option<Queue>,

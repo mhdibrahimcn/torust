@@ -1,3 +1,7 @@
+// Faster than the system allocator under many-peer churn (macOS above all).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> anyhow::Result<()> {
     // Before any socket: peers are file descriptors.
     torust::util::rlimit::raise_nofile();
