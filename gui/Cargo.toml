@@ -22,6 +22,14 @@ open = "5"
 rfd = "0.18.0"
 url = "2"
 mimalloc = "0.1.52"
+# Desktop shell: open at login, tray / menu bar icon, notifications, keep awake.
+auto-launch = "0.6"
+keepawake = "0.6"
+notify-rust = "4.19"
+# Linux gets the StatusNotifierItem backend (D-Bus, no GTK or appindicator).
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+# Draws the tray icon from assets/logo.svg (iced's svg feature already uses it).
+resvg = { version = "0.45", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
@@ -34,6 +42,10 @@ winresource = "0.1"
 
 [dev-dependencies]
 iced_test = "0.14"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Asks the session bus whether a tray host is running.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

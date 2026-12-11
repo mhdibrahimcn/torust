@@ -56,7 +56,8 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignor
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\torust"; Filename: "{app}\{#Gui}"; IconFilename: "{app}\torust.ico"; Comment: "Torrents and direct downloads"
+; AppUserModelID: notifications (toasts) show as torust and a click opens it.
+Name: "{autoprograms}\torust"; Filename: "{app}\{#Gui}"; IconFilename: "{app}\torust.ico"; Comment: "Torrents and direct downloads"; AppUserModelID: "dev.mhdibrahimcn.torust"
 Name: "{autodesktop}\torust"; Filename: "{app}\{#Gui}"; IconFilename: "{app}\torust.ico"; Tasks: desktopicon
 
 [Registry]

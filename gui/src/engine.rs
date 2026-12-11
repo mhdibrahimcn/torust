@@ -189,11 +189,14 @@ pub fn http_events(h: &HttpHandle) -> impl Stream<Item = Message> + use<> {
             match ev {
                 HttpEvent::Completed { id, .. } => {
                     let it = m.item(id)?;
-                    Some(Notice::Completed { name: http_name(&it) })
+                    let small = it.total.unwrap_or(it.downloaded) < crate::prefs::SMALL_DOWNLOAD;
+                    Some(Notice::Completed { name: http_name(&it), small })
                 }
                 HttpEvent::Failed { id, error } if error != "cancelled" => {
                     let it = m.item(id)?;
-                    Some(Notice::Failed { name: http_name(&it), error: error.clone() })
+                    // an unknown size counts as large
+                    let small = it.total.is_some_and(|t| t < crate::prefs::SMALL_DOWNLOAD);
+                    Some(Notice::Failed { name: http_name(&it), error: error.clone(), small })
                 }
                 _ => None,
             }
@@ -347,11 +350,11 @@ pub fn queue_events(h: &QueueHandle) -> impl Stream<Item = Message> + use<> {
         let notice = |ev: QueueEvent, seen: &mut Vec<String>| match ev {
             QueueEvent::Completed { id, name } => {
                 seen.push(id);
-                Some(Message::Notice(Notice::Completed { name }))
+                Some(Message::Notice(Notice::Completed { name, small: false }))
             }
             QueueEvent::Failed { id, name, error } => {
                 seen.push(id);
-                Some(Message::Notice(Notice::Failed { name, error }))
+                Some(Message::Notice(Notice::Failed { name, error, small: false }))
             }
             QueueEvent::Changed => None,
         };
@@ -903,8 +906,64 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             ack.done();
             Task::none()
         }
-        Effect::Raise => iced::window::latest().and_then(iced::window::gain_focus),
+        Effect::Raise => show_window(),
+        Effect::Notify { title, body } => {
+            if !demo {
+                crate::shell::notify::send(title, body);
+            }
+            Task::none()
+        }
+        Effect::Autostart { on, minimized } => {
+            if demo {
+                return Task::none();
+            }
+            Task::future(async move {
+                let r = tokio::task::spawn_blocking(move || crate::shell::autostart::apply(on, minimized)).await.unwrap_or_else(|e| Err(e.to_string()));
+                Message::AutostartDone(r)
+            })
+        }
     }
+}
+
+/// Show the window (hidden to the tray, or minimized) and focus it.
+pub fn show_window<T: Send + 'static>() -> Task<T> {
+    iced::window::latest().and_then(|id| {
+        Task::batch([iced::window::set_mode(id, iced::window::Mode::Windowed), iced::window::minimize(id, false), iced::window::gain_focus(id)])
+    })
+}
+
+/// Hide the window to the tray.
+pub fn hide_window<T: Send + 'static>() -> Task<T> {
+    iced::window::latest().and_then(|id| iced::window::set_mode(id, iced::window::Mode::Hidden))
+}
+
+/// Whether this desktop has a tray (Linux asks D-Bus, off the UI thread).
+pub fn probe_tray() -> Task<Message> {
+    if !cfg!(target_os = "linux") {
+        return Task::done(Message::TrayHost(true));
+    }
+    Task::future(async {
+        let probe = tokio::task::spawn_blocking(crate::shell::tray::host_available);
+        let ok = matches!(tokio::time::timeout(Duration::from_secs(3), probe).await, Ok(Ok(true)));
+        Message::TrayHost(ok)
+    })
+}
+
+/// Tray menu and icon clicks.
+fn tray_events() -> impl Stream<Item = Message> {
+    iced::stream::channel(16, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
+        use iced::futures::StreamExt;
+        let Some(mut rx) = crate::shell::tray::take_receiver() else { return };
+        while let Some(a) = rx.next().await {
+            if out.send(Message::Tray(a)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+pub fn tray_subscription() -> iced::Subscription<Message> {
+    iced::Subscription::run(tray_events)
 }
 
 fn not_ready(demo: bool, failed: Option<&str>) -> Task<Message> {

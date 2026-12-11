@@ -30,6 +30,45 @@ impl FinishAction {
     }
 }
 
+/// gui.json `desktop`: how the app sits on the desktop. Read with defaults
+/// for missing keys, so older files keep working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Desktop {
+    /// A login entry (LaunchAgent, Run key, XDG autostart) starts torust.
+    pub open_at_login: bool,
+    /// A login start opens to the tray without a window (`--minimized`).
+    pub start_minimized: bool,
+    /// The tray / menu bar icon.
+    pub tray: bool,
+    /// The close button hides the window while the tray icon is shown.
+    pub close_to_tray: bool,
+    /// A system notification when a download finishes or fails, while the
+    /// window is in the background.
+    pub notify: bool,
+    /// Also for direct downloads under `SMALL_DOWNLOAD` bytes.
+    pub notify_small: bool,
+    /// No idle sleep while something downloads (the display may sleep).
+    pub keep_awake: bool,
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Self {
+            open_at_login: false,
+            start_minimized: true,
+            tray: true,
+            close_to_tray: crate::shell::CLOSE_TO_TRAY_DEFAULT,
+            notify: true,
+            notify_small: false,
+            keep_awake: true,
+        }
+    }
+}
+
+/// Direct downloads below this size don't notify unless `notify_small`.
+pub const SMALL_DOWNLOAD: u64 = 10 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
     pub download_dir: PathBuf,
@@ -53,6 +92,8 @@ pub struct Prefs {
     pub transfer: Transfer,
     /// gui.json `onFinish`.
     pub on_finish: FinishAction,
+    /// gui.json `desktop`.
+    pub desktop: Desktop,
 }
 
 impl Default for Prefs {
@@ -69,6 +110,7 @@ impl Default for Prefs {
             http_speed_limit: None,
             transfer: Transfer::default(),
             on_finish: FinishAction::None,
+            desktop: Desktop::default(),
         }
     }
 }
@@ -86,6 +128,8 @@ struct GuiFile {
     recent: Vec<String>,
     #[serde(default, skip_serializing_if = "is_none_action")]
     on_finish: FinishAction,
+    #[serde(default)]
+    desktop: Desktop,
 }
 
 fn is_none_action(a: &FinishAction) -> bool {
@@ -130,6 +174,7 @@ fn from_files(cfg: torust::config::Config, g: GuiFile) -> Prefs {
         seed_time_ms: g.seed_time_ms.filter(|ms| *ms > 0),
         recent: g.recent,
         on_finish: g.on_finish,
+        desktop: g.desktop,
         ..Prefs::default()
     }
 }
@@ -156,6 +201,7 @@ pub fn save(p: &Prefs) -> anyhow::Result<()> {
         seed_time_ms: p.seed_time_ms,
         recent: p.recent.clone(),
         on_finish: p.on_finish,
+        desktop: p.desktop,
     };
     torust::config::write_json_atomic(&gui_file(), &g)
 }
@@ -184,6 +230,7 @@ pub struct Form {
     pub peer_port: String,
     pub upnp: bool,
     pub on_finish: FinishAction,
+    pub desktop: Desktop,
 }
 
 fn rate_text(v: Option<u64>) -> String {
@@ -232,6 +279,7 @@ impl Form {
             peer_port: p.transfer.peer_port.map(|p| p.to_string()).unwrap_or_default(),
             upnp: p.transfer.upnp,
             on_finish: p.on_finish,
+            desktop: p.desktop,
         }
     }
 
@@ -303,6 +351,7 @@ impl Form {
             http_speed_limit,
             transfer,
             on_finish: self.on_finish,
+            desktop: self.desktop,
         })
     }
 }
@@ -419,6 +468,26 @@ mod tests {
         g.sched_days = 0;
         assert!(g.to_prefs(&base).unwrap_err().contains("at least one day"));
         assert_eq!(format_ratio(2.0), "2");
+    }
+
+    #[test]
+    fn desktop_settings_default_and_round_trip() {
+        let d = Desktop::default();
+        assert!(!d.open_at_login && d.start_minimized && d.tray && d.notify && !d.notify_small && d.keep_awake);
+        assert_eq!(d.close_to_tray, !cfg!(target_os = "macos"));
+        // an old gui.json has no `desktop`; a partial one keeps the other defaults
+        let g: GuiFile = serde_json::from_str(r#"{"maxDownloads":2}"#).unwrap();
+        assert_eq!(g.desktop, d);
+        let g: GuiFile = serde_json::from_str(r#"{"desktop":{"openAtLogin":true,"keepAwake":false}}"#).unwrap();
+        assert!(g.desktop.open_at_login && !g.desktop.keep_awake && g.desktop.tray);
+        let base = Prefs::default();
+        let mut f = Form::from_prefs(&base);
+        f.desktop.notify_small = true;
+        let p = f.to_prefs(&base).unwrap();
+        assert!(p.desktop.notify_small);
+        let json = serde_json::to_value(GuiFile { desktop: p.desktop, ..Default::default() }).unwrap();
+        assert_eq!(json["desktop"]["notifySmall"], true);
+        assert_eq!(json["desktop"]["closeToTray"], !cfg!(target_os = "macos"));
     }
 
     #[test]

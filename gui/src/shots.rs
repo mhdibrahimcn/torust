@@ -102,8 +102,22 @@ fn screenshots() {
     // the whole scrolling pages, to check their lower sections
     render_at("tall-integration", &s, &dir, (1200.0, 1500.0));
     s.view = View::Settings;
-    render_at("tall-settings", &s, &dir, (1200.0, 2300.0));
-    render_at("tall-narrow-settings", &s, &dir, (960.0, 2300.0));
+    render_at("tall-settings", &s, &dir, (1200.0, 2700.0));
+    render_at("tall-narrow-settings", &s, &dir, (960.0, 2700.0));
+    // the System section: open at login ticked (its sub-option shows), the
+    // tray found; then a desktop with no tray and no window hiding (Wayland)
+    s.tray_host = Some(true);
+    let mut d = s.form.desktop;
+    d.open_at_login = true;
+    s.update(Message::FormDesktop(d));
+    render_at("system-on", &s, &dir, (1200.0, 1100.0));
+    render_at("narrow-system-on", &s, &dir, (960.0, 1100.0));
+    s.tray_host = Some(false);
+    s.can_hide = false;
+    render_at("system-no-tray", &s, &dir, (1200.0, 1100.0));
+    s.tray_host = None;
+    s.can_hide = true;
+    s.form = crate::prefs::Form::from_prefs(&s.prefs);
     // the alternative-limits schedule open
     s.update(Message::Nav(View::Settings));
     s.update(Message::FormSchedOn(true));
@@ -112,7 +126,7 @@ fn screenshots() {
     s.update(Message::FormSchedFrom("22:00".into()));
     s.update(Message::FormSchedTo("07:00".into()));
     s.update(Message::FormAltDown("500KB".into()));
-    render_at("tall-settings-schedule", &s, &dir, (1200.0, 2400.0));
+    render_at("tall-settings-schedule", &s, &dir, (1200.0, 2800.0));
     s.form = crate::prefs::Form::from_prefs(&s.prefs);
     // the status bar with the alternative limits on
     s.view = View::Downloads;

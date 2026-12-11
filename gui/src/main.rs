@@ -8,6 +8,7 @@ mod links;
 #[cfg(target_os = "macos")]
 mod macos;
 mod prefs;
+mod shell;
 #[cfg(test)]
 mod shots;
 mod state;
@@ -16,6 +17,7 @@ mod view;
 
 use iced::keyboard::{self, key::Named, Key};
 use iced::{event, window, Element, Event, Size, Subscription, Task};
+use shell::tray::{Tray, TrayAction};
 use prefs::FinishAction;
 use state::{EngineState, Message, State};
 use std::time::Duration;
@@ -35,13 +37,22 @@ struct App {
     search: Option<iced::task::Handle>,
     /// The picker's running file-list fetch (aborted when it closes).
     preview: Option<iced::task::Handle>,
+    /// The tray / menu bar icon (main thread only).
+    tray: Option<Tray>,
+    /// Making the icon failed: not tried again this run.
+    tray_failed: bool,
+    awake: Option<shell::awake::Awake>,
 }
 
 impl App {
-    fn boot(demo: bool) -> (Self, Task<Message>) {
+    fn new(state: State) -> Self {
+        Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None, tray: None, tray_failed: false, awake: None }
+    }
+
+    /// `hidden`: a login start opens to the tray without a window.
+    fn boot(demo: bool, hidden: bool) -> (Self, Task<Message>) {
         if demo {
-            let state = demo::state();
-            return (Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None }, Task::none());
+            return (Self::new(demo::state()), Task::none());
         }
         let prefs = prefs::load();
         let sources = torust::sources::registry()
@@ -53,9 +64,18 @@ impl App {
         // Say so now when the saved folder can't take downloads (missing
         // drive, no permission), not later as a failed torrent.
         let writable = engine::run(state::Effect::CheckWritable(prefs.download_dir.clone()), None, None, &prefs, &EngineState::Starting);
-        let state = State::new(prefs, sources, EngineState::Starting);
-        let app = Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None };
-        (app, Task::batch([start, engine::saved_lists(), engine::start_http(), disk, writable]))
+        // Refresh the login entry (the app may have moved since).
+        let login = match prefs.desktop.open_at_login {
+            true => engine::run(state::Effect::Autostart { on: true, minimized: prefs.desktop.start_minimized }, None, None, &prefs, &EngineState::Starting),
+            false => Task::none(),
+        };
+        let mut state = State::new(prefs, sources, EngineState::Starting);
+        state.can_hide = shell::can_hide_window();
+        state.window_hidden = hidden;
+        state.window_focused = !hidden;
+        let mut app = Self::new(state);
+        app.awake = Some(shell::awake::Awake::new());
+        (app, Task::batch([start, engine::saved_lists(), engine::start_http(), disk, writable, login, engine::probe_tray()]))
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
@@ -70,11 +90,51 @@ impl App {
                 self.http_handle = Some(h.clone());
                 self.link_http();
             }
+            Message::CloseRequested if self.state.close_hides() => {
+                self.state.window_hidden = true;
+                return engine::hide_window();
+            }
             Message::CloseRequested => return self.close(None),
+            Message::Tray(TrayAction::Show) => return self.run(state::Effect::Raise),
+            Message::Tray(TrayAction::Quit) => return self.close(None),
             _ => {}
         }
         let effects = self.state.update(msg);
-        Task::batch(effects.into_iter().map(|e| self.run(e)))
+        let task = Task::batch(effects.into_iter().map(|e| self.run(e)));
+        let shell = self.sync_shell();
+        Task::batch([task, shell])
+    }
+
+    /// Tray icon, keep-awake lock: follow the prefs and the downloads. Cheap
+    /// when nothing changed (runs after every update).
+    fn sync_shell(&mut self) -> Task<Message> {
+        if self.state.engine == EngineState::Demo {
+            return Task::none();
+        }
+        let d = self.state.prefs.desktop;
+        if let Some(a) = self.awake.as_mut() {
+            a.set(d.keep_awake && self.state.busy());
+        }
+        let want = d.tray && self.state.tray_host == Some(true);
+        match (&mut self.tray, want) {
+            (Some(t), true) => t.update(&self.state.tray_view()),
+            (Some(_), false) => self.tray = None,
+            (None, true) if !self.tray_failed => match Tray::new(&self.state.tray_view()) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => {
+                    eprintln!("torust: no tray icon: {e}");
+                    self.tray_failed = true;
+                }
+            },
+            _ => {}
+        }
+        self.state.tray_shown = self.tray.is_some();
+        // Hidden with no icon to bring it back (no tray here, or it was
+        // turned off): show the window.
+        if self.state.window_hidden && !self.state.tray_shown && self.state.tray_host.is_some() {
+            return self.run(state::Effect::Raise);
+        }
+        Task::none()
     }
 
     /// The alternative download limit also caps direct downloads.
@@ -136,6 +196,10 @@ impl App {
                 }
                 return Task::none();
             }
+            state::Effect::Raise => {
+                self.state.window_hidden = false;
+                return engine::show_window();
+            }
             state::Effect::Finish(a) => {
                 return match a {
                     FinishAction::None => Task::none(),
@@ -169,6 +233,7 @@ impl App {
         }
         if self.state.engine != EngineState::Demo {
             subs.push(engine::links_subscription());
+            subs.push(engine::tray_subscription());
         }
         if self.state.finish.is_some() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(Message::FinishTick));
@@ -222,11 +287,13 @@ fn main() -> iced::Result {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "torust-gui [--demo] [magnet:… | file.torrent | https://… | torust://add?url=…]\n\n  --demo   show fake data (no network, no downloads)\n  links    open in the running app (or this one), each after an Add download? check"
+            "torust-gui [--demo] [--minimized] [magnet:… | file.torrent | https://… | torust://add?url=…]\n\n  --demo        show fake data (no network, no downloads)\n  --minimized   start in the tray / menu bar without a window (open at login uses it)\n  links         open in the running app (or this one), each after an Add download? check"
         );
         return Ok(());
     }
     let demo = args.iter().any(|a| a == "--demo");
+    // Without a tray icon there would be no way back to a hidden window.
+    let hidden = !demo && args.iter().any(|a| a == shell::MINIMIZED_ARG) && shell::can_hide_window() && prefs::load().desktop.tray;
     if !demo {
         // Finder/Dock launches get 256 descriptors; peers need far more.
         torust::util::rlimit::raise_nofile();
@@ -244,7 +311,7 @@ fn main() -> iced::Result {
         macos::install();
         engine::start_early();
     }
-    iced::application(move || App::boot(demo), App::update, App::view)
+    iced::application(move || App::boot(demo, hidden), App::update, App::view)
         .executor::<engine::Executor>()
         .title(|_: &App| "torust".to_string())
         .subscription(App::subscription)
@@ -260,6 +327,7 @@ fn main() -> iced::Result {
             min_size: Some(Size::new(960.0, 620.0)),
             // Title bar and taskbar (Windows, Linux); macOS uses the bundle's.
             icon: window::icon::from_file_data(include_bytes!("../../packaging/linux/torust.png"), None).ok(),
+            visible: !hidden,
             ..Default::default()
         })
         .run()

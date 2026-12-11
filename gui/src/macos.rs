@@ -4,7 +4,8 @@
 //! winit (under iced) installs no handler for either, so we add ours when the
 //! app is about to finish launching (Apple's advice: earlier, AppKit replaces
 //! them; later, cold-launch events are missed). Each link goes to the link
-//! bus like any other.
+//! bus like any other. A Dock icon click on the running app (kAEReopenApplication)
+//! brings back a window hidden to the menu bar, through the same bus.
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{define_class, msg_send, sel, AllocAnyThread};
@@ -18,6 +19,7 @@ const K_INTERNET_EVENT_CLASS: u32 = fourcc(b"GURL");
 const K_AE_GET_URL: u32 = fourcc(b"GURL");
 const K_CORE_EVENT_CLASS: u32 = fourcc(b"aevt");
 const K_AE_OPEN_DOCUMENTS: u32 = fourcc(b"odoc");
+const K_AE_REOPEN_APPLICATION: u32 = fourcc(b"rapp");
 const KEY_DIRECT_OBJECT: u32 = fourcc(b"----");
 const TYPE_FILE_URL: u32 = fourcc(b"furl");
 
@@ -72,6 +74,12 @@ define_class!(
                 crate::links::post(out);
             }
         }
+
+        /// A Dock click: an empty hand-off shows and focuses the window.
+        #[unsafe(method(handleReopen:withReply:))]
+        fn handle_reopen(&self, _event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
+            crate::links::post(vec![]);
+        }
     }
 );
 
@@ -89,6 +97,7 @@ fn install_handlers() {
     for (class, id, sel) in [
         (K_INTERNET_EVENT_CLASS, K_AE_GET_URL, sel!(handleGetURL:withReply:)),
         (K_CORE_EVENT_CLASS, K_AE_OPEN_DOCUMENTS, sel!(handleOpenDocuments:withReply:)),
+        (K_CORE_EVENT_CLASS, K_AE_REOPEN_APPLICATION, sel!(handleReopen:withReply:)),
     ] {
         // SAFETY: the handler implements the selector with the
         // (event, reply) signature; class and id are FourCharCodes.

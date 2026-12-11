@@ -2,7 +2,8 @@
 //! state and returns `Effect`s that `main.rs` turns into engine calls. That
 //! keeps everything below unit-testable without a running Queue.
 use crate::links::Link;
-use crate::prefs::{FinishAction, Form, Prefs};
+use crate::prefs::{Desktop, FinishAction, Form, Prefs};
+use crate::shell::tray::{TrayAction, TrayView};
 use torust::config::transfer::Transfer;
 use torust::engine::bandwidth::{BandwidthStatus, SpeedLimits};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -194,8 +195,10 @@ pub enum SearchUpdate {
 
 #[derive(Debug, Clone)]
 pub enum Notice {
-    Completed { name: String },
-    Failed { name: String, error: String },
+    /// `small`: a direct download under `prefs::SMALL_DOWNLOAD` (its system
+    /// notification is opt-in).
+    Completed { name: String, small: bool },
+    Failed { name: String, error: String, small: bool },
 }
 
 /// Where a torrent shown in the picker comes from.
@@ -423,9 +426,9 @@ pub fn missed_notices(prev: &[QueueItem], next: &Snapshot, seen: &[String]) -> V
         }
         match next.items.iter().find(|i| i.id == p.id) {
             Some(n) if n.status == DownloadStatus::Failed && p.status != DownloadStatus::Failed => {
-                out.push(Notice::Failed { name: n.name.clone(), error: n.error.clone().unwrap_or_else(|| "Failed".into()) })
+                out.push(Notice::Failed { name: n.name.clone(), error: n.error.clone().unwrap_or_else(|| "Failed".into()), small: false })
             }
-            None if next.history.iter().any(|h| h.id == p.id) => out.push(Notice::Completed { name: p.name.clone() }),
+            None if next.history.iter().any(|h| h.id == p.id) => out.push(Notice::Completed { name: p.name.clone(), small: false }),
             _ => {}
         }
     }
@@ -673,6 +676,8 @@ pub enum Message {
     FormPeerPort(String),
     FormUpnp(bool),
     FormOnFinish(FinishAction),
+    /// Open at login, tray, notifications, keep awake (the whole group).
+    FormDesktop(Desktop),
     PickDir,
     DirPicked(Option<PathBuf>),
     /// The new download folder passed the write check (or why it failed).
@@ -699,6 +704,14 @@ pub enum Message {
     FinishTick(Instant),
     FinishCancel,
     FinishNow,
+    // desktop shell
+    PauseAll,
+    ResumeAll,
+    /// Handled by the app shell (window, quit); the rest map to messages.
+    Tray(TrayAction),
+    /// Whether this desktop has a tray to show an icon in.
+    TrayHost(bool),
+    AutostartDone(Result<(), String>),
     // misc
     Toast(String, bool),
     DismissToast(u64),
@@ -766,8 +779,13 @@ pub enum Effect {
     InstallBrowsers(Vec<Browser>),
     UninstallBrowsers(Vec<Browser>),
     RegisterHandlers,
-    /// Bring the window to the front (a link was opened from outside).
+    /// Bring the window to the front (a link was opened from outside), and
+    /// show it if it was hidden to the tray.
     Raise,
+    /// A system notification (the window is in the background).
+    Notify { title: String, body: String },
+    /// Write or remove the login entry.
+    Autostart { on: bool, minimized: bool },
 }
 
 impl Effect {
@@ -820,6 +838,15 @@ pub struct State {
     /// False while the window is unfocused (minimized or behind others):
     /// no eased frames then, bars show the real progress.
     pub window_focused: bool,
+    /// Hidden to the tray (closed with "close to tray", or a login start).
+    pub window_hidden: bool,
+    /// The tray / menu bar icon is up (set by the app shell).
+    pub tray_shown: bool,
+    /// This desktop has a tray (None until checked; Linux needs a
+    /// StatusNotifierItem host).
+    pub tray_host: Option<bool>,
+    /// The window can be hidden and shown again (not on Wayland).
+    pub can_hide: bool,
 
     pub query: String,
     pub searched: Option<String>,
@@ -906,6 +933,10 @@ impl State {
             magnet_input: String::new(),
             file_hover: false,
             window_focused: true,
+            window_hidden: false,
+            tray_shown: false,
+            tray_host: None,
+            can_hide: true,
             query: String::new(),
             searched: None,
             generation: 0,
@@ -1167,6 +1198,54 @@ impl State {
             let old = std::mem::replace(&mut self.engine_transfer, self.prefs.transfer.clone());
             out.push(Effect::ApplyTransfer { old: Box::new(old), new: Box::new(self.prefs.transfer.clone()) });
         }
+    }
+
+    /// A system notification for a finished / failed download, only while the
+    /// window is in the background (the in-app toast covers the rest).
+    fn notify(&self, title: &str, body: String, small: bool, out: &mut Vec<Effect>) {
+        let d = &self.prefs.desktop;
+        let background = self.window_hidden || !self.window_focused;
+        if self.engine != EngineState::Demo && d.notify && (!small || d.notify_small) && background {
+            out.push(Effect::Notify { title: title.to_string(), body });
+        }
+    }
+
+    /// The close button hides the window instead of quitting.
+    pub fn close_hides(&self) -> bool {
+        self.prefs.desktop.close_to_tray && self.tray_shown && self.can_hide
+    }
+
+    /// Torrents and direct downloads that Pause all would stop.
+    fn pausable(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Downloading | DownloadStatus::Queued))
+            .map(|i| i.id.clone())
+            .chain(self.http.iter().filter(|h| matches!(h.status, HttpStatus::Running | HttpStatus::Queued)).map(|h| h.id.clone()))
+            .collect()
+    }
+
+    fn resumable(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| i.status == DownloadStatus::Paused)
+            .map(|i| i.id.clone())
+            .chain(self.http.iter().filter(|h| h.status == HttpStatus::Paused).map(|h| h.id.clone()))
+            .collect()
+    }
+
+    /// What the tray icon shows: the status bar's totals and which menu
+    /// items apply.
+    pub fn tray_view(&self) -> TrayView {
+        let (down, up) = (crate::view::rate(self.total_down()), crate::view::rate(self.total_up()));
+        let tooltip = match self.engine {
+            EngineState::Failed(_) => "torust: engine offline".to_string(),
+            _ => format!("torust\n↓ {down}  ↑ {up}"),
+        };
+        let pausable = self.items.iter().any(|i| matches!(i.status, DownloadStatus::Downloading | DownloadStatus::Queued))
+            || self.http.iter().any(|h| matches!(h.status, HttpStatus::Running | HttpStatus::Queued));
+        let resumable = self.items.iter().any(|i| i.status == DownloadStatus::Paused) || self.http.iter().any(|h| h.status == HttpStatus::Paused);
+        TrayView { tooltip, can_pause: pausable, can_resume: resumable, alt: self.bw.alt_active }
     }
 
     /// A torrent or direct download is transferring or waiting for a slot.
@@ -1454,6 +1533,10 @@ impl State {
             self.form.download_dir = new_dir.to_string_lossy().into_owned();
             out.push(Effect::ApplyDir(new_dir));
         }
+        let (a, b) = (&old.desktop, &p.desktop);
+        if a.open_at_login != b.open_at_login || (b.open_at_login && a.start_minimized != b.start_minimized) {
+            out.push(Effect::Autostart { on: b.open_at_login, minimized: b.start_minimized });
+        }
         let note = if old.max_downloads != p.max_downloads {
             "Settings saved. Max downloads applies after a restart"
         } else {
@@ -1614,8 +1697,14 @@ impl State {
                     self.apply_snapshot(Snapshot { net: self.net.clone(), ..*s });
                 }
             }
-            Message::Notice(Notice::Completed { name }) => out.push(self.toast(format!("Finished: {name}"), false)),
-            Message::Notice(Notice::Failed { name, error }) => out.push(self.toast(format!("{name}: {error}"), true)),
+            Message::Notice(Notice::Completed { name, small }) => {
+                self.notify("Download finished", name.clone(), small, &mut out);
+                out.push(self.toast(format!("Finished: {name}"), false));
+            }
+            Message::Notice(Notice::Failed { name, error, small }) => {
+                self.notify("Download failed", format!("{name}: {error}"), small, &mut out);
+                out.push(self.toast(format!("{name}: {error}"), true));
+            }
 
             Message::Filter(f) => self.filter = f,
             Message::Select(id) => {
@@ -2112,6 +2201,7 @@ impl State {
             Message::FormPeerPort(s) => self.form.peer_port = s,
             Message::FormUpnp(on) => self.form.upnp = on,
             Message::FormOnFinish(a) => self.form.on_finish = a,
+            Message::FormDesktop(d) => self.form.desktop = d,
             Message::PickDir => out.push(Effect::PickDir),
             // Browse… applies the folder at once (after a write check).
             Message::DirPicked(Some(p)) => {
@@ -2258,6 +2348,35 @@ impl State {
                 }
             }
             Message::FinishCancel => self.finish = None,
+            Message::PauseAll => {
+                for id in self.pausable() {
+                    out.extend(self.update_msg(Message::Pause(id)));
+                }
+            }
+            Message::ResumeAll => {
+                for id in self.resumable() {
+                    out.extend(self.update_msg(Message::Resume(id)));
+                }
+            }
+            Message::Tray(a) => match a {
+                TrayAction::PauseAll => out.extend(self.update_msg(Message::PauseAll)),
+                TrayAction::ResumeAll => out.extend(self.update_msg(Message::ResumeAll)),
+                TrayAction::AltSpeed => out.extend(self.update_msg(Message::ToggleAltSpeed)),
+                // the app shell shows the window and quits
+                TrayAction::Show | TrayAction::Quit => {}
+            },
+            Message::TrayHost(ok) => self.tray_host = Some(ok),
+            Message::AutostartDone(Ok(())) => {}
+            Message::AutostartDone(Err(e)) => {
+                // Say so, and show the box unticked (the entry isn't there).
+                let was_on = self.prefs.desktop.open_at_login;
+                if was_on {
+                    self.prefs.desktop.open_at_login = false;
+                    self.form.desktop.open_at_login = false;
+                    out.push(Effect::SavePrefs(self.prefs.clone()));
+                }
+                out.push(self.toast(format!("Open at login: {e}"), true));
+            }
             Message::FinishNow => {
                 if let Some(f) = self.finish.take() {
                     out.push(Effect::Finish(f.action));
@@ -2846,7 +2965,7 @@ mod tests {
         };
         let n = missed_notices(&prev, &next, &[]);
         assert_eq!(n.len(), 2);
-        assert!(matches!(&n[0], Notice::Completed { name } if name == "a.iso"));
+        assert!(matches!(&n[0], Notice::Completed { name, .. } if name == "a.iso"));
         assert!(matches!(&n[1], Notice::Failed { error, .. } if error == "disk full"));
         // already announced from a received event
         assert_eq!(missed_notices(&prev, &next, &["a".into(), "b".into()]).len(), 0);
@@ -3417,4 +3536,94 @@ mod tests {
         assert!(s.update(Message::Recheck("nope".into())).is_empty());
     }
 
+
+    #[test]
+    fn notifications_only_in_the_background_and_small_ones_opt_in() {
+        let mut s = st();
+        let notes = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Notify { .. })).count();
+        let done = |small| Message::Notice(Notice::Completed { name: "a.iso".into(), small });
+        // in front: the toast is enough
+        assert_eq!(notes(&s.update(done(false))), 0);
+        s.update(Message::WindowFocus(false));
+        let fx = s.update(done(false));
+        assert!(fx.contains(&Effect::Notify { title: "Download finished".into(), body: "a.iso".into() }), "{fx:?}");
+        // a direct download under 10 MB: only when asked for
+        assert_eq!(notes(&s.update(done(true))), 0);
+        s.prefs.desktop.notify_small = true;
+        assert_eq!(notes(&s.update(done(true))), 1);
+        let fx = s.update(Message::Notice(Notice::Failed { name: "b".into(), error: "disk full".into(), small: false }));
+        assert!(fx.contains(&Effect::Notify { title: "Download failed".into(), body: "b: disk full".into() }));
+        // hidden to the tray counts as background even if focus says otherwise
+        s.update(Message::WindowFocus(true));
+        s.window_hidden = true;
+        assert_eq!(notes(&s.update(done(false))), 1);
+        s.prefs.desktop.notify = false;
+        assert_eq!(notes(&s.update(done(false))), 0);
+    }
+
+    #[test]
+    fn tray_pause_resume_all_and_alt_speed() {
+        let mut s = st();
+        s.http_ready = true;
+        s.update(snap(
+            vec![item("a", DownloadStatus::Downloading, 0.5, 100), item("b", DownloadStatus::Queued, 0.0, 0), item("c", DownloadStatus::Paused, 0.2, 0)],
+            Instant::now(),
+        ));
+        s.update(Message::HttpItems(vec![hitem("h", HttpStatus::Running, 50, 1), hitem("p", HttpStatus::Paused, 0, 2)], Instant::now()));
+        let v = s.tray_view();
+        assert!(v.can_pause && v.can_resume && !v.alt);
+        assert!(v.tooltip.starts_with("torust\n↓ "), "{}", v.tooltip);
+        let fx = s.update(Message::Tray(TrayAction::PauseAll));
+        for e in [Effect::Pause("a".into()), Effect::Pause("b".into()), Effect::Http(HttpOp::Pause("h".into()))] {
+            assert!(fx.contains(&e), "{e:?} in {fx:?}");
+        }
+        assert!(!s.tray_view().can_pause, "everything shows paused at once");
+        let fx = s.update(Message::Tray(TrayAction::ResumeAll));
+        for id in ["a", "b", "c"] {
+            assert!(fx.contains(&Effect::Resume(id.into())), "{id}");
+        }
+        assert!(fx.contains(&Effect::Http(HttpOp::Resume("p".into()))));
+        let fx = s.update(Message::Tray(TrayAction::AltSpeed));
+        assert!(fx.contains(&Effect::SetAltSpeed(true)));
+        assert!(s.tray_view().alt);
+        // the shell handles these two
+        assert!(s.update(Message::Tray(TrayAction::Show)).is_empty());
+        assert!(s.update(Message::Tray(TrayAction::Quit)).is_empty());
+    }
+
+    #[test]
+    fn close_hides_only_with_a_tray_icon_that_can_bring_it_back() {
+        let mut s = st();
+        s.prefs.desktop.close_to_tray = true;
+        assert!(!s.close_hides(), "no icon yet");
+        s.tray_shown = true;
+        assert!(s.close_hides());
+        s.can_hide = false;
+        assert!(!s.close_hides(), "Wayland");
+        s.can_hide = true;
+        s.prefs.desktop.close_to_tray = false;
+        assert!(!s.close_hides());
+    }
+
+    #[test]
+    fn open_at_login_writes_the_entry_on_save_and_unticks_on_failure() {
+        let mut s = st();
+        let mut d = s.form.desktop;
+        d.open_at_login = true;
+        s.update(Message::FormDesktop(d));
+        assert!(s.settings_dirty());
+        let fx = s.update(Message::SaveSettings);
+        assert!(fx.contains(&Effect::Autostart { on: true, minimized: true }), "{fx:?}");
+        assert!(s.prefs.desktop.open_at_login);
+        // other changes don't touch the entry
+        s.update(Message::FormMax("4".into()));
+        assert!(!s.update(Message::SaveSettings).iter().any(|e| matches!(e, Effect::Autostart { .. })));
+        // start in the window instead: written again
+        d.start_minimized = false;
+        s.update(Message::FormDesktop(d));
+        assert!(s.update(Message::SaveSettings).contains(&Effect::Autostart { on: true, minimized: false }));
+        let fx = s.update(Message::AutostartDone(Err("permission denied".into())));
+        assert!(!s.prefs.desktop.open_at_login && !s.form.desktop.open_at_login);
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(p) if !p.desktop.open_at_login)));
+    }
 }

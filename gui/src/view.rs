@@ -1686,6 +1686,96 @@ fn history_view(s: &State) -> El<'_> {
 
 // ---- settings ---------------------------------------------------------------------------------
 
+/// Open at login, the tray / menu bar icon, notifications, keeping awake.
+/// A choice this desktop can't honour is dimmed and says why.
+fn system_settings(s: &State) -> El<'_> {
+    use crate::prefs::Desktop;
+    use crate::shell::TRAY_NAME;
+    let d = s.form.desktop;
+    let flip = |g: fn(&mut Desktop)| {
+        let mut x = d;
+        g(&mut x);
+        Message::FormDesktop(x)
+    };
+    // a checkbox with a note under it; `msg` None = not available here
+    let opt = |on: bool, label: String, note: Option<String>, msg: Option<Message>, indent: bool| -> El<'static> {
+        let live = msg.is_some();
+        let line = row![check_box(on && live), t(label, 13.5, if live { TEXT } else { TEXT3 })].spacing(10).align_y(Alignment::Center);
+        let mut b = button(line).padding([6, 4]).style(theme::link_btn);
+        if let Some(m) = msg {
+            b = b.on_press(m);
+        }
+        let mut c = column![b].spacing(2);
+        if let Some(n) = note {
+            c = c.push(container(t(n, 12.5, TEXT3)).padding(Padding { left: 32.0, ..Padding::ZERO }));
+        }
+        container(c).padding(Padding { left: if indent { 28.0 } else { 0.0 }, ..Padding::ZERO }).into()
+    };
+    let no_tray = s.tray_host == Some(false);
+    let tray_label = if cfg!(target_os = "macos") { "Show torust in the menu bar".to_string() } else { "Show torust in the system tray".to_string() };
+    let tray_note = no_tray.then(|| "This desktop has no tray. On GNOME, the AppIndicator extension adds one.".to_string());
+    let hide_ok = d.tray && !no_tray && s.can_hide;
+    let why_not_hide = || {
+        if !s.can_hide {
+            Some("Wayland can't hide a window, so this is off here.".to_string())
+        } else if !d.tray || no_tray {
+            Some(format!("Needs the {TRAY_NAME} icon."))
+        } else {
+            None
+        }
+    };
+    let mut c = column![opt(
+        d.open_at_login,
+        "Open torust when you log in".into(),
+        None,
+        Some(flip(|x| x.open_at_login = !x.open_at_login)),
+        false
+    )]
+    .spacing(6);
+    if d.open_at_login {
+        c = c.push(opt(
+            d.start_minimized,
+            format!("Start in the {TRAY_NAME}, without a window"),
+            why_not_hide(),
+            hide_ok.then(|| flip(|x| x.start_minimized = !x.start_minimized)),
+            true,
+        ));
+    }
+    c = c
+        .push(opt(d.tray, tray_label, tray_note, (!no_tray).then(|| flip(|x| x.tray = !x.tray)), false))
+        .push(opt(
+            d.close_to_tray,
+            format!("Closing the window keeps torust running in the {TRAY_NAME}"),
+            why_not_hide().or_else(|| Some(format!("Downloads go on. Quit from the {TRAY_NAME} icon."))),
+            hide_ok.then(|| flip(|x| x.close_to_tray = !x.close_to_tray)),
+            false,
+        ))
+        .push(opt(
+            d.notify,
+            "Notify when a download finishes or fails".into(),
+            Some("Only while torust is in the background. Click one to open torust.".into()),
+            Some(flip(|x| x.notify = !x.notify)),
+            false,
+        ));
+    if d.notify {
+        c = c.push(opt(
+            d.notify_small,
+            "Also for direct downloads under 10 MB".into(),
+            None,
+            Some(flip(|x| x.notify_small = !x.notify_small)),
+            true,
+        ));
+    }
+    c.push(opt(
+        d.keep_awake,
+        "Keep the computer awake while downloading".into(),
+        Some("The display can still sleep. Seeding alone doesn't keep it awake.".into()),
+        Some(flip(|x| x.keep_awake = !x.keep_awake)),
+        false,
+    ))
+    .into()
+}
+
 /// Settings and Integration cards fill the main column up to this width (the
 /// whole column at the smallest window; capped only on wide ones).
 const PAGE_MAX: f32 = 880.0;
@@ -1815,6 +1905,7 @@ fn settings_view(s: &State) -> El<'_> {
         check(f.upnp, "Forward the port on the router with UPnP (not while bound to a VPN interface)", Message::FormUpnp(!f.upnp)),
     ]
     .spacing(14);
+    let system = system_settings(s);
     let finish = field(
         "Then",
         "Quit, Sleep and Shut down wait 30 seconds first, so you can cancel.",
@@ -1835,6 +1926,7 @@ fn settings_view(s: &State) -> El<'_> {
     let mut col = column![
         header("Settings", t("Saved to torust's config folder", 14.0, TEXT2).into(), None),
         section("Downloads", None, downloads.into()),
+        section("System", None, system),
         section("Speed", None, speed.into()),
         section("Seeding", None, seeding.into()),
         section("Direct downloads", None, integration::http_settings(s, field)),
