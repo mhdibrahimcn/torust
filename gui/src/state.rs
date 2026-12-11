@@ -858,7 +858,8 @@ impl State {
         let live: HashSet<&str> = s.items.iter().map(|i| i.id.as_str()).chain(self.http.iter().map(|h| h.id.as_str())).collect();
         self.shown.retain(|k, _| live.contains(k.as_str()));
         self.samples.retain(|k, _| live.contains(k.as_str()));
-        let easing = self.view == View::Downloads;
+        // Unfocused windows draw no eased frames, so keep `shown` current too.
+        let easing = self.view == View::Downloads && self.window_focused;
         for it in &s.items {
             let v = self.shown.entry(it.id.clone()).or_insert(it.progress as f32);
             if !easing {
@@ -1573,6 +1574,8 @@ mod tests {
         assert_eq!(s.shown_progress(&s.items[0].clone()), 0.8, "bars follow the real value while unfocused");
         s.update(Message::WindowFocus(true));
         assert!(s.window_focused);
+        assert_eq!(s.shown["a"], 0.8, "refocus does not replay a stale ease");
+        assert!(!s.animating());
     }
 
     #[test]
