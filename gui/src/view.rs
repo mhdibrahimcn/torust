@@ -1323,7 +1323,14 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     let trackers = torust::sources::magnet::parse_input(&it.magnet).map(|m| m.trackers).unwrap_or_default();
     let tabs = segments(
         vec![
-            (InspTab::Files, "Files".to_string(), it.files.map(|n| n as usize), s.tab == InspTab::Files),
+            (
+                InspTab::Files,
+                "Files".to_string(),
+                // the read list counts every file, skipped ones too, so the
+                // tab agrees with the "N files · M skipped" line under it
+                s.files.as_ref().filter(|f| f.id == it.id).and_then(|f| f.list.as_ref()).map(|l| l.total).or(it.files.map(|n| n as usize)),
+                s.tab == InspTab::Files,
+            ),
             (InspTab::Peers, "Peers".to_string(), Some(it.peers as usize), s.tab == InspTab::Peers),
             (InspTab::Trackers, "Trackers".to_string(), Some(trackers.len()), s.tab == InspTab::Trackers),
             (InspTab::Speed, "Speed".to_string(), None, s.tab == InspTab::Speed),
