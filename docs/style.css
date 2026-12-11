@@ -35,6 +35,7 @@ kbd { border: 1px solid var(--tline); border-bottom-width: 2px; border-radius: 4
 .src-line { margin-top: var(--s-3); font-size: var(--t-small); color: var(--p-muted); }
 .src-line code { color: var(--p-ink); background: none; padding: 0; overflow-wrap: anywhere; }
 .install .btn-copy { flex: none; }
+.install + .install--win { margin-top: var(--s-2); }
 .hero-copy > .install { margin-top: var(--s-6); }
 .hero-copy > .src-line { margin-top: var(--s-2); }
 

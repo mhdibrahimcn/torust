@@ -52,7 +52,21 @@ torust
 
 The script downloads the latest release binary for your OS and CPU, checks its SHA-256, and installs it to `~/.local/bin` (no sudo). Set `TORUST_INSTALL_DIR` to change that, or `TORUST_VERSION` to pin a release.
 
-Windows: run `torust-setup-*-x64.exe` from [Releases](https://github.com/mhdibrahimcn/torust/releases) (desktop app plus `torust` on your PATH, no admin needed), or unzip `torust-x86_64-pc-windows-msvc.zip` and put `torust.exe` on your PATH yourself.
+Windows, in PowerShell (run it again to update):
+
+```powershell
+irm https://mhdibrahimcn.github.io/torust/install.ps1 | iex
+```
+
+From cmd: `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://mhdibrahimcn.github.io/torust/install.ps1 | iex"`. It installs the desktop app and `torust` on your PATH for your user (no admin), the same as `torust-setup-*-x64.exe` from [Releases](https://github.com/mhdibrahimcn/torust/releases), after checking its SHA-256. `TORUST_CLI=1` installs only `torust.exe`; `TORUST_VERSION` pins a release.
+
+Or with [Scoop](https://scoop.sh) (portable, no installer):
+
+```powershell
+scoop bucket add torust https://github.com/mhdibrahimcn/torust
+scoop install torust/torust
+scoop update torust   # later, to update
+```
 
 From source (needs [Rust](https://rustup.rs)):
 

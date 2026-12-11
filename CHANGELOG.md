@@ -5,6 +5,8 @@
 ### New
 
 - **Download progress on the app icon** (desktop app): one bar for every unfinished torrent and direct download. On macOS the Dock icon fills with color from the bottom, a badge counts the downloads running, and the icon bounces once when everything has finished. On Windows the taskbar button shows the bar: yellow when everything left is paused, red when nothing downloads and a download failed. On Linux docks that read the Unity launcher API (Ubuntu dock, KDE, Plank) show the bar and the count.
+- **Install and update on Windows with one line**: `irm https://mhdibrahimcn.github.io/torust/install.ps1 | iex` in PowerShell (or the `powershell -Command` form from cmd) installs the desktop app and `torust` on your PATH, per user, no admin, after checking the SHA-256. Run it again to update; `TORUST_CLI=1` installs only `torust.exe`.
+- **Scoop**: `scoop bucket add torust https://github.com/mhdibrahimcn/torust`, then `scoop install torust/torust`. The release workflow updates the manifest with each release, so `scoop update torust` gets new versions.
 
 ## 0.4.0 (2026-12-11)
 
