@@ -128,6 +128,18 @@ async fn cap_queues_and_invalid_input() {
     assert_eq!(st(&b), Some(DownloadStatus::Downloading));
     q.resume(&a).await;
     assert_eq!(st(&a), Some(DownloadStatus::Queued));
+    // Peer hints a preview left for an attach that never ran (queued).
+    let hint: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let hints = |id: &str| q.inner.st.lock().seen_peers.contains_key(id);
+    q.inner.st.lock().seen_peers.insert(a.clone(), vec![hint]);
+    q.cancel(&a).await;
+    assert!(!q.has(&a) && !hints(&a), "cancel drops the hints");
+    assert_eq!(q.add(add(&a), dl.clone()).await, AddOutcome::Added);
+    assert_eq!(st(&a), Some(DownloadStatus::Queued));
+    q.inner.st.lock().seen_peers.insert(a.clone(), vec![hint]);
+    assert!(q.remove(&a, false).await);
+    assert!(!hints(&a), "remove drops the hints");
+    assert_eq!(q.add(add(&a), dl.clone()).await, AddOutcome::Added);
     q.cancel(&b).await;
     assert!(!q.has(&b));
     assert!(q.remove(&a, false).await);

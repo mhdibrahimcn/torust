@@ -930,6 +930,7 @@ impl Inner {
         let mut events = Vec::new();
         let mut playlists = Vec::new();
         let mut releases = Vec::new();
+        let mut prunes = Vec::new();
         {
             let mut guard = self.st.lock();
             let s = &mut *guard;
@@ -988,6 +989,10 @@ impl Inner {
                 let started = match started {
                     Some(None) => {
                         s.seed_started.insert(id.clone(), Some(now));
+                        // librqbit recreated the unpicked files while checking
+                        if let Some(sel) = s.selections.get(id.as_str()) {
+                            prunes.push((PathBuf::from(&sd.dir), self.dirs.torrent_meta(id), sel.clone()));
+                        }
                         Some(now)
                     }
                     Some(Some(t)) => Some(t),
@@ -1031,6 +1036,9 @@ impl Inner {
                 dirty = true;
             }
             for id in completed {
+                if let (Some(it), Some(sel)) = (s.items.get(&id), s.selections.get(&id)) {
+                    prunes.push((PathBuf::from(&it.dir), self.dirs.torrent_meta(&id), sel.clone()));
+                }
                 if let Some((ev, pl)) = self.complete(s, &id) {
                     events.push(ev);
                     if let Some(p) = pl {
@@ -1045,6 +1053,15 @@ impl Inner {
         }
         for (id, h) in releases {
             self.spawn_release(id, h, false);
+        }
+        for (dir, meta_file, sel) in prunes {
+            tokio::task::spawn_blocking(move || {
+                let Some(info) = std::fs::read(&meta_file).ok().and_then(|b| meta::parse_torrent(&b)) else { return };
+                let n = meta::prune_unselected(&dir, &info, Some(&sel));
+                if n > 0 {
+                    tracing::debug!("deleted {n} empty unpicked file(s) of {}", info.info_hash);
+                }
+            });
         }
         for (dir, files) in playlists {
             tokio::task::spawn_blocking(move || playlist::write_playlists(&dir, &files));
@@ -1697,6 +1714,8 @@ impl Queue {
             let h = s.take_handle(id);
             s.items.remove(id);
             s.files.remove(id);
+            // peer hints a preview left for an attach that never ran
+            s.seen_peers.remove(id);
             i.promote(&mut s);
             h
         };
@@ -1723,6 +1742,7 @@ impl Queue {
             s.history.retain(|x| x.id != id);
             s.files.remove(id);
             s.no_playlist.remove(id);
+            s.seen_peers.remove(id);
             if had_item {
                 i.promote(&mut s);
             }

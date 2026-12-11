@@ -106,6 +106,33 @@ pub fn selected_count(info: &TorrentInfo, sel: Option<&[usize]>) -> usize {
     info.entries.iter().filter(|e| picked(sel, e.index)).count()
 }
 
+/// librqbit creates every file of a torrent, picked or not. Once the picked
+/// files are done, delete the unpicked ones that stayed empty (and folders
+/// left empty by that) under `dir`, the download folder. Files holding data
+/// (a piece shared with a picked file) stay. Returns how many were deleted.
+pub fn prune_unselected(dir: &Path, info: &TorrentInfo, sel: Option<&[usize]>) -> usize {
+    let mut n = 0;
+    for (e, rel) in info.entries.iter().zip(&info.files) {
+        if picked(sel, e.index) || !rel.split('/').all(is_safe_component) {
+            continue;
+        }
+        let path = dir.join(rel);
+        let empty = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0);
+        if !empty || std::fs::remove_file(&path).is_err() {
+            continue;
+        }
+        n += 1;
+        let mut d = path.parent();
+        while let Some(p) = d.filter(|p| *p != dir && p.starts_with(dir)) {
+            if std::fs::remove_dir(p).is_err() {
+                break;
+            }
+            d = p.parent();
+        }
+    }
+    n
+}
+
 /// The folder a multi-file torrent is written into: its own name when that is
 /// a single safe path component, the info hash otherwise.
 pub fn folder_name(name: Option<&str>, id: &str) -> String {
@@ -228,5 +255,36 @@ mod tests {
         assert_eq!(selected_bytes(&info, None), 60);
         assert_eq!(selected_paths(&info, Some(&[2])), vec!["T/b".to_string()]);
         assert_eq!(selected_count(&info, Some(&[2, 3])), 2);
+    }
+
+    #[test]
+    fn unpicked_empty_files_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("torust-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = |index, path: &str| FileEntry { index, path: path.into(), size: 10 };
+        let info = TorrentInfo {
+            info_hash: "a".repeat(40),
+            name: Some("T".into()),
+            private: false,
+            total_bytes: 50,
+            multi_file: true,
+            files: vec!["T/a".into(), "T/b".into(), "T/x/c".into(), "T/y/d".into(), "T/../e".into()],
+            entries: vec![e(0, "a"), e(1, "b"), e(2, "x/c"), e(3, "y/d"), e(4, "../e")],
+            trackers: vec![],
+        };
+        std::fs::create_dir_all(dir.join("T/x")).unwrap();
+        std::fs::create_dir_all(dir.join("T/y")).unwrap();
+        std::fs::write(dir.join("T/a"), b"picked").unwrap();
+        std::fs::write(dir.join("T/b"), b"").unwrap(); // unpicked, empty
+        std::fs::write(dir.join("T/x/c"), b"").unwrap(); // unpicked, empty, alone in x
+        std::fs::write(dir.join("T/y/d"), b"edge").unwrap(); // unpicked, shares a piece
+        std::fs::write(dir.join("e"), b"").unwrap(); // outside the torrent folder
+        // every file picked: nothing to do
+        assert_eq!(prune_unselected(&dir, &info, None), 0);
+        assert_eq!(prune_unselected(&dir, &info, Some(&[0])), 2);
+        assert!(dir.join("T/a").exists() && dir.join("T/y/d").exists() && dir.join("e").exists());
+        assert!(!dir.join("T/b").exists() && !dir.join("T/x").exists(), "empty folder left by it goes too");
+        assert!(dir.join("T").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
