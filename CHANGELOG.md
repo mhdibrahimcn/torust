@@ -5,11 +5,12 @@
 ### New
 
 - **Desktop app** (`torust-gui`, macOS / Windows / Linux): search, downloads, seeding and history in a window, with live speed graphs, batch download from search results, and web-link downloads in the same list as torrents. An Integration page installs the browser extension's native host per browser and can make torust the default app for `magnet:` links, `.torrent` files and `torust://` links. Links opened from outside always ask "Add download?" first; a second launch hands its links to the running app.
-- **Android app**: the same Rust engine (through UniFFI) behind a Jetpack Compose interface. Search, batch download, swipe to pause or remove, seeding, history, a progress notification, Wi-Fi-only and low-battery pausing, Export to Downloads, and magnet / `.torrent` links open torust. Per-ABI APKs plus a universal one.
+- **Android app**: the same Rust engine (through UniFFI) behind a Jetpack Compose interface. Search, batch download, swipe to pause or remove, seeding, history, a progress notification, Wi-Fi-only and low-battery pausing, Export to Downloads, and magnet / `.torrent` links open torust. Direct web-link downloads too (paste a link or share one from the browser): segmented, resumable, with a size and free-space check before starting. Per-ABI APKs plus a universal one.
 - **Direct downloads** (`torust get <url>`): segmented, resumable HTTP/HTTPS downloads over up to 32 connections, with saved progress, ETag / Last-Modified checks and SHA-256 verification.
   - Zero-RTT start: the first ranged requests go out alongside the probe and are kept only when the server confirms the same file.
   - Slow connections are reconnected once they have had time to ramp up; the last piece is split by time to finish; 503 / 429 on extra connections hands the piece back instead of failing.
   - `--bond auto` (or `--bond en0,en7`, `"httpBond": true`) spreads connections over several network links at once.
+  - Servers that cap connections or requests per second (429 / 503, like the Hetzner speed-test mirrors) no longer drop a download to one connection with pauses between pieces: the count grows back once refusals stop, a refusal right after a piece ends is retried shortly, and refused ranges are merged so each accepted request covers as much as possible (about 2× faster on such a server).
 - **Browser extension** (Chrome, Edge, Brave, Chromium, Firefox): sends downloads and magnet links to torust with the site's referrer and cookies (exact host only), through `torust browser install`.
 
 ### Changed

@@ -39,7 +39,7 @@ Download the `.dmg` (macOS, Apple Silicon + Intel), `.zip` (Windows) or `.AppIma
 
 ## Android app
 
-The same Rust engine runs on Android (arm64, armv7, x86_64) behind a Jetpack Compose interface: search every source, download several results at once, swipe to pause or remove, seeding and history, a progress notification, Wi-Fi-only and low-battery pausing, and "Export to Downloads". Tapping a magnet link or a `.torrent` file opens torust. Get `torust-android-*.apk` from [Releases](https://github.com/mhdibrahimcn/torust/releases) and sideload it (Android 8 and newer). Direct web-link downloads are not in the Android app yet.
+The same Rust engine runs on Android (arm64, armv7, x86_64) behind a Jetpack Compose interface: search every source, download several results at once, swipe to pause or remove, seeding and history, a progress notification, Wi-Fi-only and low-battery pausing, and "Export to Downloads". Tapping a magnet link or a `.torrent` file opens torust. Get `torust-android-*.apk` from [Releases](https://github.com/mhdibrahimcn/torust/releases) and sideload it (Android 8 and newer). Paste a web link, or share one to torust from the browser, and it downloads over up to 32 connections with pause, resume and Export, in the same list as torrents.
 
 ## Install
 
