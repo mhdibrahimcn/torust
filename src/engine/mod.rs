@@ -255,6 +255,16 @@ impl State {
             .filter(|i| self.last_active.get(&i.id).is_none_or(|t| now.saturating_duration_since(*t) < SLOT_GRACE))
             .count()
     }
+    /// Without a session no download can move: restart every download's
+    /// stall clock so none loses its slot (and the queue is not promoted past
+    /// `max_downloads`) while offline.
+    fn hold_slots(&mut self, now: Instant) {
+        let ids: Vec<String> =
+            self.items.values().filter(|i| i.status == DownloadStatus::Downloading).map(|i| i.id.clone()).collect();
+        for id in ids {
+            self.last_active.insert(id, now);
+        }
+    }
     /// Configured extra trackers, then the defaults when enabled (no dupes).
     fn extra_trackers(&self) -> Vec<String> {
         let mut out = self.trackers.clone();
@@ -1039,6 +1049,9 @@ impl Inner {
         let snap: Vec<(String, Arc<ManagedTorrent>)> =
             self.st.lock().handles.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let stats: Vec<(String, TorrentStats)> = snap.into_iter().map(|(id, h)| (id, h.stats())).collect();
+        // Offline (bound interface down) or between session rebuilds nothing
+        // can move: the stall clock must not run then (see `hold_slots`).
+        let has_session = self.session().is_some();
         let now = Instant::now();
         let mut any = false;
         let mut dirty = false;
@@ -1075,7 +1088,9 @@ impl Inner {
                     }
                     it.speed = down;
                     it.peers = peers;
-                    if down >= SLOW_RATE {
+                    // Hashing existing data, or waiting for one of librqbit's
+                    // init permits, is not stalling: it keeps the slot.
+                    if down >= SLOW_RATE || matches!(st.state, TorrentStatsState::Initializing { .. }) {
                         s.last_active.insert(id.clone(), now);
                     }
                     it.eta = (down > 0 && total > st.progress_bytes).then(|| (total - st.progress_bytes) / down);
@@ -1164,6 +1179,9 @@ impl Inner {
                     }
                     dirty = true;
                 }
+            }
+            if !has_session {
+                s.hold_slots(now);
             }
             // Also when nothing changed: a slot holder may have gone slow.
             if self.promote(s) {

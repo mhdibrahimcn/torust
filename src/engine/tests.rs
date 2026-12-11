@@ -679,6 +679,35 @@ async fn tick_promotes_past_a_stalled_download() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Offline (no session) nothing can move: the stall clock stops, so going
+/// offline for minutes does not promote the whole queue past max_downloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_downloads_keep_their_slot() {
+    let root = tmp("slots-off");
+    let q = Queue::start_with(
+        QueueOptions { max_downloads: 1, ..Default::default() },
+        StartConfig { dirs: Some(StateDirs::under(&root)), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    let (held, next) = ("f".repeat(40), "0".repeat(40));
+    let long_ago = Instant::now() - SLOT_GRACE - Duration::from_secs(1);
+    {
+        let mut s = q.inner.st.lock();
+        s.items.insert(held.clone(), bare_item(&held, DownloadStatus::Downloading, 1));
+        s.items.insert(next.clone(), bare_item(&next, DownloadStatus::Queued, 2));
+        s.last_active.insert(held.clone(), long_ago);
+    }
+    let sess = q.inner.session.lock().take();
+    q.inner.tick(1).await;
+    q.inner.tick(2).await;
+    assert_eq!(q.items().iter().find(|i| i.id == next).unwrap().status, DownloadStatus::Queued, "promoted while offline");
+    assert!(q.inner.st.lock().last_active[&held] > long_ago, "the stall clock ran while offline");
+    *q.inner.session.lock() = sess;
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn default_trackers_are_opt_out_and_follow_user_ones() {
     let mut s = State { trackers: vec!["udp://mine.example:1/announce".into(), DEFAULT_TRACKERS[0].into()], ..Default::default() };
