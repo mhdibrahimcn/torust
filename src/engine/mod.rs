@@ -32,9 +32,9 @@ use anyhow::Context;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, DhtSessionConfig, ListenerMode,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStats,
-    TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStats, TorrentStatsState,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -106,6 +106,23 @@ pub const DEFAULT_TRACKERS: &[&str] = &[
 /// TORUST_MAX_DOWNLOADS (0 / bad = unlimited).
 pub fn max_downloads_from_env() -> usize {
     std::env::var("TORUST_MAX_DOWNLOADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0)
+}
+
+/// DHT routers: librqbit's two plus the classic ones, so a first start (or
+/// one after a long time offline) fills the routing table sooner.
+const DHT_BOOTSTRAP: &[&str] = &[
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+];
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_REQUEST_WINDOW: usize = 500;
+
+/// Blocking permits for librqbit: max(16, 2 x cores).
+fn blocking_permits() -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    (2 * cores).max(16)
 }
 
 /// librqbit knobs. Defaults are tuned for throughput.
@@ -1238,14 +1255,39 @@ impl Inner {
         self.spawn_attach(s, id);
     }
 
+    /// The session on the configured peer port, or else on this install's
+    /// saved port (picked at random on first use) so restarts keep incoming
+    /// peers and port forwards. A saved port that cannot be bound is replaced.
     async fn build_session(&self) -> anyhow::Result<Arc<Session>> {
         let n = self.net.lock().clone();
+        if n.opts.peer_port.is_some() {
+            return self.build_session_on(&n, n.opts.peer_port).await;
+        }
+        let file = self.dirs.listen_port_file();
+        let port = persist::load_listen_port(&file).unwrap_or_else(|| {
+            let p = persist::random_listen_port();
+            persist::save_listen_port(&file, p);
+            p
+        });
+        match self.build_session_on(&n, Some(port)).await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let next = persist::random_listen_port();
+                tracing::info!("peer port {port} unavailable ({e:#}); moving to {next}");
+                let s = self.build_session_on(&n, Some(next)).await?;
+                persist::save_listen_port(&file, next);
+                Ok(s)
+            }
+        }
+    }
+
+    async fn build_session_on(&self, n: &NetState, peer_port: Option<u16>) -> anyhow::Result<Arc<Session>> {
         let t = &self.tuning;
         let bound_ip = n.bound.as_ref().map(|b| IpAddr::V4(b.address));
         let mut so = SessionOptions::default();
-        let dht_port = n.opts.dht_port.filter(|p| !(t.utp && Some(*p) == n.opts.peer_port));
+        let dht_port = n.opts.dht_port.filter(|p| !(t.utp && Some(*p) == peer_port));
         so.dht = t.dht.then(|| DhtSessionConfig {
-            bootstrap_addrs: None,
+            bootstrap_addrs: Some(DHT_BOOTSTRAP.iter().map(|s| s.to_string()).collect()),
             port: dht_port,
             persistence: Some(DhtPersistenceConfig {
                 dump_interval: None,
@@ -1260,12 +1302,26 @@ impl Inner {
         so.ipv4_only = bound_ip.is_some();
         so.listen = Some(ListenerOptions {
             mode: if t.utp { ListenerMode::TcpAndUtp } else { ListenerMode::TcpOnly },
-            listen_addr: SocketAddr::new(bound_ip.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), n.opts.peer_port.unwrap_or(0)),
+            listen_addr: SocketAddr::new(bound_ip.unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), peer_port.unwrap_or(0)),
             enable_upnp_port_forwarding: t.upnp && bound_ip.is_none(),
             ipv4_only: bound_ip.is_some(),
             ..Default::default()
         });
         so.peer_limit = Some(t.peer_limit);
+        so.connect = Some(ConnectionOptions {
+            peer_opts: Some(PeerConnectionOptions {
+                // librqbit waits 10 s; swarms are full of dead addresses.
+                connect_timeout: Some(PEER_CONNECT_TIMEOUT),
+                // librqbit keeps 128 requests in flight (capped by the peer's
+                // reqq): too few for fast seeds far away (window / RTT).
+                max_request_window: Some(PEER_REQUEST_WINDOW),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        // librqbit's pool for disk writes, hashing and rechecks (default 8,
+        // shared by every torrent).
+        so.runtime_worker_threads = Some(blocking_permits());
         so.concurrent_init_limit = Some(3);
         so.disable_local_service_discovery = !t.lsd;
         so.cancellation_token = Some(self.cancel.child_token());

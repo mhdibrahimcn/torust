@@ -584,6 +584,31 @@ async fn tracker_edit_readds_without_full_recheck() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listen_port_is_kept_across_restarts() {
+    let root = tmp("port");
+    let dirs = StateDirs::under(&root);
+    let start = || {
+        Queue::start_with(QueueOptions::default(), StartConfig { dirs: Some(dirs.clone()), tuning: quiet() })
+    };
+    let q = start().await.unwrap();
+    let p = q.network_status().listen_port.unwrap();
+    assert!((persist::LISTEN_PORT_MIN..=persist::LISTEN_PORT_MAX).contains(&p), "{p}");
+    assert_eq!(persist::load_listen_port(&dirs.listen_port_file()), Some(p));
+    q.shutdown().await;
+    let q = start().await.unwrap();
+    assert_eq!(q.network_status().listen_port, Some(p));
+    // Someone else took it: a new port is picked and saved.
+    q.shutdown().await;
+    let _hold = std::net::TcpListener::bind(("::", p)).or_else(|_| std::net::TcpListener::bind(("0.0.0.0", p))).unwrap();
+    let q = start().await.unwrap();
+    let p2 = q.network_status().listen_port.unwrap();
+    assert_ne!(p2, p);
+    assert_eq!(persist::load_listen_port(&dirs.listen_port_file()), Some(p2));
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn bare_item(id: &str, status: DownloadStatus, added_at: i64) -> QueueItem {
     QueueItem {
         id: id.into(),

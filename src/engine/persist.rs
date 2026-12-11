@@ -50,6 +50,11 @@ impl StateDirs {
         self.queue_file.with_file_name("selections.json")
     }
 
+    /// The peer port this install listens on when none is configured.
+    pub fn listen_port_file(&self) -> PathBuf {
+        self.session_dir.join("listen-port")
+    }
+
     pub fn torrent_meta(&self, id: &str) -> PathBuf {
         self.torrents_dir.join(format!("{id}.torrent"))
     }
@@ -161,6 +166,32 @@ pub fn export_torrent_meta(dirs: &StateDirs, id: &str, name: &str, dir: &Path) -
     let target = dir.join(torrent_export_name(name, id));
     std::fs::copy(&src, &target).ok()?;
     Some(target)
+}
+
+// --- listen port ----------------------------------------------------------------
+
+pub const LISTEN_PORT_MIN: u16 = 10_000;
+pub const LISTEN_PORT_MAX: u16 = 65_000;
+
+pub fn load_listen_port(file: &Path) -> Option<u16> {
+    let t = std::fs::read_to_string(file).ok()?;
+    t.trim().parse::<u16>().ok().filter(|p| (LISTEN_PORT_MIN..=LISTEN_PORT_MAX).contains(p))
+}
+
+pub fn save_listen_port(file: &Path, port: u16) {
+    if let Some(d) = file.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(file, port.to_string());
+}
+
+/// A port in LISTEN_PORT_MIN..=LISTEN_PORT_MAX (std's random hash keys).
+pub fn random_listen_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let span = (LISTEN_PORT_MAX - LISTEN_PORT_MIN) as u64 + 1;
+    LISTEN_PORT_MIN + (h.finish() % span) as u16
 }
 
 // --- boot guard ---------------------------------------------------------------
@@ -277,6 +308,24 @@ mod tests {
         save_torrent_meta(&dirs, "abc", b"d4:infod");
         let out = export_torrent_meta(&dirs, "abc", "My: File?", &root.join("exp")).unwrap();
         assert!(out.ends_with("My File.torrent"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn listen_port_saved_and_validated() {
+        let root = tmp("port");
+        let f = StateDirs::under(&root).listen_port_file();
+        assert_eq!(load_listen_port(&f), None);
+        for _ in 0..200 {
+            let p = random_listen_port();
+            assert!((LISTEN_PORT_MIN..=LISTEN_PORT_MAX).contains(&p));
+        }
+        save_listen_port(&f, 51_234);
+        assert_eq!(load_listen_port(&f), Some(51_234));
+        std::fs::write(&f, "80").unwrap();
+        assert_eq!(load_listen_port(&f), None, "out of range is ignored");
+        std::fs::write(&f, "junk").unwrap();
+        assert_eq!(load_listen_port(&f), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
