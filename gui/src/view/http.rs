@@ -50,17 +50,21 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
                 Some(e) => clip(e, 40),
                 None => "Failed".into(),
             };
-            meta_line(Some((msg, RED_TEXT)), format!("{} · {src}", done_text(it)), TEXT3)
+            meta_line(Some((msg, RED_TEXT)), vec![done_text(it), src], TEXT3)
         }
         HttpStatus::Queued => {
-            meta_line(None, format!("{} · starts when a slot frees up · {src}", it.total.map(size).unwrap_or_else(|| "Size unknown".into())), TEXT3)
+            meta_line(None, vec![it.total.map(size).unwrap_or_else(|| "Size unknown".into()), "starts when a slot frees up".into(), src], TEXT3)
         }
         HttpStatus::Paused => {
-            let resume = if it.resumable || it.downloaded == 0 { String::new() } else { " · starts over (no resume)".into() };
-            meta_line(pct.clone().map(|p| (p, TEXT2)), format!("{}{resume} · {src}", done_text(it)), TEXT3)
+            let mut segs = vec![done_text(it)];
+            if !(it.resumable || it.downloaded == 0) {
+                segs.push("starts over (no resume)".into());
+            }
+            segs.push(src);
+            meta_line(pct.clone().map(|p| (p, TEXT2)), segs, TEXT3)
         }
-        HttpStatus::Completed => meta_line(None, format!("{} · {src}", size(it.total.unwrap_or(it.downloaded))), TEXT3),
-        HttpStatus::Running => meta_line(pct.clone().map(|p| (p, TEXT2)), format!("{} · {} · {src}", done_text(it), connections(it.connections)), TEXT3),
+        HttpStatus::Completed => meta_line(None, vec![size(it.total.unwrap_or(it.downloaded)), src], TEXT3),
+        HttpStatus::Running => meta_line(pct.clone().map(|p| (p, TEXT2)), vec![done_text(it), connections(it.connections), src], TEXT3),
     };
 
     let right: El<'a> = match it.status {
@@ -68,26 +72,32 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         HttpStatus::Queued => state_word("Queued", TEXT2, Mark::Ring),
         HttpStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
         HttpStatus::Completed => state_word("Done", GREEN, Mark::Dot),
+        // a failed row keeps its fixes in view, hovered or not
         HttpStatus::Failed => row![
             state_word("Failed", RED_TEXT, Mark::Dot),
-            pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)
+            pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT),
+            icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center)
         .into(),
     };
 
-    let show = selected || s.hovered.as_deref() == Some(&it.id) || failed;
-    let mut acts: Vec<El<'a>> = Vec::new();
-    match it.status {
-        HttpStatus::Running | HttpStatus::Queued => acts.push(icon_button(Icon::Pause, Message::Pause(it.id.clone()), false)),
-        HttpStatus::Paused => acts.push(icon_button(Icon::Play, Message::Resume(it.id.clone()), false)),
-        HttpStatus::Completed => acts.push(icon_button(Icon::Folder, Message::OpenFolder(it.dir.to_string_lossy().into_owned()), false)),
-        HttpStatus::Failed => {}
-    }
-    acts.push(icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false));
+    let trail = if failed {
+        right
+    } else {
+        let mut acts: Vec<El<'a>> = Vec::new();
+        match it.status {
+            HttpStatus::Running | HttpStatus::Queued => acts.push(icon_button(Icon::Pause, Message::Pause(it.id.clone()), false)),
+            HttpStatus::Paused => acts.push(icon_button(Icon::Play, Message::Resume(it.id.clone()), false)),
+            HttpStatus::Completed => acts.push(icon_button(Icon::Folder, Message::OpenFolder(it.dir.to_string_lossy().into_owned()), false)),
+            HttpStatus::Failed => {}
+        }
+        acts.push(icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false));
+        trailing(s.hovered.as_deref() == Some(&it.id), right, acts, TRAIL_DL)
+    };
     let progress = (it.status != HttpStatus::Completed).then(|| (frac.unwrap_or(0.0) as f32, status_fill(st, selected)));
-    list_row(&it.id, selected, Icon::Link, http_name(it), meta, right, row_actions(show, acts), progress)
+    list_row(&it.id, selected, Icon::Link, http_name(it), meta, trail, progress)
 }
 
 pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
@@ -101,22 +111,26 @@ pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
     }
 
     let dir = it.dir.to_string_lossy().into_owned();
-    let mut buttons = Row::new().spacing(8);
+    // Pause, Open folder and two round icons fit the panel on one row
+    let mut buttons = Row::new().spacing(6);
     match it.status {
         HttpStatus::Running | HttpStatus::Queued => {
             buttons = buttons.push(pill_sm(Some(Icon::Pause), "Pause", Some(Message::Pause(it.id.clone())), theme::tonal, TEXT));
-            buttons = buttons.push(pill_sm(Some(Icon::X), "Cancel", Some(Message::Cancel(it.id.clone())), theme::tonal, TEXT));
         }
         HttpStatus::Paused => {
             buttons = buttons.push(pill_sm(Some(Icon::Play), "Resume", Some(Message::Resume(it.id.clone())), theme::tonal, TEXT));
-            buttons = buttons.push(pill_sm(Some(Icon::X), "Cancel", Some(Message::Cancel(it.id.clone())), theme::tonal, TEXT));
         }
         HttpStatus::Failed => buttons = buttons.push(pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)),
         HttpStatus::Completed => {}
     }
     buttons = buttons
         .push(pill_sm(Some(Icon::Folder), "Open folder", Some(Message::OpenFolder(dir.clone())), theme::tonal, TEXT))
-        .push(icon_button_sized(Icon::Copy, Message::CopyLink(it.url().to_string()), false, 34.0));
+        .push(icon_button_sized(Icon::Copy, Message::CopyLink(it.url().to_string()), false, 30.0));
+    // Cancel is an icon like Copy (one row of actions, as in the torrent inspector)
+    if matches!(it.status, HttpStatus::Running | HttpStatus::Queued | HttpStatus::Paused) {
+        let tip = container(t("Cancel download", 12.5, TEXT)).padding([6, 10]).style(theme::raised_box(R_SM));
+        buttons = buttons.push(iced::widget::tooltip(icon_button_sized(Icon::X, Message::Cancel(it.id.clone()), false, 30.0), tip, iced::widget::tooltip::Position::Bottom));
+    }
 
     let url = it.url().split('?').next().unwrap_or("").to_string();
     let body = column![

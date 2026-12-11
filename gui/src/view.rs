@@ -302,16 +302,35 @@ fn segmented_sized<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)
 
 /// A segmented control on a `ground` (BG inside a SURFACE panel).
 fn segmented_on<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg: impl Fn(T) -> Message + 'a, compact: bool, ground: Color) -> El<'a> {
-    let (pad, fs) = if compact { ([6, 10], 12.5) } else { ([7, 12], 13.5) };
+    segments(items, msg, compact, ground, false)
+}
+
+/// `fill`: the segments share the control's whole width (each by the length
+/// of its label, centred, with a slimmer side padding), so a control in a
+/// narrow panel always fits inside its track.
+fn segments<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg: impl Fn(T) -> Message + 'a, compact: bool, ground: Color, fill: bool) -> El<'a> {
+    let (pad, fs) = match (compact, fill) {
+        (_, true) => ([6, 4], 12.5),
+        (true, false) => ([6, 10], 12.5),
+        (false, false) => ([7, 12], 13.5),
+    };
     let mut r = Row::new().spacing(2);
     for (v, label, count, on) in items {
+        // the share of the width: the label, its count, and room to breathe
+        let chars = label.chars().count() + count.map(|c| c.to_string().len() + 1).unwrap_or(0) + 4;
         let mut inner = Row::new().spacing(6).align_y(Alignment::Center).push(one_line(label, fs, if on { TEXT } else { TEXT2 }, INTER_MEDIUM));
         if let Some(c) = count {
             inner = inner.push(one_line(c.to_string(), fs - 1.0, TEXT3, INTER_MEDIUM));
         }
-        r = r.push(button(inner).padding(pad).style(theme::segment(on)).on_press(msg(v)));
+        let b = if fill {
+            button(container(inner).center_x(FILL)).width(Length::FillPortion(chars as u16))
+        } else {
+            button(inner)
+        };
+        r = r.push(b.padding(pad).style(theme::segment(on)).on_press(msg(v)));
     }
-    container(r).padding(4).style(theme::segments_box(ground)).into()
+    let c = container(r).padding(4).style(theme::segments_box(ground));
+    if fill { c.width(FILL).into() } else { c.into() }
 }
 
 fn empty_state<'a>(ic: Icon, title: &'a str, body: &'a str, action: Option<El<'a>>) -> El<'a> {
@@ -381,7 +400,7 @@ fn modal<'a>(dialog: El<'a>, cancel: Message) -> El<'a> {
     .into()
 }
 
-/// While a file is dragged over the window: a solid scrim and one line.
+/// While a file is dragged over the window: a solid black scrim and one line.
 fn drop_overlay<'a>() -> El<'a> {
     container(center(
         row![icon_w(Icon::Down, 20.0, TEXT2, 2.0), ts("Drop to add. You pick the files and the folder first.", 17.0, TEXT)]
@@ -435,8 +454,8 @@ fn add_dialog(s: &State) -> El<'_> {
                 pill_sm(Some(Icon::Folder), "Browse .torrent…", Some(Message::BrowseTorrent), theme::tonal, TEXT),
                 pill_sm(Some(Icon::Copy), "Paste", Some(Message::PasteShortcut), theme::tonal, TEXT),
                 hfill(),
-                pill(None, "Cancel", Some(Message::CloseAdd), theme::ghost, TEXT2),
-                pill(Some(Icon::Down), "Add", can_add.then_some(Message::SubmitMagnet), theme::primary, ON_ACCENT),
+                pill_sm(None, "Cancel", Some(Message::CloseAdd), theme::ghost, TEXT2),
+                pill_sm(Some(Icon::Down), "Add", can_add.then_some(Message::SubmitMagnet), theme::primary, ON_ACCENT),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -470,16 +489,7 @@ fn check_tri<'a>(v: Tri) -> El<'a> {
         Tri::Partial => container(space()).width(8).height(2).style(theme::dot(BG)).into(),
         Tri::Off => space().into(),
     };
-    container(center(inner)).width(18).height(18).style(move |_| container::Style {
-        background: on.then_some(TEXT.into()),
-        border: iced::Border { color: if on { TEXT } else { color_hex(0x4a4a4a) }, width: 1.5, radius: R_XS.into() },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn color_hex(v: u32) -> Color {
-    Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    container(center(inner)).width(18).height(18).style(theme::checkbox(on)).into()
 }
 
 fn confirm_dialog(c: &Confirm) -> El<'_> {
@@ -737,17 +747,40 @@ fn status_fill(st: DownloadStatus, selected: bool) -> BarFill {
     }
 }
 
-/// "64%" in TEXT2 then the rest of the meta line in TEXT3, cut to fit.
-fn meta_line<'a>(lead: Option<(String, Color)>, rest: String, rest_c: Color) -> El<'a> {
-    let mut r = Row::new().align_y(Alignment::Center);
-    let rest = match lead {
-        Some((l, c)) => {
-            r = r.push(one_line(l, 13.0, c, INTER_MEDIUM));
-            format!(" · {rest}")
+/// "64%" in TEXT2 then the rest of the meta line in TEXT3, joined by " · ".
+/// When the line is too wide, whole segments drop from the end (source,
+/// then peers) instead of cutting one mid-word; only a first segment that
+/// can't fit alone ends in "…".
+fn meta_line<'a>(lead: Option<(String, Color)>, segs: Vec<String>, rest_c: Color) -> El<'a> {
+    const FS: f32 = 13.0;
+    container(responsive(move |avail| {
+        // Inter's average advance, leaning wide (see `ell`)
+        let budget = (avail.width / (FS * 0.55)).floor() as usize;
+        let mut r = Row::new().align_y(Alignment::Center);
+        let mut used = 0;
+        if let Some((l, c)) = &lead {
+            used = l.chars().count() + 1;
+            r = r.push(one_line(l.clone(), FS, *c, INTER_MEDIUM));
         }
-        None => rest,
-    };
-    fit(r.push(ell(rest, 13.0, rest_c, INTER)))
+        let mut rest = String::new();
+        for (i, seg) in segs.iter().enumerate() {
+            let piece = if lead.is_some() || i > 0 { format!(" · {seg}") } else { seg.clone() };
+            let n = piece.chars().count();
+            if used + n > budget {
+                if i == 0 {
+                    rest = clip(&piece, budget.saturating_sub(used).max(4));
+                }
+                break;
+            }
+            used += n;
+            rest.push_str(&piece);
+        }
+        El::from(r.push(one_line(rest, FS, rest_c, INTER)))
+    }))
+    .width(FILL)
+    .height((FS * 1.35).ceil())
+    .clip(true)
+    .into()
 }
 
 /// The right-hand block of a running row: "18.0 MB/s" over "2m 1s left".
@@ -765,24 +798,13 @@ fn speed_block<'a>(speed: u64, eta: String, up: bool) -> El<'a> {
     c.into()
 }
 
-/// One download row: kind glyph, name over meta, rate or state, hover
-/// actions, and a thin bar along the bottom.
-#[allow(clippy::too_many_arguments)]
-fn list_row<'a>(
-    id: &'a str,
-    selected: bool,
-    kind: Icon,
-    name: String,
-    meta: El<'a>,
-    right: El<'a>,
-    actions: El<'a>,
-    progress: Option<(f32, BarFill)>,
-) -> El<'a> {
+/// One download row: kind glyph, name over meta, the trailing column (rate,
+/// state or hover actions), and a thin bar along the bottom.
+fn list_row<'a>(id: &'a str, selected: bool, kind: Icon, name: String, meta: El<'a>, trail: El<'a>, progress: Option<(f32, BarFill)>) -> El<'a> {
     let top = row![
         container(icon_w(kind, 16.0, TEXT3, 1.9)).padding(Padding { top: 2.0, ..Padding::ZERO }),
         column![ell(name, 15.0, TEXT, INTER_MEDIUM), meta].spacing(4).width(FILL),
-        container(right).align_x(Horizontal::Right),
-        actions,
+        trail,
     ]
     .spacing(14)
     .align_y(Alignment::Center);
@@ -794,13 +816,18 @@ fn list_row<'a>(
     mouse_area(b).on_enter(Message::Hover(id.to_string())).on_exit(Message::Unhover(id.to_string())).into()
 }
 
-/// The hover actions; the slot keeps its width so rates never shift.
-fn row_actions<'a>(show: bool, buttons: Vec<El<'a>>) -> El<'a> {
-    let w = buttons.len() as f32 * 32.0 + (buttons.len().saturating_sub(1)) as f32 * 6.0;
-    container(if show { El::from(Row::with_children(buttons).spacing(6)) } else { El::from(space()) })
-        .width(w)
-        .align_x(Horizontal::Right)
-        .into()
+/// Width of the trailing column in Downloads (a rate block; two actions fit).
+const TRAIL_DL: f32 = 110.0;
+/// Width of the trailing column in Seeding and History (four actions).
+const TRAIL_WIDE: f32 = 4.0 * 32.0 + 3.0 * 6.0;
+
+/// A row's trailing column: its rate, state or time, swapped for the row's
+/// actions while the pointer is over it. It ends at the row padding in every
+/// list (no empty action slot beside it) and keeps one width, so names never
+/// re-clip on hover.
+fn trailing<'a>(show: bool, right: El<'a>, buttons: Vec<El<'a>>, w: f32) -> El<'a> {
+    let inner: El<'a> = if show { Row::with_children(buttons).spacing(6).align_y(Alignment::Center).into() } else { right };
+    container(inner).width(w).align_x(Horizontal::Right).into()
 }
 
 fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
@@ -808,26 +835,27 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     let failed = it.status == DownloadStatus::Failed;
     let pct = (it.progress * 100.0).floor() as u32;
     let source = it.source.as_deref().map(|x| s.source_label(x));
-    let src = source.as_deref().map(|x| format!(" · {x}")).unwrap_or_default();
 
+    // segments in the order they give way when the row is narrow
+    let with_src = |mut v: Vec<String>| {
+        v.extend(source.clone());
+        v
+    };
+    let of = of_size(it.downloaded_bytes, it.total_bytes);
     let meta = match it.status {
         DownloadStatus::Failed => meta_line(
             Some((clip(it.error.as_deref().unwrap_or("Failed"), 40), RED_TEXT)),
-            format!("{pct}% done · {}{src}", of_size(it.downloaded_bytes, it.total_bytes)),
+            with_src(vec![format!("{pct}% done"), of]),
             TEXT3,
         ),
-        DownloadStatus::Queued => meta_line(None, format!("{} · starts when a slot frees up{src}", size(it.total_bytes)), TEXT3),
-        DownloadStatus::Paused => meta_line(Some((format!("{pct}%"), TEXT2)), format!("{}{src}", of_size(it.downloaded_bytes, it.total_bytes)), TEXT3),
-        DownloadStatus::Completed => meta_line(None, format!("{}{src}", size(it.total_bytes)), TEXT3),
+        DownloadStatus::Queued => meta_line(None, with_src(vec![size(it.total_bytes), "starts when a slot frees up".into()]), TEXT3),
+        DownloadStatus::Paused => meta_line(Some((format!("{pct}%"), TEXT2)), with_src(vec![of]), TEXT3),
+        DownloadStatus::Completed => meta_line(None, with_src(vec![size(it.total_bytes)]), TEXT3),
         DownloadStatus::Downloading => {
             if it.total_bytes > 0 {
-                meta_line(
-                    Some((format!("{pct}%"), TEXT2)),
-                    format!("{} · {} peers{src}", of_size(it.downloaded_bytes, it.total_bytes), it.peers),
-                    TEXT3,
-                )
+                meta_line(Some((format!("{pct}%"), TEXT2)), with_src(vec![of, format!("{} peers", it.peers)]), TEXT3)
             } else {
-                meta_line(None, format!("Fetching metadata… · {} peers{src}", it.peers), TEXT3)
+                meta_line(None, with_src(vec!["Fetching metadata…".into(), format!("{} peers", it.peers)]), TEXT3)
             }
         }
     };
@@ -837,25 +865,31 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         DownloadStatus::Queued => state_word("Queued", TEXT2, Mark::Ring),
         DownloadStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
         DownloadStatus::Completed => state_word("Done", GREEN, Mark::Dot),
+        // a failed row keeps its fixes in view, hovered or not
         DownloadStatus::Failed => row![
             state_word("Failed", RED_TEXT, Mark::Dot),
-            pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)
+            pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT),
+            icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center)
         .into(),
     };
 
-    let show = selected || s.hovered.as_deref() == Some(&it.id) || failed;
-    let mut acts: Vec<El<'a>> = Vec::new();
-    match it.status {
-        DownloadStatus::Downloading | DownloadStatus::Queued => acts.push(icon_button(Icon::Pause, Message::Pause(it.id.clone()), false)),
-        DownloadStatus::Paused => acts.push(icon_button(Icon::Play, Message::Resume(it.id.clone()), false)),
-        _ => {}
-    }
-    acts.push(icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false));
+    let trail = if failed {
+        right
+    } else {
+        let mut acts: Vec<El<'a>> = Vec::new();
+        match it.status {
+            DownloadStatus::Downloading | DownloadStatus::Queued => acts.push(icon_button(Icon::Pause, Message::Pause(it.id.clone()), false)),
+            DownloadStatus::Paused => acts.push(icon_button(Icon::Play, Message::Resume(it.id.clone()), false)),
+            _ => {}
+        }
+        acts.push(icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false));
+        trailing(s.hovered.as_deref() == Some(&it.id), right, acts, TRAIL_DL)
+    };
     let progress = (it.status != DownloadStatus::Completed).then(|| (s.shown_progress(it), status_fill(it.status, selected)));
-    list_row(&it.id, selected, Icon::Magnet, it.name.clone(), meta, right, row_actions(show, acts), progress)
+    list_row(&it.id, selected, Icon::Magnet, it.name.clone(), meta, trail, progress)
 }
 
 fn status_word<'a>(st: DownloadStatus) -> El<'a> {
@@ -936,7 +970,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         of = format!("{of} · {eta} left");
     }
     let trackers = torust::sources::magnet::parse_input(&it.magnet).map(|m| m.trackers).unwrap_or_default();
-    let tabs = segmented_on(
+    let tabs = segments(
         vec![
             (InspTab::Files, "Files".to_string(), it.files.map(|n| n as usize), s.tab == InspTab::Files),
             (InspTab::Peers, "Peers".to_string(), Some(it.peers as usize), s.tab == InspTab::Peers),
@@ -946,14 +980,11 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         Message::Tab,
         true,
         BG,
+        true,
     );
 
     let tab_body: El<'a> = match s.tab {
-        InspTab::Speed => {
-            let samples = s.graph(&it.id);
-            let avg = if samples.is_empty() { 0.0 } else { samples.iter().sum::<f32>() / samples.len() as f32 };
-            column![speed_chart(s, &it.id, it.speed), kv_list(vec![kv("Average down", kv_text(rate(avg as u64)))])].spacing(10).into()
-        }
+        InspTab::Speed => speed_chart(s, &it.id, it.speed),
         InspTab::Files => {
             let n = it.files.unwrap_or(1);
             column![
@@ -995,7 +1026,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     };
 
     let hash_short = if it.id.len() > 12 { format!("{}…{}", &it.id[..6], &it.id[it.id.len() - 4..]) } else { it.id.clone() };
-    let mut actions = Row::new().spacing(8);
+    let mut actions = Row::new().spacing(6);
     match it.status {
         DownloadStatus::Downloading | DownloadStatus::Queued => {
             actions = actions.push(pill_sm(Some(Icon::Pause), "Pause", Some(Message::Pause(it.id.clone())), theme::tonal, TEXT))
@@ -1006,13 +1037,20 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     }
     actions = actions
         .push(pill_sm(Some(Icon::Folder), "Open folder", Some(Message::OpenFolder(it.dir.clone())), theme::tonal, TEXT))
-        .push(icon_button_sized(Icon::Copy, Message::CopyMagnet(it.magnet.clone()), false, 34.0));
+        .push(icon_button_sized(Icon::Copy, Message::CopyMagnet(it.magnet.clone()), false, 30.0));
     let source = it.source.as_deref().map(|x| s.source_label(x));
-    let mut facts = vec![
+    let mut facts = Vec::new();
+    if s.tab == InspTab::Speed {
+        // the chart's summary heads the facts, on the same 34 px rhythm
+        let samples = s.graph(&it.id);
+        let avg = if samples.is_empty() { 0.0 } else { samples.iter().sum::<f32>() / samples.len() as f32 };
+        facts.push(kv("Average down", kv_text(rate(avg as u64))));
+    }
+    facts.extend([
         kv("Download", kv_text(rate(it.speed))),
         kv("Peers", kv_text(it.peers.to_string())),
         kv("Size", kv_text(size(it.total_bytes))),
-    ];
+    ]);
     if let Some(src) = source {
         facts.push(kv("Source", kv_text(src)));
     }
@@ -1213,7 +1251,11 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
 
 /// `compact` (narrow window) drops the Source column so names keep their room.
 fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>, compact: bool) -> El<'a> {
-    let src_w = if compact { 0.0 } else { 80.0 };
+    // Source labels are short (TPB, Nyaa, EZTV, FitGirl): a narrow column
+    // leaves the room to the name
+    let src_w = if compact { 0.0 } else { 56.0 };
+    // numeric columns, with a wider gap than the text columns
+    let (size_w, seed_w, leech_w, age_w, num_gap) = (64.0, 74.0, 48.0, 40.0, 12.0);
     let (key, desc) = s.sort;
     let head = |label: &'a str, k: SortKey, w: Length, right: bool| -> El<'a> {
         let on = key == k;
@@ -1231,10 +1273,13 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>, compact: bool) 
             space().width(30),
             head("Name", SortKey::Name, FILL, false),
             container(one_line("Source", 12.5, TEXT3, INTER_MEDIUM)).width(src_w).clip(true),
-            head("Size", SortKey::Size, Length::Fixed(70.0), true),
-            head("Seeders", SortKey::Seeders, Length::Fixed(64.0), true),
-            head("Leech", SortKey::Leechers, Length::Fixed(46.0), true),
-            head("Age", SortKey::Age, Length::Fixed(42.0), true),
+            row![
+                head("Size", SortKey::Size, Length::Fixed(size_w), true),
+                head("Seeders", SortKey::Seeders, Length::Fixed(seed_w), true),
+                head("Leech", SortKey::Leechers, Length::Fixed(leech_w), true),
+                head("Age", SortKey::Age, Length::Fixed(age_w), true),
+            ]
+            .spacing(num_gap),
             space().width(66),
         ]
         .spacing(8)
@@ -1278,11 +1323,14 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>, compact: bool) 
         let line = row![
             check_box(marked),
             container(name).width(FILL).clip(true),
-            container(one_line(clip(&s.source_label(&r.source), 12), 13.0, TEXT3, INTER)).width(src_w).clip(true),
-            cell(one_line(size(r.size_bytes), 13.0, TEXT2, INTER).into(), 70.0),
-            cell(seeds, 64.0),
-            cell(one_line(if reports { r.leechers.to_string() } else { "—".into() }, 13.0, TEXT2, INTER).into(), 46.0),
-            cell(one_line(age(r.added), 13.0, TEXT2, INTER).into(), 42.0),
+            container(one_line(clip(&s.source_label(&r.source), 8), 13.0, TEXT3, INTER)).width(src_w).clip(true),
+            row![
+                cell(one_line(size(r.size_bytes), 13.0, TEXT2, INTER).into(), size_w),
+                cell(seeds, seed_w),
+                cell(one_line(if reports { r.leechers.to_string() } else { "—".into() }, 13.0, TEXT2, INTER).into(), leech_w),
+                cell(one_line(age(r.added), 13.0, TEXT2, INTER).into(), age_w),
+            ]
+            .spacing(num_gap),
             if s.hovered_result.as_deref() == Some(&r.info_hash) || marked {
                 container(
                     row![
@@ -1311,7 +1359,14 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>, compact: bool) 
         .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6)))
         .style(theme::scroll)
         .height(FILL);
-    container(column![header, container(hline()).padding([0, 14]), rows]).width(FILL).height(FILL).style(theme::card).into()
+    // the viewport ends above the card's rounded bottom edge, so a row cut by
+    // scrolling reads as more content, not as clipping
+    container(column![header, container(hline()).padding([0, 14]), rows])
+        .padding(Padding { bottom: 12.0, ..Padding::ZERO })
+        .width(FILL)
+        .height(FILL)
+        .style(theme::card)
+        .into()
 }
 
 fn batch_tray(s: &State) -> El<'_> {
@@ -1394,37 +1449,35 @@ fn hover_row<'a>(id: &str, hovered: bool, content: El<'a>, pad: [u16; 2]) -> El<
 
 fn seed_card<'a>(s: &'a State, sd: &'a SeedItem) -> El<'a> {
     let ratio = if sd.size_bytes > 0 { sd.uploaded as f64 / sd.size_bytes as f64 } else { 0.0 };
-    let mut meta = format!("{} · {} uploaded · ratio {ratio:.2}", size(sd.size_bytes), size(sd.uploaded));
+    let mut meta = vec![size(sd.size_bytes), format!("{} uploaded", size(sd.uploaded)), format!("ratio {ratio:.2}")];
     if sd.status == SeedStatus::Seeding {
-        meta.push_str(&format!(" · {} peers", sd.peers));
+        meta.push(format!("{} peers", sd.peers));
     }
     if let Some(src) = &sd.source {
-        meta.push_str(&format!(" · {}", s.source_label(src)));
+        meta.push(s.source_label(src));
     }
-    let right: El<'a> = match sd.status {
-        SeedStatus::Seeding => container(speed_block(sd.upload_speed, String::new(), true)).width(110).align_x(Horizontal::Right).into(),
-        SeedStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
-        SeedStatus::Missing => state_word("Files missing", RED_TEXT, Mark::Dot),
-    };
-    let toggle = match sd.status {
+    let toggle = || match sd.status {
         SeedStatus::Seeding => icon_button(Icon::Pause, Message::ToggleSeed(sd.id.clone()), false),
         _ => icon_button(Icon::Play, Message::ToggleSeed(sd.id.clone()), false),
     };
+    // a paused or broken seed keeps its fix (Resume) in view without hover
+    let stopped = |label: &'static str, c: Color, mark: Mark| -> El<'a> { row![state_word(label, c, mark), toggle()].spacing(10).align_y(Alignment::Center).into() };
+    let right: El<'a> = match sd.status {
+        SeedStatus::Seeding => speed_block(sd.upload_speed, String::new(), true),
+        SeedStatus::Paused => stopped("Paused", TEXT2, Mark::Icon(Icon::Pause)),
+        SeedStatus::Missing => stopped("Files missing", RED_TEXT, Mark::Dot),
+    };
     let hovered = s.hovered.as_deref() == Some(&sd.id);
-    let acts = row_actions(
-        hovered,
-        vec![
-            toggle,
-            icon_button(Icon::Folder, Message::OpenFolder(sd.dir.clone()), false),
-            icon_button(Icon::Copy, Message::CopyMagnet(sd.magnet.clone()), false),
-            icon_button(Icon::Trash, Message::AskRemove(sd.id.clone()), false),
-        ],
-    );
+    let acts = vec![
+        toggle(),
+        icon_button(Icon::Folder, Message::OpenFolder(sd.dir.clone()), false),
+        icon_button(Icon::Copy, Message::CopyMagnet(sd.magnet.clone()), false),
+        icon_button(Icon::Trash, Message::AskRemove(sd.id.clone()), false),
+    ];
     let content = row![
         container(icon_w(Icon::Magnet, 16.0, TEXT3, 1.9)).padding(Padding { top: 2.0, ..Padding::ZERO }),
         column![ell(sd.name.clone(), 15.0, TEXT, INTER_MEDIUM), meta_line(None, meta, TEXT3)].spacing(4).width(FILL),
-        right,
-        acts,
+        trailing(hovered, right, acts, TRAIL_WIDE),
     ]
     .spacing(14)
     .align_y(Alignment::Center);
@@ -1442,11 +1495,10 @@ fn history_row<'a>(s: &'a State, h: &'a HistoryItem, full: bool) -> El<'a> {
     if let Some(src) = h.source.as_deref().filter(|_| full) {
         r = r.push(container(one_line(clip(&s.source_label(src), 14), 13.0, TEXT3, INTER)).width(90));
     }
-    r = r
-        .push(container(one_line(size(h.size_bytes), 13.0, TEXT2, INTER)).width(72).align_x(Horizontal::Right))
-        .push(container(one_line(ago_ms(h.completed_at), 13.0, TEXT3, INTER)).width(96).align_x(Horizontal::Right));
+    r = r.push(container(one_line(size(h.size_bytes), 13.0, TEXT2, INTER)).width(72).align_x(Horizontal::Right));
+    let when: El<'a> = one_line(ago_ms(h.completed_at), 13.0, TEXT3, INTER).into();
     if !full {
-        return container(r).padding([12, 16]).into();
+        return container(r.push(container(when).width(96).align_x(Horizontal::Right))).padding([12, 16]).into();
     }
     let hovered = s.hovered.as_deref() == Some(&h.id);
     let mut acts: Vec<El<'a>> = Vec::new();
@@ -1456,16 +1508,15 @@ fn history_row<'a>(s: &'a State, h: &'a HistoryItem, full: bool) -> El<'a> {
     acts.push(icon_button(Icon::Folder, Message::OpenFolder(h.dir.clone()), false));
     acts.push(icon_button(Icon::Copy, Message::CopyMagnet(h.magnet.clone()), false));
     acts.push(icon_button(Icon::X, Message::RemoveHistory(h.id.clone()), false));
-    // fixed slot (four buttons) so columns line up whether or not a row can seed
-    let slot = container(row_actions(hovered, acts)).width(146).align_x(Horizontal::Right);
-    hover_row(&h.id, hovered, r.push(slot).into(), [8, 16])
+    // the time gives way to the actions under the pointer (one width for both)
+    hover_row(&h.id, hovered, r.push(trailing(hovered, when, acts, TRAIL_WIDE)).into(), [8, 16])
 }
 
 fn history_view(s: &State) -> El<'_> {
     let total: u64 = s.history.iter().map(|h| h.size_bytes).sum();
     let sub: El<'_> = t(format!("{} finished downloads · {}", s.history.len(), size(total)), 14.0, TEXT2).into();
     let action: Option<El<'_>> =
-        (!s.history.is_empty()).then(|| pill(Some(Icon::Trash), "Clear history", Some(Message::AskClearHistory), theme::ghost, TEXT2).into());
+        (!s.history.is_empty()).then(|| pill(Some(Icon::Trash), "Clear history", Some(Message::AskClearHistory), theme::tonal, TEXT).into());
     let body: El<'_> = if s.history.is_empty() {
         empty_state(Icon::History, "No history yet", "Finished downloads are listed here, newest first.", None)
     } else {
@@ -1479,6 +1530,13 @@ fn history_view(s: &State) -> El<'_> {
 }
 
 // ---- settings ---------------------------------------------------------------------------------
+
+/// Settings and Integration cards fill the main column up to this width (the
+/// whole column at the smallest window; capped only on wide ones).
+const PAGE_MAX: f32 = 880.0;
+/// The page's horizontal padding, and the vertical scrollbar's width plus gap.
+const PAGE_PAD: f32 = 24.0;
+const RAIL_W: f32 = 14.0;
 
 /// A titled card on the Settings and Integration pages.
 fn section<'a>(title: &'static str, side: Option<El<'a>>, body: El<'a>) -> El<'a> {
@@ -1547,7 +1605,7 @@ fn settings_view(s: &State) -> El<'_> {
         section("Privacy", None, privacy),
     ]
     .spacing(16)
-    .max_width(760);
+    .max_width(PAGE_MAX);
     col = col.push(gap(4.0));
     // The save bar stays in view (a change far down the page is never lost
     // below the fold); it says when something is unsaved.
@@ -1565,20 +1623,23 @@ fn settings_view(s: &State) -> El<'_> {
             .into(),
         None => container(t("All changes saved. A new download folder applies as soon as you pick it.", 13.0, TEXT3)).width(FILL).into(),
     };
+    // the bar and its divider span the cards' width (the page scrolls with a
+    // rail on the right, so the bar keeps that much clear as well)
     let save_bar = container(
-        container(
+        column![
+            hline(),
             row![note, pill(Some(Icon::Check), "Save settings", dirty.then_some(Message::SaveSettings), theme::primary, ON_ACCENT)]
                 .spacing(12)
                 .align_y(Alignment::Center),
-        )
-        .max_width(760),
+        ]
+        .spacing(12)
+        .max_width(PAGE_MAX),
     )
-    .padding(Padding { top: 12.0, right: 24.0, bottom: 12.0, left: 24.0 })
+    .padding(Padding { top: 0.0, right: PAGE_PAD + RAIL_W, bottom: 12.0, left: PAGE_PAD })
     .width(FILL)
     .style(theme::save_bar);
     column![
-        vscroll(container(col).padding(Padding { top: 26.0, right: 24.0, bottom: 20.0, left: 24.0 })).height(FILL),
-        hline(),
+        vscroll(container(col).padding(Padding { top: 26.0, right: PAGE_PAD, bottom: 20.0, left: PAGE_PAD })).height(FILL),
         save_bar,
     ]
     .height(FILL)

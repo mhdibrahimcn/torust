@@ -23,7 +23,11 @@ pub const LINE: Color = color!(0x262626);
 pub const LINE_SOFT: Color = color!(0x1c1c1c);
 pub const TRACK: Color = color!(0x262626);
 /// The edge of a selected list row.
-pub const SELECT_LINE: Color = color!(0x2e2e2e);
+pub const SELECT_LINE: Color = color!(0x333333);
+/// The active item in a segmented control, one step over a hovered one.
+pub const LIFT: Color = color!(0x2c2c2c);
+/// An unticked checkbox's outline (real and placeholder rows alike).
+pub const CHECK_LINE: Color = color!(0x4a4a4a);
 /// Placeholder rows while a list loads.
 pub const SKELETON_BAR: Color = color!(0x222222);
 
@@ -63,16 +67,12 @@ pub const FONT_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.
 pub fn theme() -> Theme {
     Theme::custom(
         "torust",
-        iced::theme::Palette { background: BG, text: TEXT, primary: ACCENT, success: GREEN, warning: ACCENT_TEXT, danger: RED },
+        iced::theme::Palette { background: BG, text: TEXT, primary: ACCENT, success: GREEN, warning: TEXT2, danger: RED },
     )
 }
 
 pub fn alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
-}
-
-pub fn mix(a: Color, b: Color, t: f32) -> Color {
-    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
 }
 
 fn border(color: Color, width: f32, radius: f32) -> Border {
@@ -152,9 +152,9 @@ pub fn toast(error: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Shown over the whole window while a file is dragged over it.
+/// Shown over the whole window while a file is dragged over it: a solid black scrim.
 pub fn drop_overlay(_: &Theme) -> container::Style {
-    container::Style { background: Some(alpha(BG, 0.88).into()), ..Default::default() }
+    container::Style { background: Some(BG.into()), ..Default::default() }
 }
 
 pub fn hairline(_: &Theme) -> container::Style {
@@ -162,8 +162,18 @@ pub fn hairline(_: &Theme) -> container::Style {
 }
 
 /// An empty checkbox outline in a placeholder row.
-pub fn skeleton_box(_: &Theme) -> container::Style {
-    container::Style { border: border(color!(0x333333), 1.5, R_XS), ..Default::default() }
+pub fn skeleton_box(t: &Theme) -> container::Style {
+    checkbox(false)(t)
+}
+
+/// An 18 px checkbox: a light fill when ticked (selection stays neutral),
+/// a grey outline when not.
+pub fn checkbox(on: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: on.then_some(TEXT.into()),
+        border: border(if on { TEXT } else { CHECK_LINE }, 1.5, R_XS),
+        ..Default::default()
+    }
 }
 
 pub fn dot(c: Color) -> impl Fn(&Theme) -> container::Style {
@@ -242,18 +252,19 @@ pub fn danger(_: &Theme, s: button::Status) -> button::Style {
 pub fn icon_btn(accent: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| match (hovered(s), accent) {
         (true, true) => btn(Some(alpha(ACCENT, 0.18)), ACCENT_TEXT, None, R_PILL),
-        (true, false) => btn(Some(color!(0x2c2c2c)), TEXT, None, R_PILL),
-        _ => btn(Some(HOVER), TEXT2, None, R_PILL),
+        (true, false) => btn(Some(color!(0x363636)), TEXT, None, R_PILL),
+        _ => btn(Some(LIFT), TEXT2, None, R_PILL),
     }
 }
 
-/// A sidebar item: the active one is a neutral raised step, no accent.
+/// A sidebar item: hover is one full step over the sidebar, the active one
+/// a step more, no accent.
 pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
         if active {
-            btn(Some(RAISED), TEXT, None, R_MD)
+            btn(Some(HOVER), TEXT, None, R_MD)
         } else if hovered(s) {
-            btn(Some(alpha(RAISED, 0.6)), TEXT, None, R_MD)
+            btn(Some(RAISED), TEXT, None, R_MD)
         } else {
             btn(None, TEXT2, None, R_MD)
         }
@@ -264,7 +275,7 @@ pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 pub fn segment(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
         if active {
-            btn(Some(HOVER), TEXT, None, R_SM)
+            btn(Some(LIFT), TEXT, None, R_SM)
         } else if hovered(s) {
             btn(Some(RAISED), TEXT, None, R_SM)
         } else {
@@ -278,26 +289,26 @@ pub fn segments_box(c: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style { background: Some(c.into()), border: border(Color::TRANSPARENT, 0.0, R_MD), ..Default::default() }
 }
 
-/// A row in a list container. Hover and selection lift it one tonal step;
-/// selection adds a faint neutral edge.
+/// A row in a list container. Hover lifts it one full tonal step (RAISED,
+/// the same as `hover_row`); selection one more, with a faint neutral edge.
 pub fn row_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
         if selected {
-            btn(Some(RAISED), TEXT, Some(SELECT_LINE), R_MD)
+            btn(Some(HOVER), TEXT, Some(SELECT_LINE), R_MD)
         } else if hovered(s) {
-            btn(Some(mix(SURFACE, RAISED, 0.6)), TEXT, None, R_MD)
+            btn(Some(RAISED), TEXT, None, R_MD)
         } else {
             btn(None, TEXT, None, R_MD)
         }
     }
 }
 
-/// A search-result row (flat, a raised step when marked or hovered).
+/// A search-result row (flat; hovered RAISED like every list row, marked a step more).
 pub fn row_btn(marked: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
         let bgc = match (marked, hovered(s)) {
-            (true, _) => Some(RAISED),
-            (false, true) => Some(mix(SURFACE, RAISED, 0.6)),
+            (true, _) => Some(HOVER),
+            (false, true) => Some(RAISED),
             _ => None,
         };
         btn(bgc, TEXT, None, R_MD)

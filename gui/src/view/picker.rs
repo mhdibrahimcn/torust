@@ -10,6 +10,19 @@ const W: f32 = 620.0;
 const INDENT: f32 = 18.0;
 /// The size column.
 const SIZE_W: f32 = 76.0;
+/// The chevron slot before a folder's checkbox (kept on file rows too).
+const CARET_W: f32 = 18.0;
+/// One tree row (a 19 px name line + 6 px padding above and below), and the gap between rows.
+const ROW_H: f32 = 31.0;
+const ROW_GAP: f32 = 1.0;
+/// The tree's inner padding above and below the rows.
+const TREE_PAD: f32 = 6.0;
+
+/// The tallest tree that shows only whole rows in `max_h`.
+fn snap_rows(max_h: f32) -> f32 {
+    let rows = ((max_h - 2.0 * TREE_PAD + ROW_GAP) / (ROW_H + ROW_GAP)).floor().max(1.0);
+    rows * (ROW_H + ROW_GAP) - ROW_GAP + 2.0 * TREE_PAD
+}
 
 /// Height left for the file tree in a window `win_h` tall: the rest of the
 /// dialog (header, toolbar, folder card, footer, margins) takes about this.
@@ -30,7 +43,7 @@ pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
     let existing = p.preview().and_then(|pv| pv.existing.clone()).filter(|e| !matches!(e.as_str(), "failed" | "seeding" | "seed-paused" | "seed-missing" | "completed"));
     let extra = (if offers_default { 30.0 } else { 0.0 })
         + (if existing.is_some() { 26.0 } else { 0.0 })
-        + (if p.only_files().is_some() { 24.0 } else { 0.0 });
+        + (if p.only_files().is_some() { 40.0 } else { 0.0 }); // the hint, up to two lines
 
     let mut col = Column::new().spacing(16).push(header);
     col = col.push(match &p.stage {
@@ -41,7 +54,7 @@ pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
     if let Some(st) = existing {
         col = col.push(
             row![
-                icon_w(Icon::Alert, 14.0, ACCENT_TEXT, 2.0),
+                icon_w(Icon::Alert, 14.0, TEXT2, 2.0),
                 ell(format!("Already in your list ({st}). Its folder and files stay as they are."), 13.0, TEXT2, INTER)
             ]
             .spacing(8)
@@ -193,7 +206,7 @@ fn tree_rows<'a>(p: &'a Picker, pv: &'a TorrentPreview, n: &Node, depth: usize, 
         out.push(
             row![
                 pad(depth),
-                button(center(caret)).width(18).height(30).padding(0).style(theme::link_btn).on_press(Message::PickerCollapse(d.prefix.clone())),
+                button(center(caret)).width(CARET_W).height(ROW_H).padding(0).style(theme::link_btn).on_press(Message::PickerCollapse(d.prefix.clone())),
                 button(check_tri(state)).padding([6, 4]).style(theme::link_btn).on_press(Message::PickerToggleFolder(d.prefix.clone())),
                 button(
                     row![
@@ -220,16 +233,25 @@ fn tree_rows<'a>(p: &'a Picker, pv: &'a TorrentPreview, n: &Node, depth: usize, 
         let f = &pv.files[i];
         let on = p.checked.get(i).copied().unwrap_or(false);
         let name = base(&f.path).to_string();
-        let mut r = Row::new().spacing(9).align_y(Alignment::Center).push(pad(depth));
-        if carets {
-            r = r.push(space().width(18));
-        }
-        r = r
-            .push(check_box(on))
-            .push(icon_w(file_icon(&name), 15.0, if on { TEXT2 } else { TEXT3 }, 2.0))
-            .push(ell(crate::links::display_safe(&name), 13.5, if on { TEXT } else { TEXT3 }, INTER))
-            .push(one_line(size(f.size), 12.5, if on { TEXT2 } else { TEXT3 }, INTER).width(SIZE_W).align_x(Horizontal::Right));
-        out.push(button(r).padding([6, 8]).width(FILL).style(theme::tree_row).on_press(Message::PickerToggle(i)).into());
+        // the same x positions as a folder row: indent, caret slot (when the
+        // tree has folders), the check button's 4 px, the name button's 8 px
+        let r = row![
+            pad(depth),
+            space().width(if carets { CARET_W } else { 0.0 }),
+            space().width(4),
+            check_box(on),
+            space().width(4.0 + 8.0),
+            row![
+                icon_w(file_icon(&name), 15.0, if on { TEXT2 } else { TEXT3 }, 2.0),
+                ell(crate::links::display_safe(&name), 13.5, if on { TEXT } else { TEXT3 }, INTER),
+                one_line(size(f.size), 12.5, if on { TEXT2 } else { TEXT3 }, INTER).width(SIZE_W).align_x(Horizontal::Right),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
+        ]
+        .align_y(Alignment::Center);
+        let pad_r = Padding { top: 6.0, right: 8.0, bottom: 6.0, left: 0.0 };
+        out.push(button(r).padding(pad_r).width(FILL).style(theme::tree_row).on_press(Message::PickerToggle(i)).into());
     }
 }
 
@@ -248,16 +270,19 @@ fn tree_body<'a>(p: &'a Picker, pv: &'a TorrentPreview, max_h: f32) -> El<'a> {
     let tree = build_tree(&pv.files);
     let mut rows = Vec::new();
     tree_rows(p, pv, &tree, 0, !tree.dirs.is_empty(), &mut rows);
+    // the padding sits outside the scroll viewport, so rows are clipped
+    // above the well's rounded edge, and the height is whole rows
     let list = container(
-        vscroll(container(Column::with_children(rows).spacing(1)).padding(Padding { top: 6.0, right: 14.0, bottom: 6.0, left: 6.0 })).height(Length::Shrink),
+        vscroll(container(Column::with_children(rows).spacing(ROW_GAP)).padding(Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 6.0 })).height(Length::Shrink),
     )
-    .max_height(max_h)
+    .padding([TREE_PAD, 0.0])
+    .max_height(snap_rows(max_h))
     .width(FILL)
     .style(theme::well(R_MD));
     let mut c = column![toolbar, list].spacing(8);
     if p.only_files().is_some() {
         // torrents cut data into pieces that can span two files
-        c = c.push(ell("Unticked files are skipped. One next to a ticked file may be partly saved (shared piece).".into(), 12.5, TEXT3, INTER));
+        c = c.push(t("Unticked files are skipped (one sharing a piece with a ticked file may be partly saved).", 12.5, TEXT3));
     }
     c.into()
 }
@@ -311,7 +336,8 @@ fn footer<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
     };
     let go: El<'a> = if p.dir_check == DirCheck::Checking && p.preview().is_some() {
         // the folder is still being checked: wait for it, show that
-        button(row![spinner(p.phase, 15.0, ON_ACCENT), one_line("Checking folder…", 14.0, ON_ACCENT, INTER_SEMIBOLD)].spacing(8).align_y(Alignment::Center))
+        // (no on_press: drawn with the neutral Disabled style, so grey ink like pill())
+        button(row![spinner(p.phase, 15.0, TEXT3), one_line("Checking folder…", 14.0, TEXT3, INTER_SEMIBOLD)].spacing(8).align_y(Alignment::Center))
             .padding([11, 16])
             .style(theme::primary)
             .into()
@@ -343,5 +369,7 @@ mod tests {
         assert_eq!(file_icon("readme"), Icon::File);
         assert_eq!(tree_height(620.0, 0.0), 248.0);
         assert_eq!(tree_height(300.0, 0.0), 96.0);
+        // 7 whole rows (7 * 32 - 1 + 12) in 248 px
+        assert_eq!(snap_rows(248.0), 235.0);
     }
 }

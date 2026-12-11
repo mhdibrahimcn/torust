@@ -19,7 +19,7 @@ fn state_text<'a>(st: HostState) -> El<'a> {
 fn browser_row<'a>(s: &'a State, b: Browser, st: HostState) -> El<'a> {
     let busy = s.integration_busy;
     let action: El<'a> = match st {
-        HostState::Installed => pill_sm(None, "Remove", (!busy).then(|| Message::RemoveBrowser(Some(b))), theme::ghost, TEXT2).into(),
+        HostState::Installed => pill_sm(Some(Icon::X), "Remove", (!busy).then(|| Message::RemoveBrowser(Some(b))), theme::tonal, TEXT).into(),
         HostState::NotInstalled => pill_sm(Some(Icon::Plus), "Install", (!busy).then(|| Message::InstallBrowser(Some(b))), theme::tonal, TEXT).into(),
         _ => pill_sm(Some(Icon::Refresh), "Repair", (!busy).then(|| Message::InstallBrowser(Some(b))), theme::tonal, TEXT).into(),
     };
@@ -55,7 +55,7 @@ pub fn integration_view(s: &State) -> El<'_> {
     let i = &s.integration;
     let all_installed = i.loaded && i.browsers.iter().all(|(_, st)| *st == HostState::Installed);
     let install_all: El<'_> = if all_installed {
-        pill_sm(None, "Remove all", (!s.integration_busy).then_some(Message::RemoveBrowser(None)), theme::ghost, TEXT2).into()
+        pill_sm(Some(Icon::X), "Remove all", (!s.integration_busy).then_some(Message::RemoveBrowser(None)), theme::tonal, TEXT).into()
     } else {
         pill_sm(Some(Icon::Plus), "Install all", (!s.integration_busy).then_some(Message::InstallBrowser(None)), theme::tonal, TEXT).into()
     };
@@ -157,8 +157,8 @@ pub fn integration_view(s: &State) -> El<'_> {
         handlers,
     ]
     .spacing(16)
-    .max_width(760);
-    vscroll(container(col).padding(Padding { top: 26.0, right: 24.0, bottom: 32.0, left: 24.0 })).height(FILL).into()
+    .max_width(PAGE_MAX);
+    vscroll(container(col).padding(Padding { top: 26.0, right: PAGE_PAD, bottom: 32.0, left: PAGE_PAD })).height(FILL).into()
 }
 
 /// Settings: connections per direct download and the shared speed cap.
