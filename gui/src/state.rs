@@ -412,6 +412,9 @@ pub struct Pending {
     pub since: Instant,
 }
 
+/// Keep awake lets go after this long without a byte downloaded.
+pub const AWAKE_IDLE: Duration = Duration::from_secs(180);
+
 /// A pending overlay is dropped after this even if never confirmed.
 pub const PENDING_MAX: Duration = Duration::from_secs(10);
 
@@ -771,6 +774,8 @@ pub enum Effect {
     Recheck(String),
     /// Every download finished: quit, sleep or shut down (after the countdown).
     Finish(FinishAction),
+    /// The user picked this finish action: ask for any permission it needs.
+    PrepareFinish(FinishAction),
     DismissLater(u64),
     CheckDisk(PathBuf),
     Http(HttpOp),
@@ -877,8 +882,15 @@ pub struct State {
     pub bw: BandwidthStatus,
     /// "All downloads finished" countdown.
     pub finish: Option<Finish>,
-    /// Finished-download count when the queue last became busy (None = idle).
-    pub busy_mark: Option<usize>,
+    /// Downloads (torrent and direct) seen finishing in this run. Counted
+    /// per id as it moves to history or Completed, not from list lengths:
+    /// lists arrive at start-up, history is capped and entries get removed.
+    pub completed: u64,
+    /// `completed` when the queue last became busy (None = idle).
+    pub busy_mark: Option<u64>,
+    /// Last time a download moved bytes (or the queue became busy): keep
+    /// awake only holds while this is recent.
+    pub last_transfer: Option<Instant>,
     pub refresh: Option<RefreshLink>,
     /// Torrents' own speed caps (from the engine).
     pub torrent_limits: HashMap<String, SpeedLimits>,
@@ -958,7 +970,9 @@ impl State {
             engine_transfer: prefs.transfer.clone(),
             bw: BandwidthStatus { alt_active: prefs.transfer.bandwidth.alt_on, ..Default::default() },
             finish: None,
+            completed: 0,
             busy_mark: None,
+            last_transfer: None,
             refresh: None,
             torrent_limits: HashMap::new(),
             limit_edit: None,
@@ -1245,7 +1259,11 @@ impl State {
         let pausable = self.items.iter().any(|i| matches!(i.status, DownloadStatus::Downloading | DownloadStatus::Queued))
             || self.http.iter().any(|h| matches!(h.status, HttpStatus::Running | HttpStatus::Queued));
         let resumable = self.items.iter().any(|i| i.status == DownloadStatus::Paused) || self.http.iter().any(|h| h.status == HttpStatus::Paused);
-        TrayView { tooltip, can_pause: pausable, can_resume: resumable, alt: self.bw.alt_active }
+        let (tooltip, cancel) = match self.finish {
+            Some(f) => (format!("torust: {} in {} s", f.action.doing(), f.left), Some(f.action.cancel_label())),
+            None => (tooltip, None),
+        };
+        TrayView { tooltip, can_pause: pausable, can_resume: resumable, alt: self.bw.alt_active, cancel }
     }
 
     /// A torrent or direct download is transferring or waiting for a slot.
@@ -1254,8 +1272,31 @@ impl State {
             || self.http.iter().any(|h| matches!(h.status, HttpStatus::Running | HttpStatus::Queued))
     }
 
-    fn done_count(&self) -> usize {
-        self.history.len() + self.http.iter().filter(|h| h.status == HttpStatus::Completed).count()
+    /// The saved `alt_on` is what a start without a schedule turns on: a
+    /// manual "on" that still holds. Once the schedule has the alternative
+    /// limits on, the engine drops the manual switch the next time the
+    /// schedule changes (`AltSwitch`), so the saved "on" would come back
+    /// at the next start with the schedule turned off. Clear it then.
+    fn sync_alt_pref(&mut self, out: &mut Vec<Effect>) {
+        if self.prefs.transfer.bandwidth.alt_on && self.bw.scheduled {
+            self.prefs.transfer.bandwidth.alt_on = false;
+            self.engine_transfer.bandwidth.alt_on = false;
+            out.push(Effect::SavePrefs(self.prefs.clone()));
+        }
+    }
+
+    /// Hold the keep-awake lock: something is downloading and moved bytes in
+    /// the last `AWAKE_IDLE`. Stalled torrents (no peers) and torrents paused
+    /// by a bound VPN interface going down let the computer sleep.
+    pub fn holds_awake(&self, now: Instant) -> bool {
+        if !self.busy() {
+            return false;
+        }
+        let http = self.http.iter().any(|h| matches!(h.status, HttpStatus::Running | HttpStatus::Queued));
+        if !http && self.engine == EngineState::Ready && !self.net.online {
+            return false;
+        }
+        self.last_transfer.is_some_and(|t| now.saturating_duration_since(t) < AWAKE_IDLE)
     }
 
     /// Start the finish-action countdown when the queue goes idle after at
@@ -1268,12 +1309,15 @@ impl State {
         if self.busy() {
             self.finish = None;
             if self.busy_mark.is_none() {
-                self.busy_mark = Some(self.done_count());
+                self.busy_mark = Some(self.completed);
+                // A fresh download is still finding peers: give it the
+                // keep-awake window before it moves its first byte.
+                self.last_transfer = Some(now);
             }
             return;
         }
         let Some(mark) = self.busy_mark.take() else { return };
-        if self.done_count() > mark && self.prefs.on_finish != FinishAction::None && self.finish.is_none() {
+        if self.completed > mark && self.prefs.on_finish != FinishAction::None && self.finish.is_none() {
             self.finish = Some(Finish { action: self.prefs.on_finish, deadline: now + FINISH_COUNTDOWN, left: FINISH_COUNTDOWN.as_secs() });
         }
     }
@@ -1362,6 +1406,16 @@ impl State {
         if self.selected.as_deref().is_some_and(|id| !live.contains(id)) {
             self.selected = None;
         }
+        // Torrents that left the queue for history finished just now.
+        let done = self
+            .items
+            .iter()
+            .filter(|p| !s.items.iter().any(|i| i.id == p.id) && s.history.iter().any(|h| h.id == p.id))
+            .count();
+        self.completed += done as u64;
+        if s.items.iter().any(|i| i.status == DownloadStatus::Downloading && i.speed > 0) {
+            self.last_transfer = Some(Instant::now());
+        }
         self.items = s.items;
         self.seeds = s.seeds;
         self.history = s.history;
@@ -1375,6 +1429,7 @@ impl State {
 
     /// A fresh list from the HTTP queue: speed samples (1/s) and selection.
     pub fn apply_http(&mut self, items: Vec<HttpItem>, at: Instant) {
+        let listed = self.last_http_sample.is_some();
         let sample = self.last_http_sample.is_none_or(|t| at.saturating_duration_since(t) >= Duration::from_millis(900));
         if sample {
             self.last_http_sample = Some(at);
@@ -1397,6 +1452,20 @@ impl State {
                     q.pop_front();
                 }
             }
+        }
+        // Finished since the last list (a short one can go from absent to
+        // Completed between two lists; the first list is yesterday's).
+        let done = items
+            .iter()
+            .filter(|n| n.status == HttpStatus::Completed)
+            .filter(|n| match self.http.iter().find(|o| o.id == n.id) {
+                Some(o) => o.status != HttpStatus::Completed,
+                None => listed,
+            })
+            .count();
+        self.completed += done as u64;
+        if items.iter().any(|i| i.status == HttpStatus::Running && i.speed > 0) {
+            self.last_transfer = Some(Instant::now());
         }
         self.http = items;
         self.check_finished(Instant::now());
@@ -1643,7 +1712,19 @@ impl State {
     }
 
     pub fn update(&mut self, msg: Message) -> Vec<Effect> {
+        let counting = self.finish.is_some();
         let mut out = self.update_msg(msg);
+        // The countdown just started: the window may be in the tray or behind
+        // another app, so bring it up and say so where it shows.
+        if let (false, Some(f)) = (counting, self.finish) {
+            if self.window_hidden || !self.window_focused {
+                out.push(Effect::Notify {
+                    title: format!("{} in {} s", f.action.doing(), f.left),
+                    body: "All downloads finished. Open torust to cancel.".into(),
+                });
+            }
+            out.push(Effect::Raise);
+        }
         // Adds and list actions wait for the engine instead of failing.
         if self.engine == EngineState::Starting && out.iter().any(Effect::needs_engine) {
             let (wait, now): (Vec<Effect>, Vec<Effect>) = out.into_iter().partition(Effect::needs_engine);
@@ -1690,7 +1771,10 @@ impl State {
                 }
                 out.push(self.toast(format!("Engine failed to start: {e}"), true));
             }
-            Message::Snapshot(s) => self.apply_snapshot(*s),
+            Message::Snapshot(s) => {
+                self.apply_snapshot(*s);
+                self.sync_alt_pref(&mut out);
+            }
             // Only until the engine's own lists arrive.
             Message::SavedLists(s) => {
                 if self.engine == EngineState::Starting && self.items.is_empty() && self.seeds.is_empty() && self.history.is_empty() {
@@ -2200,7 +2284,12 @@ impl State {
             Message::FormSeedRatio(s) => self.form.seed_ratio = s,
             Message::FormPeerPort(s) => self.form.peer_port = s,
             Message::FormUpnp(on) => self.form.upnp = on,
-            Message::FormOnFinish(a) => self.form.on_finish = a,
+            Message::FormOnFinish(a) => {
+                if a != self.form.on_finish && a == FinishAction::Shutdown {
+                    out.push(Effect::PrepareFinish(a));
+                }
+                self.form.on_finish = a;
+            }
             Message::FormDesktop(d) => self.form.desktop = d,
             Message::PickDir => out.push(Effect::PickDir),
             // Browse… applies the folder at once (after a write check).
@@ -2245,8 +2334,10 @@ impl State {
             Message::ToggleAltSpeed => {
                 let on = !self.bw.alt_active;
                 self.bw.alt_active = on;
-                self.prefs.transfer.bandwidth.alt_on = on;
-                self.engine_transfer.bandwidth.alt_on = on;
+                // Saved only as the switch without a schedule (see `sync_alt_pref`).
+                let keep = on && !self.bw.scheduled;
+                self.prefs.transfer.bandwidth.alt_on = keep;
+                self.engine_transfer.bandwidth.alt_on = keep;
                 if self.engine_ok() {
                     out.push(Effect::SetAltSpeed(on));
                 } else {
@@ -2362,6 +2453,7 @@ impl State {
                 TrayAction::PauseAll => out.extend(self.update_msg(Message::PauseAll)),
                 TrayAction::ResumeAll => out.extend(self.update_msg(Message::ResumeAll)),
                 TrayAction::AltSpeed => out.extend(self.update_msg(Message::ToggleAltSpeed)),
+                TrayAction::CancelFinish => self.finish = None,
                 // the app shell shows the window and quits
                 TrayAction::Show | TrayAction::Quit => {}
             },
@@ -3464,6 +3556,109 @@ mod tests {
         s.update(Message::HttpItems(vec![hitem("h", HttpStatus::Completed, 0, 1)], Instant::now()));
         assert!(s.finish.is_some());
         assert_eq!(s.update(Message::FinishNow), vec![Effect::Finish(FinishAction::Shutdown)]);
+    }
+
+    #[test]
+    fn finish_counts_real_finishes_not_list_lengths() {
+        let mut s = st();
+        s.prefs.on_finish = FinishAction::Shutdown;
+        // A restored torrent downloading; yesterday's direct downloads arrive
+        // in a later list. Pausing it is not "finished".
+        s.update(snap_h(vec![item("a", DownloadStatus::Downloading, 0.5, 9)], vec![hist_item("x")]));
+        s.update(Message::HttpItems(vec![hitem("old1", HttpStatus::Completed, 0, 1), hitem("old2", HttpStatus::Completed, 0, 2)], Instant::now()));
+        s.update(snap_h(vec![item("a", DownloadStatus::Paused, 0.5, 0)], vec![hist_item("x")]));
+        assert!(s.finish.is_none(), "lists arriving are not finishes");
+        // History at its cap: the finished one goes in, the oldest drops out.
+        let full: Vec<HistoryItem> = (0..500).map(|i| hist_item(&format!("h{i}"))).collect();
+        s.update(snap_h(vec![item("b", DownloadStatus::Downloading, 0.5, 9)], full.clone()));
+        let mut after = vec![hist_item("b")];
+        after.extend(full[..499].iter().cloned());
+        s.update(snap_h(vec![], after));
+        assert!(s.finish.is_some(), "a finish at the history cap counts");
+        s.update(Message::FinishCancel);
+        // A history entry removed while the last download runs, and that
+        // download removed (not finished): no countdown.
+        s.update(snap_h(vec![item("c", DownloadStatus::Downloading, 0.5, 9)], vec![hist_item("b")]));
+        s.update(snap_h(vec![item("c", DownloadStatus::Downloading, 0.5, 9)], vec![]));
+        s.update(snap_h(vec![], vec![]));
+        assert!(s.finish.is_none());
+        // A direct download that finishes between two lists counts.
+        s.update(Message::HttpItems(vec![hitem("d", HttpStatus::Running, 10, 3)], Instant::now()));
+        s.update(Message::HttpItems(vec![hitem("d", HttpStatus::Completed, 0, 3), hitem("e", HttpStatus::Completed, 0, 4)], Instant::now()));
+        assert!(s.finish.is_some());
+    }
+
+    #[test]
+    fn finish_countdown_shows_from_the_tray() {
+        let mut s = st();
+        s.prefs.on_finish = FinishAction::Shutdown;
+        s.window_hidden = true;
+        s.update(snap_h(vec![item("a", DownloadStatus::Downloading, 0.5, 9)], vec![]));
+        let fx = s.update(snap_h(vec![], vec![hist_item("a")]));
+        assert!(fx.contains(&Effect::Raise), "{fx:?}");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notify { title, .. } if title == "This computer shuts down in 30 s")), "{fx:?}");
+        let v = s.tray_view();
+        assert_eq!(v.cancel, Some("Cancel shutdown"));
+        assert!(v.tooltip.contains("shuts down in 30 s"));
+        // Ticks raise nothing more; the tray item cancels.
+        let f = s.finish.unwrap();
+        assert!(s.update(Message::FinishTick(f.deadline - Duration::from_secs(5))).is_empty());
+        s.update(Message::Tray(TrayAction::CancelFinish));
+        assert!(s.finish.is_none());
+        assert_eq!(s.tray_view().cancel, None);
+        // Picking Shut down in Settings asks for any permission it needs then.
+        assert_eq!(s.update(Message::FormOnFinish(FinishAction::Shutdown)), vec![Effect::PrepareFinish(FinishAction::Shutdown)]);
+        assert!(s.update(Message::FormOnFinish(FinishAction::Shutdown)).is_empty());
+        assert!(s.update(Message::FormOnFinish(FinishAction::Sleep)).is_empty());
+    }
+
+    #[test]
+    fn keep_awake_lets_go_when_nothing_moves() {
+        let mut s = st();
+        s.prefs.desktop.keep_awake = true;
+        let online = NetworkStatus { online: true, ..Default::default() };
+        let snap = |items: Vec<QueueItem>, net: &NetworkStatus| {
+            Message::Snapshot(Box::new(Snapshot { items, seeds: vec![], history: vec![], net: net.clone(), bw: None, at: Instant::now() }))
+        };
+        assert!(!s.holds_awake(Instant::now()));
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 900)], &online));
+        let now = Instant::now();
+        assert!(s.holds_awake(now));
+        // Stalled (no peers): held for a while, then let go.
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 0)], &online));
+        assert!(s.holds_awake(now));
+        assert!(!s.holds_awake(now + AWAKE_IDLE + Duration::from_secs(1)));
+        // The bound VPN interface went down: let go at once.
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 900)], &NetworkStatus::default()));
+        assert!(!s.holds_awake(Instant::now()));
+    }
+
+    #[test]
+    fn manual_alt_speed_is_not_saved_once_the_schedule_takes_over() {
+        let mut s = st();
+        let bw = |alt_active, scheduled| {
+            Message::Snapshot(Box::new(Snapshot {
+                items: vec![],
+                seeds: vec![],
+                history: vec![],
+                net: NetworkStatus::default(),
+                bw: Some(SpeedState { status: BandwidthStatus { alt_active, scheduled, ..Default::default() }, torrents: HashMap::new() }),
+                at: Instant::now(),
+            }))
+        };
+        // Outside the schedule's hours: the manual "on" is saved.
+        s.update(bw(false, false));
+        s.update(Message::ToggleAltSpeed);
+        assert!(s.prefs.transfer.bandwidth.alt_on);
+        assert!(!s.update(bw(true, false)).iter().any(|e| matches!(e, Effect::SavePrefs(_))));
+        // The schedule switches on and takes over: the saved "on" goes.
+        let fx = s.update(bw(true, true));
+        assert!(!s.prefs.transfer.bandwidth.alt_on);
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(p) if !p.transfer.bandwidth.alt_on)));
+        // A manual switch inside the schedule's hours is not saved either.
+        s.update(Message::ToggleAltSpeed);
+        s.update(Message::ToggleAltSpeed);
+        assert!(s.bw.alt_active && !s.prefs.transfer.bandwidth.alt_on);
     }
 
     #[test]

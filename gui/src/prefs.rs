@@ -28,6 +28,26 @@ impl FinishAction {
             Self::Shutdown => "Shut down",
         }
     }
+
+    /// "<this> in 30 s", for the countdown dialog, notification and tray.
+    pub fn doing(self) -> &'static str {
+        match self {
+            Self::None => "Nothing happens",
+            Self::Quit => "torust quits",
+            Self::Sleep => "This computer goes to sleep",
+            Self::Shutdown => "This computer shuts down",
+        }
+    }
+
+    /// The tray menu item that stops the countdown.
+    pub fn cancel_label(self) -> &'static str {
+        match self {
+            Self::None => "Cancel",
+            Self::Quit => "Cancel quit",
+            Self::Sleep => "Cancel sleep",
+            Self::Shutdown => "Cancel shutdown",
+        }
+    }
 }
 
 /// gui.json `desktop`: how the app sits on the desktop. Read with defaults

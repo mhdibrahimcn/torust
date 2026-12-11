@@ -591,11 +591,12 @@ fn limit_dialog(e: &TorrentLimitEdit) -> El<'_> {
 
 /// The countdown before the finish action (quit, sleep, shut down).
 fn finish_dialog(f: &Finish) -> El<'_> {
-    let (doing, now) = match f.action {
-        FinishAction::Quit => ("torust quits", "Quit now"),
-        FinishAction::Sleep => ("This computer goes to sleep", "Sleep now"),
-        FinishAction::Shutdown => ("This computer shuts down", "Shut down now"),
-        FinishAction::None => ("Nothing happens", "OK"),
+    let doing = f.action.doing();
+    let now = match f.action {
+        FinishAction::Quit => "Quit now",
+        FinishAction::Sleep => "Sleep now",
+        FinishAction::Shutdown => "Shut down now",
+        FinishAction::None => "OK",
     };
     let style: fn(&iced::Theme, button::Status) -> button::Style = if f.action == FinishAction::Shutdown { theme::danger } else { theme::tonal };
     let fg = if f.action == FinishAction::Shutdown { Color::WHITE } else { TEXT };
@@ -1908,7 +1909,11 @@ fn settings_view(s: &State) -> El<'_> {
     let system = system_settings(s);
     let finish = field(
         "Then",
-        "Quit, Sleep and Shut down wait 30 seconds first, so you can cancel.",
+        if cfg!(target_os = "macos") {
+            "Quit, Sleep and Shut down wait 30 seconds first, so you can cancel. For Shut down, macOS asks once to let torust control System Events."
+        } else {
+            "Quit, Sleep and Shut down wait 30 seconds first, so you can cancel."
+        },
         segmented_on(
             FinishAction::ALL.iter().map(|a| (*a, a.label().to_string(), None, f.on_finish == *a)).collect(),
             Message::FormOnFinish,

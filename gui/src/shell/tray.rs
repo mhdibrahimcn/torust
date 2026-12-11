@@ -1,5 +1,6 @@
 //! The tray / menu bar icon: total speeds in the tooltip, and a menu with
-//! Show torust, Pause all, Resume all, Alternative speed and Quit.
+//! Show torust, Pause all, Resume all, Alternative speed and Quit, and a
+//! Cancel item on top while the "all downloads finished" countdown runs.
 //!
 //! Created on the main thread once the event loop runs (macOS requires that;
 //! Windows pumps the icon's messages on the creating thread). Linux uses the
@@ -17,6 +18,8 @@ pub enum TrayAction {
     PauseAll,
     ResumeAll,
     AltSpeed,
+    /// Stop the finish-action countdown.
+    CancelFinish,
     Quit,
 }
 
@@ -28,6 +31,8 @@ pub struct TrayView {
     pub can_pause: bool,
     pub can_resume: bool,
     pub alt: bool,
+    /// The countdown's Cancel item ("Cancel shutdown"), while it runs.
+    pub cancel: Option<&'static str>,
 }
 
 type Bus = (UnboundedSender<TrayAction>, Mutex<Option<UnboundedReceiver<TrayAction>>>);
@@ -50,6 +55,7 @@ const PAUSE: &str = "pause-all";
 const RESUME: &str = "resume-all";
 const ALT: &str = "alt-speed";
 const QUIT: &str = "quit";
+const CANCEL: &str = "cancel-finish";
 
 /// tray-icon calls these on its own threads (or the main thread): they only
 /// post to the channel.
@@ -62,6 +68,7 @@ fn install_handlers() {
                 PAUSE => TrayAction::PauseAll,
                 RESUME => TrayAction::ResumeAll,
                 ALT => TrayAction::AltSpeed,
+                CANCEL => TrayAction::CancelFinish,
                 QUIT => TrayAction::Quit,
                 _ => return,
             };
@@ -86,6 +93,9 @@ pub struct Tray {
     pause: MenuItem,
     resume: MenuItem,
     alt: CheckMenuItem,
+    menu: Menu,
+    cancel: MenuItem,
+    cancel_sep: PredefinedMenuItem,
     shown: TrayView,
 }
 
@@ -100,17 +110,23 @@ impl Tray {
         let menu = Menu::new();
         menu.append_items(&[&show, &PredefinedMenuItem::separator(), &pause, &resume, &alt, &PredefinedMenuItem::separator(), &quit])
             .map_err(|e| e.to_string())?;
+        let cancel = MenuItem::with_id(CANCEL, "Cancel", true, None);
+        let cancel_sep = PredefinedMenuItem::separator();
         let rgba = logo_rgba(ICON_PX).ok_or("could not draw the tray icon")?;
         let image = Icon::from_rgba(rgba, ICON_PX, ICON_PX).map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new()
             .with_id("torust")
             .with_icon(image)
             .with_tooltip(&v.tooltip)
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { icon, pause, resume, alt, shown: v.clone() })
+        let t = Self { icon, pause, resume, alt, menu, cancel, cancel_sep, shown: v.clone() };
+        if v.cancel.is_some() {
+            t.set_cancel(v.cancel);
+        }
+        Ok(t)
     }
 
     /// Cheap when nothing changed (called after every update).
@@ -130,7 +146,27 @@ impl Tray {
         if self.shown.alt != v.alt {
             self.alt.set_checked(v.alt);
         }
+        match (self.shown.cancel, v.cancel) {
+            (None, Some(_)) | (Some(_), None) => self.set_cancel(v.cancel),
+            (Some(a), Some(b)) if a != b => self.cancel.set_text(b),
+            _ => {}
+        }
         self.shown = v.clone();
+    }
+
+    /// Put the Cancel item (and a separator) on top of the menu, or take
+    /// them out.
+    fn set_cancel(&self, label: Option<&str>) {
+        match label {
+            Some(l) => {
+                self.cancel.set_text(l);
+                let _ = self.menu.insert_items(&[&self.cancel, &self.cancel_sep], 0);
+            }
+            None => {
+                let _ = self.menu.remove(&self.cancel);
+                let _ = self.menu.remove(&self.cancel_sep);
+            }
+        }
     }
 }
 

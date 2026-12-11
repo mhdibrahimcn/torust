@@ -302,29 +302,75 @@ fn http_op(m: &Arc<HttpManager>, op: HttpOp) -> Option<Message> {
     None
 }
 
-/// Sleep or shut the computer down. Errors are logged (the app is closing
-/// or about to sleep, nobody would see a toast).
-pub fn system_action(a: FinishAction) {
-    let cmd: Option<(&str, Vec<&str>)> = match a {
-        FinishAction::None | FinishAction::Quit => None,
-        #[cfg(target_os = "macos")]
-        FinishAction::Sleep => Some(("pmset", vec!["sleepnow"])),
-        #[cfg(target_os = "macos")]
-        FinishAction::Shutdown => Some(("osascript", vec!["-e", "tell application \"System Events\" to shut down"])),
-        #[cfg(target_os = "windows")]
-        FinishAction::Sleep => Some(("rundll32.exe", vec!["powrprof.dll,SetSuspendState", "0,1,0"])),
-        #[cfg(target_os = "windows")]
-        FinishAction::Shutdown => Some(("shutdown", vec!["/s", "/t", "0"])),
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        FinishAction::Sleep => Some(("systemctl", vec!["suspend"])),
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        FinishAction::Shutdown => Some(("systemctl", vec!["poweroff"])),
-    };
-    if let Some((prog, args)) = cmd {
-        if let Err(e) = std::process::Command::new(prog).args(&args).spawn() {
-            eprintln!("torust: {prog} failed: {e}");
-        }
+/// macOS: shutting down goes through System Events, which needs the user's
+/// one-time Automation consent for torust.
+#[cfg(target_os = "macos")]
+const MAC_SHUTDOWN: &str = "tell application \"System Events\" to shut down";
+/// A harmless System Events call: asks for that consent while the user is
+/// in Settings, not at the end of an unattended download.
+#[cfg(target_os = "macos")]
+const MAC_CONSENT_PROBE: &str = "tell application \"System Events\" to count processes";
+
+/// Run a command to its end; Err says why it failed.
+#[cfg(not(target_os = "windows"))]
+fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
+    let out = std::process::Command::new(prog).args(args).output().map_err(|e| format!("{prog}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
     }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if err.is_empty() { format!("{prog} exited with {}", out.status) } else { err })
+}
+
+/// Sleep without hibernating: rundll32 does not pass SetSuspendState's
+/// three BOOLEANs, so it hibernated wherever hibernation is on.
+#[cfg(target_os = "windows")]
+fn windows_sleep() -> Result<(), String> {
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn SetSuspendState(hibernate: u8, force: u8, wakeup_events_disabled: u8) -> u8;
+    }
+    // SAFETY: a plain Win32 call taking three BOOLEANs by value.
+    if unsafe { SetSuspendState(0, 0, 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+/// Sleep or shut the computer down; waits for the command so a failure can
+/// be reported.
+pub fn system_action(a: FinishAction) -> Result<(), String> {
+    match a {
+        FinishAction::None | FinishAction::Quit => Ok(()),
+        #[cfg(target_os = "macos")]
+        FinishAction::Sleep => run_cmd("pmset", &["sleepnow"]),
+        #[cfg(target_os = "macos")]
+        FinishAction::Shutdown => run_cmd("osascript", &["-e", MAC_SHUTDOWN]),
+        #[cfg(target_os = "windows")]
+        FinishAction::Sleep => windows_sleep(),
+        #[cfg(target_os = "windows")]
+        FinishAction::Shutdown => std::process::Command::new("shutdown")
+            .args(["/s", "/t", "0"])
+            .status()
+            .map_err(|e| e.to_string())
+            .and_then(|s| if s.success() { Ok(()) } else { Err(format!("shutdown exited with {s}")) }),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        FinishAction::Sleep => run_cmd("systemctl", &["suspend"]),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        FinishAction::Shutdown => run_cmd("systemctl", &["poweroff"]),
+    }
+}
+
+/// The user picked an action that needs a permission first: ask now, while
+/// they are there (macOS Automation consent for Shut down). Err = refused.
+pub fn prepare_system_action(a: FinishAction) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if a == FinishAction::Shutdown {
+        return run_cmd("osascript", &["-e", MAC_CONSENT_PROBE]);
+    }
+    let _ = a;
+    Ok(())
 }
 
 /// `at` is taken before reading, so a snapshot whose `at` is later than an
@@ -842,6 +888,16 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
         }), id),
         // The app shell runs it (it may close the window first).
         Effect::Finish(_) => Task::none(),
+        Effect::PrepareFinish(a) if !demo => Task::future(async move {
+            match tokio::task::spawn_blocking(move || prepare_system_action(a)).await {
+                Ok(Err(e)) => Message::Toast(
+                    format!("macOS did not let torust shut down the computer ({e}). Allow it in System Settings, Privacy & Security, Automation"),
+                    true,
+                ),
+                _ => Message::Noop,
+            }
+        }),
+        Effect::PrepareFinish(_) => Task::none(),
         Effect::ApplyNetwork(iface) => match queue {
             Some(q) => Task::future(async move {
                 let patch = NetworkOptions { interface: Some(iface.unwrap_or_default()), ..Default::default() };

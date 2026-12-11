@@ -20,7 +20,7 @@ use iced::{event, window, Element, Event, Size, Subscription, Task};
 use shell::tray::{Tray, TrayAction};
 use prefs::FinishAction;
 use state::{EngineState, Message, State};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use torust::engine::Queue;
 
 // Faster than the system allocator for view rebuilds and peer churn.
@@ -113,7 +113,7 @@ impl App {
         }
         let d = self.state.prefs.desktop;
         if let Some(a) = self.awake.as_mut() {
-            a.set(d.keep_awake && self.state.busy());
+            a.set(d.keep_awake && self.state.holds_awake(Instant::now()));
         }
         let want = d.tray && self.state.tray_host == Some(true);
         match (&mut self.tray, want) {
@@ -166,7 +166,12 @@ impl App {
             };
             tokio::join!(torrents, direct);
             if let Some(a) = then {
-                engine::system_action(a);
+                // The window is gone by now: say it in a notification.
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || engine::system_action(a)).await {
+                    eprintln!("torust: {} failed: {e}", a.label());
+                    crate::shell::notify::send(format!("Could not {}", a.label().to_lowercase()), e);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             }
         })
         .then(|_| iced::exit())
@@ -204,8 +209,10 @@ impl App {
                 return match a {
                     FinishAction::None => Task::none(),
                     FinishAction::Sleep => Task::future(async move {
-                        let _ = tokio::task::spawn_blocking(move || engine::system_action(a)).await;
-                        Message::Noop
+                        match tokio::task::spawn_blocking(move || engine::system_action(a)).await {
+                            Ok(Err(e)) => Message::Toast(format!("Could not sleep: {e}"), true),
+                            _ => Message::Noop,
+                        }
                     }),
                     FinishAction::Quit => self.close(None),
                     FinishAction::Shutdown => self.close(Some(a)),
