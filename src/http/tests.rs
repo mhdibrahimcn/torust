@@ -1104,3 +1104,69 @@ async fn zrt_size_hint_trims_the_wave() {
     assert_eq!(wave, 1, "one chunk past the probe's for a 3 MiB hint");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A server that takes two connections per client (and refuses the rest,
+/// like the Hetzner speed-test mirrors): both stay busy the whole time. No
+/// slot sits empty between segments, and a refusal never drops the count
+/// for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conn_limited_server_keeps_every_slot_busy() {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_env("TORUST_TEST_LOG")).with_test_writer().try_init();
+    const RATE: u64 = 4 * MIB;
+    let body = pattern_body(32 * MIB, 72);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(RATE), conn_limit: Some(2), ..Default::default() }).await;
+    let dir = temp_dir("conn-limit-busy");
+    let progress = Progress::new();
+    let (p2, stop) = (progress.clone(), CancellationToken::new());
+    let stop2 = stop.clone();
+    let samples = tokio::spawn(async move {
+        let mut v = vec![];
+        while !stop2.is_cancelled() {
+            v.push(p2.connections());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        v
+    });
+    let t0 = std::time::Instant::now();
+    let p = download::run(&DownloadRequest::new(s.url("/two.bin")), &opts(&dir, 16), &progress, &CancellationToken::new()).await.unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    stop.cancel();
+    let v = samples.await.unwrap();
+    assert_same_file(&p, &body);
+    // Skip the start (probe, refused first wave).
+    let tail = &v[v.len().min(25)..];
+    let full = tail.iter().filter(|c| **c >= 2).count() as f64 / tail.len().max(1) as f64;
+    let idle = tail.iter().filter(|c| **c == 0).count() as f64 / tail.len().max(1) as f64;
+    let ideal = (32 * MIB) as f64 / (2 * RATE) as f64;
+    println!("conn-limited: {secs:.2} s (ideal {ideal:.1} s), both slots busy {:.0}%, none {:.0}%", full * 100.0, idle * 100.0);
+    // Before the count could grow back: stuck at one, both busy 0%, ~1.9x.
+    assert!(idle < 0.05, "no connection open {:.0}% of the time", idle * 100.0);
+    assert!(full > 0.5, "both slots busy only {:.0}% of the time", full * 100.0);
+    assert!(secs < ideal * 1.5, "{secs:.2} s vs ideal {ideal:.1} s");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A server that takes one request every 2 s (burst 2) and refuses the rest
+/// (nginx limit_req): the refused ranges are fetched with as few requests
+/// as possible, not one 2 MiB piece per accepted request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rate_limited_server_gets_few_long_requests() {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_env("TORUST_TEST_LOG")).with_test_writer().try_init();
+    const RATE: u64 = 8 * MIB;
+    let body = pattern_body(32 * MIB, 73);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(RATE), req_rate: Some((Duration::from_secs(2), 2)), ..Default::default() }).await;
+    let dir = temp_dir("rate-limit");
+    let t0 = std::time::Instant::now();
+    let p = tokio::time::timeout(Duration::from_secs(60), fetch(&DownloadRequest::new(s.url("/rate.bin")), &opts(&dir, 16)))
+        .await
+        .expect("finishes")
+        .unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    assert_same_file(&p, &body);
+    // One connection alone needs 4 s, plus ~3.5 s for the probe the first
+    // wave's refusals push back. One request per 2 MiB piece (no merging):
+    // about 30 s.
+    println!("rate-limited: {secs:.2} s, {} requests", s.log.lock().len());
+    assert!(secs < 15.0, "{secs:.2} s");
+    let _ = std::fs::remove_dir_all(&dir);
+}

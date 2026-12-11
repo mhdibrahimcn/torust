@@ -165,6 +165,31 @@ impl Shared {
         let mut http_events = self.http.subscribe();
         let mut http_open = true;
         loop {
+            // While the torrent queue starts (launch, a settings restart),
+            // direct downloads keep running: keep pushing those.
+            while matches!(&*slots.borrow_and_update(), Slot::Starting) {
+                let due = throttle.deadline();
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    r = slots.changed() => {
+                        if r.is_err() { return; }
+                    }
+                    _ = async { tokio::time::sleep_until(due.unwrap().into()).await }, if due.is_some() => {
+                        throttle.mark(Instant::now());
+                        listener.on_snapshot(self.snapshot());
+                    }
+                    ev = http_events.recv(), if http_open => {
+                        match ev {
+                            Ok(ev) => self.http_event(listener.as_ref(), ev),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => http_open = false,
+                        }
+                        if throttle.changed(Instant::now()) {
+                            listener.on_snapshot(self.snapshot());
+                        }
+                    }
+                }
+            }
             let q = tokio::select! {
                 _ = cancel.cancelled() => return,
                 q = self.queue() => q,

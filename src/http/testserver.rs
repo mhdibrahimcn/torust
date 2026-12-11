@@ -90,6 +90,9 @@ pub struct Cfg {
     pub probe_delay: Option<Duration>,
     /// At most this many requests at once; more get 503 (no Retry-After).
     pub conn_limit: Option<u64>,
+    /// At most one accepted request per this long, burst of `.1`; the rest
+    /// get 503 (nginx limit_req, as on the Hetzner speed-test mirrors).
+    pub req_rate: Option<(Duration, u32)>,
 }
 
 impl Default for Cfg {
@@ -117,6 +120,7 @@ impl Default for Cfg {
             probe_fail: 0,
             probe_delay: None,
             conn_limit: None,
+            req_rate: None,
         }
     }
 }
@@ -138,6 +142,8 @@ pub struct Server {
     /// Requests being served now, and the most ever at once.
     pub live: AtomicU64,
     pub max_live: AtomicU64,
+    /// req_rate's bucket: (tokens, last refill).
+    bucket: Mutex<Option<(f64, std::time::Instant)>>,
 }
 
 struct Live<'a>(&'a AtomicU64);
@@ -160,6 +166,7 @@ impl Server {
             used_sigs: Mutex::new(Default::default()),
             live: AtomicU64::new(0),
             max_live: AtomicU64::new(0),
+            bucket: Mutex::new(None),
         });
         let s2 = s.clone();
         tokio::spawn(async move {
@@ -254,6 +261,18 @@ impl Server {
             }
             if fail.is_none() && c.conn_limit.is_some_and(|l| now > l) {
                 fail = Some(0);
+            }
+            if let Some((every, burst)) = c.req_rate.filter(|_| fail.is_none()) {
+                let mut b = self.bucket.lock();
+                let t = std::time::Instant::now();
+                let (tokens, at) = b.get_or_insert((burst as f64, t));
+                *tokens = (*tokens + t.duration_since(*at).as_secs_f64() / every.as_secs_f64()).min(burst as f64);
+                *at = t;
+                if *tokens >= 1.0 {
+                    *tokens -= 1.0;
+                } else {
+                    fail = Some(0);
+                }
             }
             (c.clone(), cut, fail, spec_body)
         };

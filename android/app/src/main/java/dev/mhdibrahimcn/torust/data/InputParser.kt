@@ -64,13 +64,29 @@ object InputParser {
      * "Page title\nhttps://..."). Sentence punctuation around a link is dropped.
      */
     fun extractLink(text: String): String? {
-        val tokens = text.split(Regex("\\s+")).map { it.trimStart('(', '<', '"', '\'', '[').trimEnd(*TRAILING) }
+        val tokens = text.split(Regex("\\s+")).map { trimLinkEnd(it.trimStart('(', '<', '"', '\'', '[')) }
         return tokens.firstOrNull { it.startsWith("magnet:?", true) }
             ?: tokens.firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }
             ?: text.trim().takeIf { parse(it).kind == InputKind.INFO_HASH }
     }
 
-    private val TRAILING = charArrayOf('.', ',', ';', ':', '!', '?', ')', '>', '"', '\'', ']')
+    private val TRAILING = charArrayOf('.', ',', ';', ':', '!', '?', '>', '"', '\'')
+
+    /** Drops sentence punctuation after a link; a ')' or ']' only when the link has no '(' / '[' for it. */
+    private fun trimLinkEnd(token: String): String {
+        var s = token
+        while (s.isNotEmpty()) {
+            val c = s.last()
+            val unmatched = when (c) {
+                ')' -> s.count { it == '(' } < s.count { it == ')' }
+                ']' -> s.count { it == '[' } < s.count { it == ']' }
+                else -> c in TRAILING
+            }
+            if (!unmatched) return s
+            s = s.dropLast(1)
+        }
+        return s
+    }
 
     /** The link without its #fragment, for duplicate checks. */
     fun sameLink(a: String, b: String): Boolean = a.trim().substringBefore('#') == b.trim().substringBefore('#')

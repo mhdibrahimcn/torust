@@ -75,6 +75,8 @@ class InputParserTest {
         // Chrome shares "title\nurl"; other apps wrap links in sentences.
         assertEquals("https://ash-speed.hetzner.com/100MB.bin", InputParser.extractLink("Hetzner speed test\nhttps://ash-speed.hetzner.com/100MB.bin"))
         assertEquals("https://x.org/a.iso", InputParser.extractLink("get it (https://x.org/a.iso)."))
+        assertEquals("https://en.wikipedia.org/wiki/Foo_(bar)", InputParser.extractLink("see https://en.wikipedia.org/wiki/Foo_(bar)"))
+        assertEquals("https://en.wikipedia.org/wiki/Foo_(bar)", InputParser.extractLink("(https://en.wikipedia.org/wiki/Foo_(bar)),"))
         assertTrue(InputParser.sameLink("https://x.org/a.iso#sha256=ab", " https://x.org/a.iso"))
         val p = InputParser.parse("https://www.example.com/dl/My%20File.iso?token=1")
         assertEquals(InputKind.HTTP_URL, p.kind)

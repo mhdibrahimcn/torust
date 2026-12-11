@@ -47,6 +47,22 @@ const STEAL_MIN_SECONDS: f64 = 0.75;
 const STEAL_DEAD_TTFB: f64 = 2.0;
 /// How often the scheduler samples each connection's speed.
 const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// After a 503/429 cut the connection count, try one more connection again
+/// once the server went this long without refusing one; doubled (up to
+/// REGROW_MAX) each time it refuses the extra one too. A refusal is often
+/// only the server still counting a connection that just closed (a finished
+/// segment, a dropped zero-RTT range), not its real limit.
+const REGROW_FIRST: Duration = Duration::from_millis(500);
+const REGROW_MAX: Duration = Duration::from_secs(8);
+/// A refusal this soon after a segment finished is most likely the server
+/// still counting that connection: the count stays, and the refused range
+/// is tried again after LAG_RETRY, doubled per try, LAG_TRIES times before
+/// the count is cut.
+const LAG_WINDOW: Duration = Duration::from_secs(1);
+const LAG_RETRY: Duration = Duration::from_millis(100);
+const LAG_TRIES: u32 = 3;
+/// Refused with nothing else running: wait this long before trying again.
+const ALONE_RETRY: Duration = Duration::from_secs(1);
 /// A connection this many samples old, slower than SLOW_FRACTION of the
 /// median, reconnects (a new TCP connection often lands on a faster path or
 /// backend). At most SLOW_RESTARTS times per segment.
@@ -887,6 +903,8 @@ struct Ctx {
     progress: Arc<Progress>,
     limiter: Arc<Limiter>,
     retries_left: AtomicU32,
+    /// Segment workers alive, waiting out a retry included.
+    workers: AtomicUsize,
     /// The probe's time to first byte (for segments that start on it).
     probe_ttfb_ms: u64,
     /// One client per bonded interface (or just the default one).
@@ -1043,6 +1061,14 @@ async fn take_speculative(sp: Speculative, chk: &SpecCheck, cancel: &Cancellatio
 }
 
 async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<First>, cancel: CancellationToken) -> Result<(), DlError> {
+    struct Alive<'a>(&'a AtomicUsize);
+    impl Drop for Alive<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+    ctx.workers.fetch_add(1, SeqCst);
+    let _alive = Alive(&ctx.workers);
     let mut first = first;
     let mut attempt = 0u32;
     // Where the last error happened: progress since then earns the retries back.
@@ -1108,9 +1134,11 @@ async fn segment_worker(ctx: Arc<Ctx>, seg: Arc<Seg>, first: Option<First>, canc
                 tracing::debug!(target: "torust::http", "speculative range at {pos_before} broke before data: {e}");
                 continue;
             }
-            // Others are still downloading: give the segment back instead
-            // of hammering a server that limits connections.
-            Err(DlError::Status { code: 429 | 503, .. }) if ctx.progress.connections.load(SeqCst) > 0 => return Err(DlError::Yield),
+            // Other workers are around (downloading, or waiting to retry
+            // too): give the segment back and let the scheduler pace the
+            // retries, instead of each one hammering a server that limits
+            // connections or requests on its own.
+            Err(DlError::Status { code: 429 | 503, .. }) if ctx.workers.load(SeqCst) > 1 => return Err(DlError::Yield),
             Err(e) if e.retryable() => {
                 let pos = seg.pos.load(SeqCst);
                 // A connection that moved REFILL_AFTER since its last error
@@ -1159,6 +1187,108 @@ impl SidecarWriter {
 
 /// `firsts[i]` is what segment i starts with; segments from `queued` start
 /// only as connections free up (at most `cap` run at once), in order.
+type Workers = tokio::task::JoinSet<(usize, Result<(), DlError>)>;
+
+/// Put one more connection to work: a segment given back (or not started
+/// yet) first, else a split of the one that would finish last. False when
+/// nothing is worth splitting. `merge`: the server has refused connections;
+/// such servers often cap requests per second too (nginx limit_req), so a
+/// queued range takes every queued range right after it, and one accepted
+/// request covers the lot.
+#[allow(clippy::too_many_arguments)]
+fn fill_slot(
+    ctx: &Arc<Ctx>,
+    segs: &mut Vec<Arc<Seg>>,
+    rates: &mut Vec<Rate>,
+    active: &mut HashSet<usize>,
+    orphans: &mut Vec<usize>,
+    set: &mut Workers,
+    workers_cancel: &CancellationToken,
+    merge: bool,
+) -> bool {
+    if merge {
+        // The lowest one first: it takes the whole run after it.
+        orphans.sort_by_key(|o| std::cmp::Reverse(segs[*o].pos.load(SeqCst)));
+    }
+    if let Some(o) = orphans.pop() {
+        while merge {
+            let end = segs[o].end.load(SeqCst);
+            let Some(k) = orphans.iter().position(|b| segs[*b].pos.load(SeqCst) == end && segs[*b].remaining() > 0) else { break };
+            let b = orphans.remove(k);
+            segs[o].end.store(segs[b].end.load(SeqCst), SeqCst);
+            segs[b].end.store(end, SeqCst);
+        }
+        let (c, s2, tok) = (ctx.clone(), segs[o].clone(), workers_cancel.clone());
+        rates[o] = Rate::default();
+        set.spawn(async move { (o, segment_worker(c, s2, None, tok).await) });
+        active.insert(o);
+        return true;
+    }
+    // Work stealing: split the segment that would finish last.
+    let idx: Vec<usize> = active.iter().copied().collect();
+    let speeds: Vec<f64> = idx.iter().map(|j| rates[*j].ewma).collect();
+    // A new connection's speed: the median of those past their
+    // ramp-up (of all moving ones early on).
+    let settled: Vec<f64> = idx
+        .iter()
+        .filter(|j| rates[**j].samples >= slow_after_samples(segs[**j].ttfb_ms.load(SeqCst)) && rates[**j].ewma > 0.0)
+        .map(|j| rates[*j].ewma)
+        .collect();
+    let known: Vec<f64> = speeds.iter().copied().filter(|v| *v > 0.0).collect();
+    let fresh = if !settled.is_empty() { median(settled) } else if known.is_empty() { 0.0 } else { median(known) };
+    // Connections still ramping up are counted at that speed (at
+    // least), or every split would be split again right away.
+    let views: Vec<(u64, u64, f64)> = idx
+        .iter()
+        .zip(&speeds)
+        .map(|(j, v)| {
+            let ramping = rates[*j].samples < slow_after_samples(segs[*j].ttfb_ms.load(SeqCst));
+            // Past it, a stalled one (0 B/s) is the first to split.
+            let v = if ramping { v.max(fresh) } else { *v };
+            (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst), v)
+        })
+        .collect();
+    let pick = if fresh > 0.0 {
+        // A new connection moves nothing for about its time to
+        // first byte, then ramps up for a few more round trips.
+        // Every connection so far, finished ones included.
+        let ttfbs: Vec<f64> = segs
+            .iter()
+            .map(|s| s.ttfb_ms.load(SeqCst))
+            .filter(|t| *t != TTFB_UNKNOWN)
+            .map(|t| t as f64 / 1000.0)
+            .collect();
+        pick_steal_timed(&views, fresh, STEAL_DEAD_TTFB * median(ttfbs))
+    } else {
+        // No speed yet (a fast start): plain halving.
+        pick_steal(&views.iter().map(|(p, e, _)| (*p, *e)).collect::<Vec<_>>())
+    };
+    if let Some((k, mid)) = pick {
+        let victim = &segs[idx[k]];
+        let old_end = victim.end.load(SeqCst);
+        // Only if the victim has not passed the split meanwhile.
+        if victim.pos.load(SeqCst) + MIN_STEAL <= mid && old_end > mid {
+            victim.end.store(mid, SeqCst);
+            let ns = Seg::new(mid, mid, old_end);
+            let mut load = vec![0usize; ctx.paths.len()];
+            for j in active.iter() {
+                let n = load.len();
+                load[segs[*j].path.load(SeqCst) % n] += 1;
+            }
+            let best = (0..load.len()).min_by_key(|p| load[*p]).unwrap_or(0);
+            ns.path.store(best, SeqCst);
+            segs.push(ns.clone());
+            rates.push(Rate::default());
+            let j = segs.len() - 1;
+            let (c, tok) = (ctx.clone(), workers_cancel.clone());
+            set.spawn(async move { (j, segment_worker(c, ns, None, tok).await) });
+            active.insert(j);
+            return true;
+        }
+    }
+    false
+}
+
 async fn run_segmented(
     ctx: Arc<Ctx>,
     segs: Vec<Arc<Seg>>,
@@ -1170,7 +1300,7 @@ async fn run_segmented(
 ) -> Result<(), DlError> {
     let mut segs = segs;
     let workers_cancel = cancel.child_token();
-    let mut set: tokio::task::JoinSet<(usize, Result<(), DlError>)> = tokio::task::JoinSet::new();
+    let mut set: Workers = tokio::task::JoinSet::new();
     let mut active: HashSet<usize> = HashSet::new();
     let mut firsts = firsts;
     firsts.resize_with(segs.len(), || None);
@@ -1200,27 +1330,57 @@ async fn run_segmented(
     let mut sample = tokio::time::interval(SAMPLE_EVERY);
     sample.tick().await;
     let mut rates: Vec<Rate> = vec![Rate::default(); segs.len()];
-    // After a 503/429 the connection count stays at what the server accepted.
+    // After a 503/429 the connection count drops to what the server
+    // accepted, then grows back one at a time (see REGROW_FIRST).
+    let ceiling = cap;
     let mut cap = cap;
+    let mut regrow_wait = REGROW_FIRST;
+    let mut last_yield: Option<Instant> = None;
+    let mut last_regrow: Option<Instant> = None;
+    let mut last_done: Option<Instant> = None;
+    let mut lag_tries = 0u32;
+    let mut hold_until: Option<Instant> = None;
+    let mut refused = false;
     loop {
         tokio::select! {
-            joined = set.join_next() => {
+            // With every worker gone but a retry pending, wait for the retry.
+            joined = set.join_next(), if !set.is_empty() || hold_until.is_none() || fatal.is_some() || cancel.is_cancelled() => {
                 let Some(joined) = joined else { break };
                 let (i, res) = joined.map_err(|e| DlError::Fatal(format!("worker crashed: {e}")))?;
                 active.remove(&i);
                 let free = match res {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        last_done = Some(Instant::now());
+                        lag_tries = 0;
+                        true
+                    }
                     Err(DlError::Yield) => {
                         orphans.push(i);
-                        cap = active.len().max(1);
-                        tracing::debug!(target: "torust::http", "server limits connections, keeping {cap}");
-                        if active.is_empty() {
-                            // Nobody left to hand it to: retry it after a pause.
-                            sleep_or_cancel(Duration::from_secs(1), cancel).await.ok();
-                            true
+                        refused = true;
+                        let now = Instant::now();
+                        // Not while a grown count is on trial: then the
+                        // refusal is the answer.
+                        let trial = last_regrow.is_some();
+                        if !trial && lag_tries < LAG_TRIES && last_done.is_some_and(|t| now.duration_since(t) < LAG_WINDOW) {
+                            hold_until = Some(now + LAG_RETRY * (1 << lag_tries));
+                            lag_tries += 1;
+                            tracing::debug!(target: "torust::http", "refused right after a segment finished, trying again shortly");
                         } else {
-                            false
+                            cap = active.len().max(1);
+                            // The extra connection was refused as well: wait
+                            // longer before the next one.
+                            if last_regrow.is_some_and(|t| now.duration_since(t) < regrow_wait) {
+                                regrow_wait = (regrow_wait * 2).min(REGROW_MAX);
+                                last_regrow = None;
+                            }
+                            last_yield = Some(now);
+                            tracing::debug!(target: "torust::http", "server limits connections, keeping {cap}");
                         }
+                        if active.is_empty() && hold_until.is_none() {
+                            // Nobody left to hand it to: retry it after a pause.
+                            hold_until = Some(now + ALONE_RETRY);
+                        }
+                        false
                     }
                     Err(DlError::Cancelled) => false,
                     Err(e) => {
@@ -1231,79 +1391,44 @@ async fn run_segmented(
                         false
                     }
                 };
-                if !free || fatal.is_some() || cancel.is_cancelled() || active.len() >= cap {
+                if !free || fatal.is_some() || cancel.is_cancelled() || active.len() >= cap || hold_until.is_some() {
                     continue;
                 }
-                if let Some(o) = orphans.pop() {
-                    let (c, s2, tok) = (ctx.clone(), segs[o].clone(), workers_cancel.clone());
-                    rates[o] = Rate::default();
-                    set.spawn(async move { (o, segment_worker(c, s2, None, tok).await) });
-                    active.insert(o);
-                    continue;
-                }
-                // Work stealing: split the segment that would finish last.
-                let idx: Vec<usize> = active.iter().copied().collect();
-                let speeds: Vec<f64> = idx.iter().map(|j| rates[*j].ewma).collect();
-                // A new connection's speed: the median of those past their
-                // ramp-up (of all moving ones early on).
-                let settled: Vec<f64> = idx
-                    .iter()
-                    .filter(|j| rates[**j].samples >= slow_after_samples(segs[**j].ttfb_ms.load(SeqCst)) && rates[**j].ewma > 0.0)
-                    .map(|j| rates[*j].ewma)
-                    .collect();
-                let known: Vec<f64> = speeds.iter().copied().filter(|v| *v > 0.0).collect();
-                let fresh = if !settled.is_empty() { median(settled) } else if known.is_empty() { 0.0 } else { median(known) };
-                // Connections still ramping up are counted at that speed (at
-                // least), or every split would be split again right away.
-                let views: Vec<(u64, u64, f64)> = idx
-                    .iter()
-                    .zip(&speeds)
-                    .map(|(j, v)| {
-                        let ramping = rates[*j].samples < slow_after_samples(segs[*j].ttfb_ms.load(SeqCst));
-                        // Past it, a stalled one (0 B/s) is the first to split.
-                        let v = if ramping { v.max(fresh) } else { *v };
-                        (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst), v)
-                    })
-                    .collect();
-                let pick = if fresh > 0.0 {
-                    // A new connection moves nothing for about its time to
-                    // first byte, then ramps up for a few more round trips.
-                    // Every connection so far, finished ones included.
-                    let ttfbs: Vec<f64> = segs
-                        .iter()
-                        .map(|s| s.ttfb_ms.load(SeqCst))
-                        .filter(|t| *t != TTFB_UNKNOWN)
-                        .map(|t| t as f64 / 1000.0)
-                        .collect();
-                    pick_steal_timed(&views, fresh, STEAL_DEAD_TTFB * median(ttfbs))
-                } else {
-                    // No speed yet (a fast start): plain halving.
-                    pick_steal(&views.iter().map(|(p, e, _)| (*p, *e)).collect::<Vec<_>>())
-                };
-                if let Some((k, mid)) = pick {
-                    let victim = &segs[idx[k]];
-                    let old_end = victim.end.load(SeqCst);
-                    // Only if the victim has not passed the split meanwhile.
-                    if victim.pos.load(SeqCst) + MIN_STEAL <= mid && old_end > mid {
-                        victim.end.store(mid, SeqCst);
-                        let ns = Seg::new(mid, mid, old_end);
-                        let mut load = vec![0usize; ctx.paths.len()];
-                        for j in &active {
-                            let n = load.len();
-                            load[segs[*j].path.load(SeqCst) % n] += 1;
-                        }
-                        let best = (0..load.len()).min_by_key(|p| load[*p]).unwrap_or(0);
-                        ns.path.store(best, SeqCst);
-                        segs.push(ns.clone());
-                        rates.push(Rate::default());
-                        let j = segs.len() - 1;
-                        let (c, tok) = (ctx.clone(), workers_cancel.clone());
-                        set.spawn(async move { (j, segment_worker(c, ns, None, tok).await) });
-                        active.insert(j);
-                    }
+                fill_slot(&ctx, &mut segs, &mut rates, &mut active, &mut orphans, &mut set, &workers_cancel, refused);
+            }
+            // Stopped while waiting to retry with no worker left: end now.
+            _ = cancel.cancelled(), if hold_until.is_some() && set.is_empty() => {
+                hold_until = None;
+            }
+            _ = async { tokio::time::sleep_until(hold_until.unwrap().into()).await }, if hold_until.is_some() => {
+                hold_until = None;
+                if fatal.is_none() && !cancel.is_cancelled() {
+                    while active.len() < cap && fill_slot(&ctx, &mut segs, &mut rates, &mut active, &mut orphans, &mut set, &workers_cancel, refused) {}
                 }
             }
             _ = sample.tick() => {
+                if fatal.is_none() && !cancel.is_cancelled() {
+                    let now = Instant::now();
+                    // A grown count that drew no refusal: the next one may
+                    // come soon again.
+                    if last_regrow.is_some_and(|t| now.duration_since(t) >= regrow_wait && last_yield.is_none_or(|y| y < t)) {
+                        regrow_wait = REGROW_FIRST;
+                        last_regrow = None;
+                    }
+                    if cap < ceiling
+                        && active.len() >= cap
+                        && last_yield.is_some_and(|y| now.duration_since(y) >= regrow_wait)
+                        && last_regrow.is_none_or(|t| now.duration_since(t) >= regrow_wait)
+                    {
+                        cap += 1;
+                        last_regrow = Some(now);
+                        tracing::debug!(target: "torust::http", "trying {cap} connections again");
+                    }
+                    // Slots left free (a grown count) on a server that
+                    // refused us: fill them. Elsewhere a slot is filled when
+                    // a segment ends, as before.
+                    while refused && hold_until.is_none() && active.len() < cap && fill_slot(&ctx, &mut segs, &mut rates, &mut active, &mut orphans, &mut set, &workers_cancel, refused) {}
+                }
                 let dt = SAMPLE_EVERY.as_secs_f64();
                 for &j in &active {
                     let s = &segs[j];
@@ -1735,6 +1860,7 @@ async fn attempt(
             progress: progress.clone(),
             limiter: opts.limiter.clone(),
             retries_left: AtomicU32::new(opts.max_retries),
+            workers: AtomicUsize::new(0),
             probe_ttfb_ms,
             paths,
         });

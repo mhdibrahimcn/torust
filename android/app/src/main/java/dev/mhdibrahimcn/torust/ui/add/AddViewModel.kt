@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -140,7 +141,13 @@ class AddViewModel(
         probeJob?.cancel()
         probeJob = viewModelScope.launch {
             delay(PROBE_DEBOUNCE_MS)
-            val p = runCatching { repo.probeLink(url) }.getOrNull() ?: LinkProbe("", null, false, "not checked")
+            val p = try {
+                repo.probeLink(url)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            } ?: LinkProbe("", null, false, "not checked")
             _state.update { if (it.text.trim() == url) it.copy(probe = p, probeFor = url) else it }
         }
     }
