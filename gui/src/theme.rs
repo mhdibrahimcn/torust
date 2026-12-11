@@ -30,6 +30,13 @@ pub const LIFT: Color = color!(0x2c2c2c);
 pub const CHECK_LINE: Color = color!(0x4a4a4a);
 /// Placeholder rows while a list loads.
 pub const SKELETON_BAR: Color = color!(0x222222);
+/// The shine that crosses a loading placeholder.
+pub const SKELETON_SHINE: Color = color!(0x484848);
+/// The "connecting" network glyph: unlit spokes and end nodes.
+pub const SPOKE_OFF: Color = color!(0x333333);
+pub const NODE_OFF: Color = color!(0x2a2a2a);
+/// A finished row's green flash at its brightest.
+pub const FLASH: Color = color!(0x17301f);
 
 pub const TEXT: Color = color!(0xededed);
 pub const TEXT2: Color = color!(0xb3b3b3);
@@ -205,6 +212,15 @@ fn hovered(s: button::Status) -> bool {
     matches!(s, button::Status::Hovered | button::Status::Pressed)
 }
 
+/// Held down: one step darker than at rest (the button also sinks, see
+/// `view::fx::sink`).
+fn pressed(s: button::Status) -> bool {
+    s == button::Status::Pressed
+}
+
+/// The background of a neutral control while it is held down.
+pub const PRESS: Color = color!(0x151515);
+
 /// The one filled accent button per surface; dark ink on orange.
 pub fn primary(_: &Theme, s: button::Status) -> button::Style {
     match s {
@@ -224,7 +240,7 @@ pub fn fab(t: &Theme, s: button::Status) -> button::Style {
 pub fn tonal(_: &Theme, s: button::Status) -> button::Style {
     let c = match s {
         button::Status::Hovered => HOVER,
-        button::Status::Pressed => LINE,
+        button::Status::Pressed => PRESS,
         _ => RAISED,
     };
     let fg = if s == button::Status::Disabled { TEXT3 } else { TEXT };
@@ -232,7 +248,9 @@ pub fn tonal(_: &Theme, s: button::Status) -> button::Style {
 }
 
 pub fn ghost(_: &Theme, s: button::Status) -> button::Style {
-    if hovered(s) {
+    if pressed(s) {
+        btn(Some(PRESS), TEXT2, None, R_MD)
+    } else if hovered(s) {
         btn(Some(RAISED), TEXT, None, R_MD)
     } else {
         btn(None, TEXT2, None, R_MD)
@@ -251,6 +269,8 @@ pub fn danger(_: &Theme, s: button::Status) -> button::Style {
 /// Round icon button; `accent` warms its hover (the download action).
 pub fn icon_btn(accent: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| match (hovered(s), accent) {
+        (true, true) if pressed(s) => btn(Some(alpha(ACCENT, 0.10)), ACCENT_TEXT, None, R_PILL),
+        (true, false) if pressed(s) => btn(Some(color!(0x222222)), TEXT, None, R_PILL),
         (true, true) => btn(Some(alpha(ACCENT, 0.18)), ACCENT_TEXT, None, R_PILL),
         (true, false) => btn(Some(color!(0x363636)), TEXT, None, R_PILL),
         _ => btn(Some(LIFT), TEXT2, None, R_PILL),
@@ -261,7 +281,9 @@ pub fn icon_btn(accent: bool) -> impl Fn(&Theme, button::Status) -> button::Styl
 /// a step more, no accent.
 pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
-        if active {
+        if pressed(s) {
+            btn(Some(PRESS), TEXT, None, R_MD)
+        } else if active {
             btn(Some(HOVER), TEXT, None, R_MD)
         } else if hovered(s) {
             btn(Some(RAISED), TEXT, None, R_MD)
@@ -274,7 +296,9 @@ pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 /// Segment inside a segmented control (the control is a SURFACE box, r 14, pad 4).
 pub fn segment(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
-        if active {
+        if pressed(s) && !active {
+            btn(Some(PRESS), TEXT, None, R_SM)
+        } else if active {
             btn(Some(LIFT), TEXT, None, R_SM)
         } else if hovered(s) {
             btn(Some(RAISED), TEXT, None, R_SM)
@@ -291,9 +315,31 @@ pub fn segments_box(c: Color) -> impl Fn(&Theme) -> container::Style {
 
 /// A row in a list container. Hover lifts it one full tonal step (RAISED,
 /// the same as `hover_row`); selection one more, with a faint neutral edge.
-pub fn row_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// `tint` (0..1) mixes in green: a download's finish flash.
+pub fn row_item_tint(selected: bool, tint: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |t, s| {
+        let mut st = row_item_base(selected)(t, s);
+        if tint > 0.0 {
+            let base = match st.background {
+                Some(Background::Color(c)) => c,
+                _ => SURFACE,
+            };
+            st.background = Some(mix(base, FLASH, tint.min(1.0)).into());
+        }
+        st
+    }
+}
+
+/// `a` to `b` by `t` (0..1), opaque.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+}
+
+fn row_item_base(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
-        if selected {
+        if pressed(s) {
+            btn(Some(if selected { RAISED } else { PRESS }), TEXT, selected.then_some(SELECT_LINE), R_MD)
+        } else if selected {
             btn(Some(HOVER), TEXT, Some(SELECT_LINE), R_MD)
         } else if hovered(s) {
             btn(Some(RAISED), TEXT, None, R_MD)
@@ -307,6 +353,7 @@ pub fn row_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::St
 pub fn row_btn(marked: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
         let bgc = match (marked, hovered(s)) {
+            _ if pressed(s) => Some(PRESS),
             (true, _) => Some(HOVER),
             (false, true) => Some(RAISED),
             _ => None,
@@ -317,25 +364,55 @@ pub fn row_btn(marked: bool) -> impl Fn(&Theme, button::Status) -> button::Style
 
 /// A file / folder row in the picker's tree.
 pub fn tree_row(_: &Theme, s: button::Status) -> button::Style {
-    btn(hovered(s).then_some(RAISED), TEXT, None, R_SM)
+    let bgc = if pressed(s) { Some(PRESS) } else { hovered(s).then_some(RAISED) };
+    btn(bgc, TEXT, None, R_SM)
 }
 
 /// A filter chip (search sources, recent searches).
 pub fn chip_btn(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, s| {
-        let bgc = if hovered(s) { HOVER } else if on { RAISED } else { Color::TRANSPARENT };
+        let bgc = if pressed(s) { PRESS } else if hovered(s) { HOVER } else if on { RAISED } else { Color::TRANSPARENT };
         btn(Some(bgc), if on { TEXT } else { TEXT3 }, Some(if on { Color::TRANSPARENT } else { LINE }), R_SM)
     }
 }
 
 /// An offline source chip.
 pub fn chip_err(_: &Theme, s: button::Status) -> button::Style {
-    btn(Some(alpha(RED, if hovered(s) { 0.18 } else { 0.10 })), RED_TEXT, None, R_SM)
+    btn(Some(alpha(RED, if pressed(s) { 0.06 } else if hovered(s) { 0.18 } else { 0.10 })), RED_TEXT, None, R_SM)
 }
 
 pub fn link_btn(_: &Theme, s: button::Status) -> button::Style {
-    let fg = if matches!(s, button::Status::Hovered) { TEXT } else { TEXT2 };
+    let fg = match s {
+        button::Status::Hovered => TEXT,
+        button::Status::Pressed => TEXT3,
+        _ => TEXT2,
+    };
     btn(None, fg, None, R_XS)
+}
+
+/// The right-click menu on a download row: a raised card under the pointer.
+pub fn menu(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(MODAL.into()),
+        border: border(LINE, 1.0, R_MD),
+        shadow: Shadow { color: alpha(Color::BLACK, 0.5), offset: Vector::new(0.0, 10.0), blur_radius: 28.0 },
+        ..Default::default()
+    }
+}
+
+/// One item in the right-click menu.
+pub fn menu_item(_: &Theme, s: button::Status) -> button::Style {
+    let bgc = match s {
+        button::Status::Pressed => Some(PRESS),
+        button::Status::Hovered => Some(HOVER),
+        _ => None,
+    };
+    btn(bgc, TEXT, None, R_SM)
+}
+
+/// A small neutral tag beside a row's meta line (its own speed cap).
+pub fn tag(_: &Theme) -> container::Style {
+    container::Style { background: Some(RAISED.into()), border: border(Color::TRANSPARENT, 0.0, R_XS), ..Default::default() }
 }
 
 // ---- inputs, bars, scrollables ------------------------------------------------------
@@ -386,12 +463,9 @@ pub fn fill_color(fill: Fill) -> Color {
     }
 }
 
-pub fn bar(fill: Fill) -> impl Fn(&Theme) -> progress_bar::Style {
-    move |_| progress_bar::Style {
-        background: TRACK.into(),
-        bar: fill_color(fill).into(),
-        border: border(Color::TRANSPARENT, 0.0, R_PILL),
-    }
+/// A progress bar filled with `c` (`fill_color` for a state).
+pub fn bar_of(c: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_| progress_bar::Style { background: TRACK.into(), bar: c.into(), border: border(Color::TRANSPARENT, 0.0, R_PILL) }
 }
 
 pub fn scroll(_: &Theme, s: scrollable::Status) -> scrollable::Style {

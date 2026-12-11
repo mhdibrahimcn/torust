@@ -70,6 +70,9 @@ pub struct Desktop {
     pub notify_small: bool,
     /// No idle sleep while something downloads (the display may sleep).
     pub keep_awake: bool,
+    /// Glints, shimmers, rolling numbers and the other motion in the
+    /// download list. Off: values still update, without motion.
+    pub motion: bool,
 }
 
 impl Default for Desktop {
@@ -82,6 +85,7 @@ impl Default for Desktop {
             notify: true,
             notify_small: false,
             keep_awake: true,
+            motion: true,
         }
     }
 }

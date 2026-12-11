@@ -7,6 +7,7 @@ mod icons;
 mod links;
 #[cfg(target_os = "macos")]
 mod macos;
+mod motion;
 mod prefs;
 mod shell;
 #[cfg(test)]
