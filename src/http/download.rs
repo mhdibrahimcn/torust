@@ -1239,12 +1239,14 @@ fn fill_slot(
         orphans.sort_by_key(|o| std::cmp::Reverse(segs[*o].pos.load(SeqCst)));
     }
     if let Some(o) = orphans.pop() {
-        while merge {
-            let end = segs[o].end.load(SeqCst);
-            let Some(k) = orphans.iter().position(|b| segs[*b].pos.load(SeqCst) == end && segs[*b].remaining() > 0) else { break };
-            let b = orphans.remove(k);
-            segs[o].end.store(segs[b].end.load(SeqCst), SeqCst);
-            segs[b].end.store(end, SeqCst);
+        if merge {
+            loop {
+                let end = segs[o].end.load(SeqCst);
+                let Some(k) = orphans.iter().position(|b| segs[*b].pos.load(SeqCst) == end && segs[*b].remaining() > 0) else { break };
+                let b = orphans.remove(k);
+                segs[o].end.store(segs[b].end.load(SeqCst), SeqCst);
+                segs[b].end.store(end, SeqCst);
+            }
         }
         let (c, s2, tok) = (ctx.clone(), segs[o].clone(), workers_cancel.clone());
         rates[o] = Rate::default();
