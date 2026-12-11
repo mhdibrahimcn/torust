@@ -171,6 +171,8 @@ fn main() -> iced::Result {
     }
     let demo = args.iter().any(|a| a == "--demo");
     if !demo {
+        // Finder/Dock launches get 256 descriptors; peers need far more.
+        torust::util::rlimit::raise_nofile();
         let opened: Vec<String> = links::links_in_args(&args).into_iter().map(absolute).collect();
         // A second launch hands its links (or just "come to the front") to
         // the running app and exits.
