@@ -213,7 +213,8 @@ fn app_up(inbox_dir: &Path, launch: &dyn Fn() -> bool, wait: std::time::Duration
     let t0 = std::time::Instant::now();
     if launch() {
         while !inbox::app_running_in(inbox_dir) && t0.elapsed() < wait {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Short: every step here delays a cold-start hand-off.
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
     inbox::app_running_in(inbox_dir)

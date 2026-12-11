@@ -187,8 +187,10 @@ fn main() -> iced::Result {
         links::first_run();
         #[cfg(target_os = "macos")]
         macos::install();
+        engine::start_early();
     }
     iced::application(move || App::boot(demo), App::update, App::view)
+        .executor::<engine::Executor>()
         .title(|_: &App| "torust".to_string())
         .subscription(App::subscription)
         .theme(|_: &App| theme::theme())
