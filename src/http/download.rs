@@ -1172,22 +1172,6 @@ async fn run_segmented(
         set.spawn(async move { (o, segment_worker(c, s2, None, tok).await) });
         active.insert(o);
     }
-    // Fewer segments than connections (a file of a few first-wave chunks):
-    // halve the biggest, keeping MIN_SEGMENT each, as the even split would.
-    while active.len() < cap {
-        let Some(&j) = active.iter().filter(|j| segs[**j].remaining() >= 2 * MIN_SEGMENT).max_by_key(|j| (segs[**j].remaining(), **j)) else { break };
-        let victim = &segs[j];
-        let (pos, old_end) = (victim.pos.load(SeqCst), victim.end.load(SeqCst));
-        let mid = pos + (old_end - pos) / 2;
-        victim.end.store(mid, SeqCst);
-        let ns = Seg::new(mid, mid, old_end);
-        ns.path.store(segs.len() % ctx.paths.len(), SeqCst);
-        segs.push(ns.clone());
-        let k = segs.len() - 1;
-        let (c, tok) = (ctx.clone(), workers_cancel.clone());
-        set.spawn(async move { (k, segment_worker(c, ns, None, tok).await) });
-        active.insert(k);
-    }
     drop(firsts);
     let mut fatal: Option<DlError> = None;
     let mut tick = tokio::time::interval(SIDECAR_EVERY);
@@ -1715,7 +1699,9 @@ async fn attempt(
                 }
             }
         };
-        // At most the setting at once; fewer segments are split up to it.
+        // At most the setting at once. A file of a few first-wave chunks is
+        // not split further up front: on a slow-start path fewer, longer
+        // connections finish sooner (S9: 27 MB/s, 17 MB/s split to 16).
         let cap = conns;
         let file = Arc::new(file);
         let ctx = Arc::new(Ctx {

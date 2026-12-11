@@ -1092,19 +1092,6 @@ async fn zrt_no_validator_never_uses_the_wave() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn zrt_mid_size_file_uses_every_connection() {
-    // 5 MiB with 16 connections: probe + 2 chunks would leave 13 idle.
-    let body = pattern_body(5 * MIB, 74);
-    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(2 * MIB), ..Default::default() }).await;
-    let dir = temp_dir("zrt-mid");
-    let (p, max) = fetch_peak(&DownloadRequest::new(s.url("/mid.bin")), &opts(&dir, 16)).await;
-    assert_same_file(&p, &body);
-    // The even split: 5 segments of 1 MiB.
-    assert!(max >= 5, "only {max} connections at once");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn zrt_size_hint_trims_the_wave() {
     let body = pattern_body(3 * MIB, 75);
     let s = Server::start(Cfg { body: body.clone(), ..Default::default() }).await;
