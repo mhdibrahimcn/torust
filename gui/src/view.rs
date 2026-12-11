@@ -1,5 +1,6 @@
 //! Rendering only: `view(&State)` builds the widget tree. No state changes here.
-use crate::graph::SpeedGraph;
+use crate::graph::{self, SpeedGraph};
+use crate::motion;
 use crate::icons::{icon, icon_w, logo, Icon};
 use crate::prefs::FinishAction;
 use crate::state::*;
@@ -14,6 +15,8 @@ use iced::{Alignment, Color, Element, Font, Length, Padding};
 use torust::types::*;
 use torust::util::format::{format_bytes_per_sec, format_eta_short, format_relative};
 
+mod files;
+mod fx;
 mod http;
 mod integration;
 mod picker;
@@ -195,7 +198,7 @@ fn icon_button<'a>(i: Icon, msg: Message, accent: bool) -> El<'a> {
 }
 
 fn icon_button_sized<'a>(i: Icon, msg: Message, accent: bool, side: f32) -> El<'a> {
-    button(center(icon(i, 16.0, TEXT2).style(move |_, s| iced::widget::svg::Style {
+    let b = button(center(icon(i, 16.0, TEXT2).style(move |_, s| iced::widget::svg::Style {
         color: Some(match (matches!(s, iced::widget::svg::Status::Hovered), accent) {
             (true, true) => ACCENT_TEXT,
             (true, false) => TEXT,
@@ -206,12 +209,32 @@ fn icon_button_sized<'a>(i: Icon, msg: Message, accent: bool, side: f32) -> El<'
     .height(side)
     .padding(0)
     .style(icon_btn(accent))
-    .on_press(msg)
-    .into()
+    .on_press(msg);
+    fx::sink(b)
+}
+
+/// A button that sinks while held (disabled ones stay put).
+fn pressable<'a>(b: button::Button<'a, Message>, live: bool) -> El<'a> {
+    if live {
+        fx::sink(b)
+    } else {
+        b.into()
+    }
 }
 
 /// A text button with an optional icon (40 px tall). Disabled ones grey out.
 fn pill<'a>(
+    ic: Option<Icon>,
+    label: &'a str,
+    msg: Option<Message>,
+    style: fn(&iced::Theme, button::Status) -> button::Style,
+    fg: Color,
+) -> El<'a> {
+    let live = msg.is_some();
+    pressable(pill_button(ic, label, msg, style, fg), live)
+}
+
+fn pill_button<'a>(
     ic: Option<Icon>,
     label: &'a str,
     msg: Option<Message>,
@@ -234,14 +257,15 @@ fn pill_sm<'a>(
     msg: Option<Message>,
     style: fn(&iced::Theme, button::Status) -> button::Style,
     fg: Color,
-) -> button::Button<'a, Message> {
+) -> El<'a> {
     let fg = if msg.is_none() { TEXT3 } else { fg };
+    let live = msg.is_some();
     let mut r = Row::new().spacing(7).align_y(Alignment::Center);
     if let Some(i) = ic {
         r = r.push(icon_w(i, 14.0, if msg.is_some() && fg == TEXT { TEXT2 } else { fg }, 2.0));
     }
     r = r.push(one_line(label, 13.0, fg, INTER_SEMIBOLD));
-    button(r).padding([8, 12]).style(style).on_press_maybe(msg)
+    pressable(button(r).padding([8, 12]).style(style).on_press_maybe(msg), live)
 }
 
 fn hline<'a>() -> El<'a> {
@@ -278,10 +302,6 @@ fn health_bars<'a>(peers: u32) -> El<'a> {
         r = r.push(container(space()).width(4).height((5 + i * 2) as f32).style(theme::dot(if on { c } else { TRACK })));
     }
     r.into()
-}
-
-fn bar<'a>(v: f32, fill: BarFill, girth: f32) -> El<'a> {
-    progress_bar(0.0..=1.0, v.clamp(0.0, 1.0)).girth(girth).style(theme::bar(fill)).into()
 }
 
 fn header<'a>(title: &'a str, sub: El<'a>, action: Option<El<'a>>) -> El<'a> {
@@ -328,7 +348,7 @@ fn segments<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg:
         } else {
             button(inner)
         };
-        r = r.push(b.padding(pad).style(theme::segment(on)).on_press(msg(v)));
+        r = r.push(fx::sink(b.padding(pad).style(theme::segment(on)).on_press(msg(v))));
     }
     let c = container(r).padding(4).style(theme::segments_box(ground));
     if fill { c.width(FILL).into() } else { c.into() }
@@ -400,7 +420,74 @@ fn shell(s: &State, size: iced::Size) -> El<'_> {
     if s.file_hover {
         layers.push(drop_overlay());
     }
-    stack(layers).width(FILL).height(FILL).into()
+    if let Some(m) = s.menu.as_ref().and_then(|m| row_menu(s, m, size)) {
+        layers.push(m);
+    }
+    fx::pointer(stack(layers).width(FILL).height(FILL))
+}
+
+/// Width of the right-click menu.
+const MENU_W: f32 = 212.0;
+const MENU_ITEM_H: f32 = 34.0;
+const MENU_PAD: f32 = 6.0;
+
+/// The right-click menu of a download row, under the pointer and inside the
+/// window. Any press outside closes it; each item closes it as it runs.
+fn row_menu<'a>(s: &'a State, m: &'a RowMenu, size: iced::Size) -> Option<El<'a>> {
+    let mut items: Vec<(Icon, &'static str, Message, bool)> = Vec::new();
+    if let Some(it) = s.items.iter().find(|i| i.id == m.id) {
+        match it.status {
+            DownloadStatus::Downloading | DownloadStatus::Queued => items.push((Icon::Pause, "Pause", Message::Pause(it.id.clone()), false)),
+            DownloadStatus::Paused => items.push((Icon::Play, "Resume", Message::Resume(it.id.clone()), false)),
+            DownloadStatus::Failed => items.push((Icon::Refresh, "Retry", Message::Retry(it.id.clone()), false)),
+            DownloadStatus::Completed => {}
+        }
+        items.push((Icon::Bolt, "Speed limit…", Message::AskTorrentLimits(it.id.clone()), false));
+        items.push((Icon::Folder, "Open folder", Message::OpenFolder(it.dir.clone()), false));
+        items.push((Icon::Copy, "Copy magnet link", Message::CopyMagnet(it.magnet.clone()), false));
+        items.push((Icon::Trash, "Remove…", Message::AskRemove(it.id.clone()), true));
+    } else if let Some(h) = s.http.iter().find(|h| h.id == m.id) {
+        use torust::http::HttpStatus;
+        match h.status {
+            HttpStatus::Running | HttpStatus::Queued => items.push((Icon::Pause, "Pause", Message::Pause(h.id.clone()), false)),
+            HttpStatus::Paused => items.push((Icon::Play, "Resume", Message::Resume(h.id.clone()), false)),
+            HttpStatus::Failed => items.push((Icon::Refresh, "Retry", Message::Retry(h.id.clone()), false)),
+            HttpStatus::Completed => {}
+        }
+        items.push((Icon::Folder, "Open folder", Message::OpenFolder(h.dir.to_string_lossy().into_owned()), false));
+        items.push((Icon::Copy, "Copy link", Message::CopyLink(h.url().to_string()), false));
+        items.push((Icon::Trash, "Remove…", Message::AskRemove(h.id.clone()), true));
+    } else {
+        return None;
+    }
+    let h = items.len() as f32 * MENU_ITEM_H + 2.0 * MENU_PAD;
+    let (x, y) = menu_origin(m.at, (MENU_W, h), (size.width, size.height));
+    let mut col = Column::new();
+    for (ic, label, msg, danger) in items {
+        let c = if danger { RED_TEXT } else { TEXT };
+        let line = row![icon_w(ic, 15.0, if danger { RED_TEXT } else { TEXT2 }, 2.0), one_line(label, 13.5, c, INTER_MEDIUM)].spacing(10).align_y(Alignment::Center);
+        col = col.push(
+            button(container(line).height(FILL).align_y(Vertical::Center))
+                .padding([0, 10])
+                .width(FILL)
+                .height(MENU_ITEM_H)
+                .style(theme::menu_item)
+                .on_press(Message::MenuPick(Box::new(msg))),
+        );
+    }
+    let card = container(col).padding(MENU_PAD).width(MENU_W).style(theme::menu);
+    let backdrop = mouse_area(container(space()).width(FILL).height(FILL)).on_press(Message::MenuClose).on_right_press(Message::MenuClose);
+    Some(stack![opaque(backdrop), container(opaque(card)).padding(Padding { left: x, top: y, ..Padding::ZERO })].width(FILL).height(FILL).into())
+}
+
+/// Where a menu of `menu` size opens for a press at `at`: below and right
+/// of the pointer, moved back inside `window` (8 px margin) when it would
+/// cross an edge.
+pub fn menu_origin(at: (f32, f32), menu: (f32, f32), window: (f32, f32)) -> (f32, f32) {
+    const M: f32 = 8.0;
+    let x = if at.0 + menu.0 + M > window.0 { at.0 - menu.0 } else { at.0 };
+    let y = if at.1 + menu.1 + M > window.1 { at.1 - menu.1 } else { at.1 };
+    (x.min(window.0 - menu.0 - M).max(M), y.min(window.1 - menu.1 - M).max(M))
 }
 
 fn modal<'a>(dialog: El<'a>, cancel: Message) -> El<'a> {
@@ -625,7 +712,7 @@ fn sidebar(s: &State, compact: bool) -> El<'_> {
         let on = s.view == v;
         if compact {
             let i = container(icon_w(ic, 20.0, if on { TEXT } else { TEXT2 }, 1.9)).center_x(FILL);
-            return button(i).padding([11, 0]).width(FILL).style(theme::nav(on)).on_press(Message::Nav(v)).into();
+            return fx::sink(button(i).padding([11, 0]).width(FILL).style(theme::nav(on)).on_press(Message::Nav(v)));
         }
         let mut r = Row::new()
             .spacing(12)
@@ -636,7 +723,7 @@ fn sidebar(s: &State, compact: bool) -> El<'_> {
         if let Some(n) = count.filter(|n| *n > 0) {
             r = r.push(one_line(n.to_string(), 13.0, TEXT3, INTER_MEDIUM));
         }
-        button(r).padding([10, 12]).width(FILL).style(theme::nav(on)).on_press(Message::Nav(v)).into()
+        fx::sink(button(r).padding([10, 12]).width(FILL).style(theme::nav(on)).on_press(Message::Nav(v)))
     };
 
     if compact {
@@ -799,7 +886,8 @@ fn downloads_view(s: &State, compact: bool) -> El<'_> {
         compact,
     );
 
-    let list: El<'_> = if s.items.is_empty() && s.http.is_empty() {
+    let starting = s.starting_rows();
+    let list: El<'_> = if s.items.is_empty() && s.http.is_empty() && s.finishing.is_empty() && s.starting.is_empty() {
         empty_state(
             Icon::Down,
             "Nothing downloading yet",
@@ -809,15 +897,16 @@ fn downloads_view(s: &State, compact: bool) -> El<'_> {
     } else {
         let mut col = Column::new().spacing(12);
         let visible = s.visible_rows();
-        if visible.is_empty() {
+        if visible.is_empty() && starting.is_empty() {
             col = col.push(container(t("Nothing here with this filter.", 13.5, TEXT2)).padding(24));
         } else {
-            let rows = visible
+            let rows = starting
                 .into_iter()
-                .map(|row| match row {
+                .map(|p| (starting_card(s, p), false))
+                .chain(visible.into_iter().map(|row| match row {
                     DlRow::Torrent(it) => (download_card(s, it), s.selected.as_deref() == Some(&it.id)),
                     DlRow::Http(h) => (http_card(s, h), s.selected.as_deref() == Some(&h.id)),
-                })
+                }))
                 .collect();
             col = col.push(list_box(rows, 44.0));
         }
@@ -919,8 +1008,10 @@ fn speed_block<'a>(speed: u64, eta: String, up: bool) -> El<'a> {
 }
 
 /// One download row: kind glyph, name over meta, the trailing column (rate,
-/// state or hover actions), and a thin bar along the bottom.
-fn list_row<'a>(id: &'a str, selected: bool, kind: Icon, name: String, meta: El<'a>, trail: El<'a>, progress: Option<(f32, BarFill)>) -> El<'a> {
+/// state or hover actions), and a thin bar along the bottom. `tint` is the
+/// finish flash (0..1). A right press opens the row's menu.
+#[allow(clippy::too_many_arguments)]
+fn list_row<'a>(id: &'a str, selected: bool, kind: Icon, name: String, meta: El<'a>, trail: El<'a>, progress: Option<El<'a>>, tint: f32) -> El<'a> {
     let top = row![
         container(icon_w(kind, 16.0, TEXT3, 1.9)).padding(Padding { top: 2.0, ..Padding::ZERO }),
         column![ell(name, 15.0, TEXT, INTER_MEDIUM), meta].spacing(4).width(FILL),
@@ -929,11 +1020,85 @@ fn list_row<'a>(id: &'a str, selected: bool, kind: Icon, name: String, meta: El<
     .spacing(14)
     .align_y(Alignment::Center);
     let mut c = column![top].spacing(12);
-    if let Some((v, f)) = progress {
-        c = c.push(container(bar(v, f, 4.0)).padding(Padding { left: 30.0, ..Padding::ZERO }));
+    if let Some(b) = progress {
+        c = c.push(container(b).padding(Padding { left: 30.0, ..Padding::ZERO }));
     }
-    let b = button(c).padding([14, 16]).width(FILL).style(theme::row_item(selected)).on_press(Message::Select(id.to_string()));
-    mouse_area(b).on_enter(Message::Hover(id.to_string())).on_exit(Message::Unhover(id.to_string())).into()
+    let b = button(c).padding([14, 16]).width(FILL).style(theme::row_item_tint(selected, tint)).on_press(Message::Select(id.to_string()));
+    mouse_area(b)
+        .on_enter(Message::Hover(id.to_string()))
+        .on_exit(Message::Unhover(id.to_string()))
+        .on_right_press(Message::RowMenu(id.to_string()))
+        .into()
+}
+
+/// A progress bar; with motion on it (the glint, the connecting sweep) it
+/// is drawn on a canvas.
+fn fx_bar<'a>(v: f32, fill: Color, girth: f32, glint: Option<f32>, sweep: Option<f32>) -> El<'a> {
+    let v = v.clamp(0.0, 1.0);
+    if glint.is_none() && sweep.is_none() {
+        return progress_bar(0.0..=1.0, v).girth(girth).style(theme::bar_of(fill)).into();
+    }
+    canvas(graph::Bar { value: v, fill, glint, sweep, shimmer: None }).width(FILL).height(girth).into()
+}
+
+/// What a download's row shows in motion right now.
+pub struct Live {
+    pub glint: Option<f32>,
+    pub sweep: Option<f32>,
+    /// Started, no payload byte yet ("Connecting").
+    pub connecting: bool,
+    /// Seconds since it finished, while the finish shows.
+    pub finish: Option<f32>,
+}
+
+pub fn live(s: &State, id: &str, active: bool, speed: u64) -> Live {
+    let connecting = s.connecting(id, active);
+    Live {
+        glint: s.glint(id, active && speed > 0 && !connecting),
+        sweep: (s.motion() && connecting).then(|| motion::sweep(s.secs())),
+        connecting,
+        finish: s.finished_age(id),
+    }
+}
+
+/// The logo's network where the speed will be, while a download connects:
+/// one spoke lit per connected peer, the center beating.
+fn connecting_glyph<'a>(s: &State, peers: usize) -> El<'a> {
+    let beat = if s.motion() { motion::beat(s.secs()) } else { 1.0 };
+    let g = graph::Network { lit: peers.min(graph::SPOKES), beat };
+    container(canvas(g).width(34).height(34)).width(TRAIL_DL).align_x(Horizontal::Right).into()
+}
+
+/// "Done" with the green check popping in.
+fn finish_mark<'a>(age: f32) -> El<'a> {
+    let pop = motion::overshoot(age / motion::POP_SECS);
+    row![canvas(graph::Check { scale: pop }).width(18).height(18), one_line("Done", 13.5, GREEN, INTER_MEDIUM)]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// "Connecting · 9 peers found" (peers found so far, connected or not).
+fn found_text(n: u32) -> String {
+    match n {
+        0 => "looking for peers".into(),
+        1 => "1 peer found".into(),
+        n => format!("{n} peers found"),
+    }
+}
+
+/// A torrent's own speed cap as a small tag: "↓ 2 MB/s ↑ 256 KB/s" (only
+/// the directions it caps).
+fn cap_tag<'a>(s: &State, id: &str) -> Option<El<'a>> {
+    let l = s.torrent_limits.get(id).filter(|l| !l.is_unlimited())?;
+    let mut parts = Vec::new();
+    if let Some(d) = l.down {
+        parts.push(format!("↓ {}", crate::prefs::format_rate(d)));
+    }
+    if let Some(u) = l.up {
+        parts.push(format!("↑ {}", crate::prefs::format_rate(u)));
+    }
+    Some(container(one_line(parts.join("  "), 11.5, TEXT2, INTER_MEDIUM)).padding([2, 7]).style(theme::tag).into())
 }
 
 /// Width of the trailing column in Downloads (a rate block; two actions fit).
@@ -961,7 +1126,10 @@ fn trailing<'a>(show: bool, right: El<'a>, buttons: Vec<El<'a>>, w: f32) -> El<'
 fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     let selected = s.selected.as_deref() == Some(&it.id);
     let failed = it.status == DownloadStatus::Failed;
-    let pct = (it.progress * 100.0).floor() as u32;
+    let active = it.status == DownloadStatus::Downloading;
+    let lv = live(s, &it.id, active, it.speed);
+    // the drawn percent follows the eased bar
+    let pct = (s.shown_progress(it).min(it.progress as f32) * 100.0).floor() as u32;
     let source = it.source.as_deref().map(|x| s.source_label(x));
 
     // segments in the order they give way when the row is narrow
@@ -979,6 +1147,11 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         DownloadStatus::Queued => meta_line(None, with_src(vec![size(it.total_bytes), "starts when a slot frees up".into()]), TEXT3),
         DownloadStatus::Paused => meta_line(Some((format!("{pct}%"), TEXT2)), with_src(vec![of]), TEXT3),
         DownloadStatus::Completed => meta_line(None, with_src(vec![size(it.total_bytes)]), TEXT3),
+        DownloadStatus::Downloading if lv.connecting => {
+            let found = found_text(s.shown_found(&it.id, it.peers_found));
+            let rest = if it.total_bytes > 0 { of } else { "fetching metadata".into() };
+            meta_line(Some(("Connecting".into(), TEXT2)), with_src(vec![found, rest]), TEXT3)
+        }
         DownloadStatus::Downloading => {
             if it.total_bytes > 0 {
                 meta_line(Some((format!("{pct}%"), TEXT2)), with_src(vec![of, format!("{} peers", it.peers)]), TEXT3)
@@ -987,9 +1160,18 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
             }
         }
     };
+    let meta = match cap_tag(s, &it.id) {
+        Some(tag) => row![meta, tag].spacing(8).align_y(Alignment::Center).into(),
+        None => meta,
+    };
 
     let right: El<'a> = match it.status {
-        DownloadStatus::Downloading => container(speed_block(it.speed, format_eta_short(it.eta), false)).width(110).align_x(Horizontal::Right).into(),
+        _ if lv.finish.is_some() => finish_mark(lv.finish.unwrap_or(0.0)),
+        DownloadStatus::Downloading if lv.connecting => connecting_glyph(s, it.peers as usize),
+        DownloadStatus::Downloading => container(speed_block(s.shown_speed(&it.id, it.speed), format_eta_short(s.shown_eta(&it.id, it.eta)), false))
+            .width(110)
+            .align_x(Horizontal::Right)
+            .into(),
         DownloadStatus::Queued => state_word("Queued", TEXT2, Mark::Ring),
         DownloadStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
         DownloadStatus::Completed => state_word("Done", GREEN, Mark::Dot),
@@ -1004,7 +1186,7 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         .into(),
     };
 
-    let trail = if failed {
+    let trail = if failed || lv.finish.is_some() {
         right
     } else {
         let mut acts: Vec<El<'a>> = Vec::new();
@@ -1016,8 +1198,45 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         acts.push(icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false));
         trailing(s.hovered.as_deref() == Some(&it.id), right, acts, TRAIL_DL)
     };
-    let progress = (it.status != DownloadStatus::Completed).then(|| (s.shown_progress(it), status_fill(it.status, selected)));
-    list_row(&it.id, selected, Icon::Magnet, it.name.clone(), meta, trail, progress)
+    let (progress, tint) = match lv.finish {
+        Some(age) => (Some(fx_bar(s.shown_progress(it), GREEN, 4.0, None, None)), motion::flash(age)),
+        None => {
+            let bar = (it.status != DownloadStatus::Completed)
+                .then(|| fx_bar(s.shown_progress(it), fill_color(status_fill(it.status, selected)), 4.0, lv.glint, lv.sweep));
+            (bar, 0.0)
+        }
+    };
+    list_row(&it.id, selected, Icon::Magnet, it.name.clone(), meta, trail, progress, tint)
+}
+
+/// A download just asked for: its name, "Starting…" and a shimmering bar,
+/// sliding in at the top until its real row takes its place.
+fn starting_card<'a>(s: &'a State, p: &'a Starting) -> El<'a> {
+    let m = s.motion();
+    let phase = m.then(|| motion::shimmer(s.secs()));
+    let meta = meta_line(Some(("Starting…".into(), TEXT2)), vec![if p.http { "direct download".into() } else { "adding to the queue".into() }], TEXT3);
+    let skel = |w: f32, h: f32| -> El<'a> { canvas(graph::Skeleton { phase }).width(w).height(h).into() };
+    let trail = container(column![skel(64.0, 12.0), skel(44.0, 10.0)].spacing(8).align_x(Alignment::End)).width(TRAIL_DL).align_x(Horizontal::Right);
+    let bar: El<'a> = match phase {
+        Some(_) => canvas(graph::Bar { value: 0.0, fill: TRACK, glint: None, sweep: None, shimmer: phase }).width(FILL).height(4).into(),
+        None => fx_bar(0.0, TRACK, 4.0, None, None),
+    };
+    let top = row![
+        container(icon_w(if p.http { Icon::Link } else { Icon::Magnet }, 16.0, TEXT3, 1.9)).padding(Padding { top: 2.0, ..Padding::ZERO }),
+        column![ell(p.name.clone(), 15.0, TEXT2, INTER_MEDIUM), meta].spacing(4).width(FILL),
+        trail,
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
+    let row: El<'a> = container(column![top, container(bar).padding(Padding { left: 30.0, ..Padding::ZERO })].spacing(12)).padding([14, 16]).width(FILL).into();
+    let age = s.now.saturating_duration_since(p.at).as_secs_f32();
+    match m {
+        true if age < motion::SLIDE_SECS => {
+            let (dy, cover) = motion::slide(age);
+            fx::slide(row, dy, cover, SURFACE)
+        }
+        _ => row,
+    }
 }
 
 fn status_word<'a>(st: DownloadStatus) -> El<'a> {
@@ -1091,10 +1310,14 @@ fn side_panel<'a>(body: El<'a>, width: f32) -> El<'a> {
 }
 
 fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
-    let pct = (it.progress * 100.0).floor() as u32;
-    let eta = format_eta_short(it.eta);
+    let active = it.status == DownloadStatus::Downloading;
+    let lv = live(s, &it.id, active, it.speed);
+    let pct = (s.shown_progress(it).min(it.progress as f32) * 100.0).floor() as u32;
+    let eta = format_eta_short(s.shown_eta(&it.id, it.eta));
     let mut of = of_size(it.downloaded_bytes, it.total_bytes);
-    if it.status == DownloadStatus::Downloading && !eta.is_empty() {
+    if lv.connecting {
+        of = format!("Connecting · {}", found_text(s.shown_found(&it.id, it.peers_found)));
+    } else if active && !eta.is_empty() {
         of = format!("{of} · {eta} left");
     }
     let trackers = torust::sources::magnet::parse_input(&it.magnet).map(|m| m.trackers).unwrap_or_default();
@@ -1112,26 +1335,8 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     );
 
     let tab_body: El<'a> = match s.tab {
-        InspTab::Speed => speed_chart(s, &it.id, it.speed),
-        InspTab::Files => {
-            let n = it.files.unwrap_or(1);
-            column![
-                container(
-                    row![
-                        icon_w(picker::file_icon(&it.name), 15.0, TEXT3, 1.9),
-                        one_line(clip(&it.name, 30), 13.0, TEXT, INTER_MEDIUM).width(FILL),
-                        one_line(size(it.total_bytes), 13.0, TEXT2, INTER),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                )
-                .padding([12, 14])
-                .style(theme::well(R_MD)),
-                t(if n > 1 { format!("{n} files in this torrent") } else { "Single-file torrent".to_string() }, 12.5, TEXT3),
-            ]
-            .spacing(10)
-            .into()
-        }
+        InspTab::Speed => speed_chart(s, &it.id, s.shown_speed(&it.id, it.speed)),
+        InspTab::Files => files::files_body(s, it, fill_color(status_fill(it.status, true)), lv.glint),
         InspTab::Peers => kv_list(vec![
             kv("Connected", row![health_bars(it.peers), kv_text(it.peers.to_string())].spacing(8).align_y(Alignment::Center).into()),
             kv("Listen port", kv_text(s.net.listen_port.map(|p| p.to_string()).unwrap_or_else(|| "—".into()))),
@@ -1181,7 +1386,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         facts.push(kv("Average down", kv_text(rate(avg as u64))));
     }
     facts.extend([
-        kv("Download", kv_text(rate(it.speed))),
+        kv("Download", kv_text(rate(s.shown_speed(&it.id, it.speed)))),
         kv("Peers", kv_text(it.peers.to_string())),
         kv("Size", kv_text(size(it.total_bytes))),
     ]);
@@ -1211,7 +1416,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         column![
             t(&it.name, 17.0, TEXT).font(INTER_SEMIBOLD).wrapping(Wrapping::WordOrGlyph),
             row![ts(format!("{pct}%"), 28.0, TEXT), t(of, 13.0, TEXT2)].spacing(10).align_y(Alignment::End),
-            bar(s.shown_progress(it), status_fill(it.status, true), 6.0),
+            fx_bar(s.shown_progress(it), fill_color(status_fill(it.status, true)), 6.0, lv.glint, lv.sweep),
         ]
         .spacing(12),
         actions.align_y(Alignment::Center).wrap().vertical_spacing(8.0),
@@ -1224,6 +1429,34 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
 }
 
 // ---- search ----------------------------------------------------------------------------------
+
+/// Name widths (%) of the result placeholders shown until the first results.
+const RESULT_SKELETON: [u16; 7] = [62, 48, 70, 41, 55, 66, 38];
+
+/// Placeholder result rows, shimmering while the first sources answer.
+fn search_skeleton(s: &State) -> El<'_> {
+    let phase = s.motion().then(|| motion::shimmer(s.secs()));
+    let bar = |w: Length, h: f32| canvas(graph::Skeleton { phase }).width(w).height(h);
+    let rows = RESULT_SKELETON.iter().map(|&pct| {
+        (
+            El::from(
+                row![
+                    container(space()).width(16).height(16).style(theme::skeleton_box),
+                    column![row![bar(Length::FillPortion(pct), 11.0), space().width(Length::FillPortion(100 - pct))], bar(Length::Fixed(120.0), 9.0)]
+                        .spacing(9)
+                        .width(FILL),
+                    bar(Length::Fixed(56.0), 10.0),
+                    bar(Length::Fixed(40.0), 10.0),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center)
+                .padding([14, 16]),
+            ),
+            false,
+        )
+    });
+    list_box(rows.collect(), 44.0)
+}
 
 /// Query matches stand out by weight and contrast (`hit`), the rest is `base`.
 fn highlight<'a>(name: &str, query: &str, base: Color, hit: Color) -> El<'a> {
@@ -1281,7 +1514,7 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
             .size(15)
             .font(INTER)
             .style(theme::search_input),
-        pill(Some(Icon::Search), "Search", Some(Message::SubmitSearch), theme::tonal, TEXT).padding([13, 18]),
+        fx::sink(pill_button(Some(Icon::Search), "Search", Some(Message::SubmitSearch), theme::tonal, TEXT).padding([13, 18])),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -1361,6 +1594,8 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
         .height(FILL)
         .style(theme::card)
         .into()
+    } else if s.searching && s.results.is_empty() {
+        search_skeleton(s)
     } else if visible.is_empty() {
         let (title, body) = if s.searching {
             ("Searching…", "Results stream in as each source answers.")
@@ -1772,6 +2007,13 @@ fn system_settings(s: &State) -> El<'_> {
         "Keep the computer awake while downloading".into(),
         Some("The display can still sleep. Seeding alone doesn't keep it awake.".into()),
         Some(flip(|x| x.keep_awake = !x.keep_awake)),
+        false,
+    ))
+    .push(opt(
+        d.motion,
+        "Motion effects".into(),
+        Some("Glints on moving bars, rolling numbers, loading shimmers. Off: everything still updates, without motion.".into()),
+        Some(flip(|x| x.motion = !x.motion)),
         false,
     ))
     .into()

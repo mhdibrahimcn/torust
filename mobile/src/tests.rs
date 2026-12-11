@@ -33,6 +33,7 @@ fn queue_item(id: &str) -> core::QueueItem {
         downloaded_bytes: 50,
         speed: 2048,
         peers: 7,
+        peers_found: 0,
         eta: Some(42),
         files: Some(2),
         error: None,

@@ -78,6 +78,10 @@ pub enum SeedStatus {
     Missing,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
@@ -95,6 +99,10 @@ pub struct QueueItem {
     /// bytes/sec
     pub speed: u64,
     pub peers: u32,
+    /// Peers found (DHT, trackers, known ones) since it last started,
+    /// connected or not; `peers` counts the connected ones.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub peers_found: u32,
     /// seconds
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta: Option<u64>,
@@ -179,6 +187,28 @@ pub struct PreviewFile {
     /// folder (that is `TorrentPreview::folder`).
     pub path: String,
     pub size: u64,
+}
+
+/// One file of an added torrent with its progress (`Queue::file_progress`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileProgress {
+    /// Path inside the torrent, "/"-separated, without the torrent's own folder.
+    pub path: String,
+    pub size: u64,
+    /// Bytes verified on disk.
+    pub done: u64,
+    /// False = left out in the picker: not downloaded.
+    pub selected: bool,
+}
+
+/// The first files of a torrent in torrent order (padding files left out).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileList {
+    pub files: Vec<FileProgress>,
+    /// Files in the torrent; more than `files.len()` when the list was cut.
+    pub total: usize,
 }
 
 /// A torrent's metadata before it is added (`Queue::preview`).

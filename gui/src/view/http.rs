@@ -39,7 +39,9 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
     let st = http_status(it.status);
     let selected = s.selected.as_deref() == Some(&it.id);
     let failed = st == DownloadStatus::Failed;
-    let frac = it.fraction();
+    let running = it.status == HttpStatus::Running;
+    let lv = live(s, &it.id, running, it.speed);
+    let frac = it.fraction().map(|f| (s.shown_frac(it) as f64).min(f));
     let pct = frac.map(|f| format!("{}%", (f * 100.0).floor() as u32));
     let src = source_words(it);
 
@@ -68,11 +70,17 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
             meta_line(pct.clone().map(|p| (p, TEXT2)), segs, TEXT3)
         }
         HttpStatus::Completed => meta_line(None, vec![size(it.total.unwrap_or(it.downloaded)), src], TEXT3),
+        HttpStatus::Running if lv.connecting => meta_line(Some(("Connecting".into(), TEXT2)), vec![connections(it.connections), src], TEXT3),
         HttpStatus::Running => meta_line(pct.clone().map(|p| (p, TEXT2)), vec![done_text(it), connections(it.connections), src], TEXT3),
     };
 
     let right: El<'a> = match it.status {
-        HttpStatus::Running => container(speed_block(it.speed, format_eta_short(it.eta_secs), false)).width(110).align_x(Horizontal::Right).into(),
+        _ if lv.finish.is_some() => finish_mark(lv.finish.unwrap_or(0.0)),
+        HttpStatus::Running if lv.connecting => connecting_glyph(s, it.connections),
+        HttpStatus::Running => container(speed_block(s.shown_speed(&it.id, it.speed), format_eta_short(s.shown_eta(&it.id, it.eta_secs)), false))
+            .width(110)
+            .align_x(Horizontal::Right)
+            .into(),
         HttpStatus::Queued => state_word("Queued", TEXT2, Mark::Ring),
         HttpStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
         HttpStatus::Completed => state_word("Done", GREEN, Mark::Dot),
@@ -96,7 +104,7 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         .into(),
     };
 
-    let trail = if failed {
+    let trail = if failed || lv.finish.is_some() {
         right
     } else {
         let mut acts: Vec<El<'a>> = Vec::new();
@@ -109,17 +117,25 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         acts.push(icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false));
         trailing(s.hovered.as_deref() == Some(&it.id), right, acts, TRAIL_DL)
     };
-    let progress = (it.status != HttpStatus::Completed).then(|| (frac.unwrap_or(0.0) as f32, status_fill(st, selected)));
-    list_row(&it.id, selected, Icon::Link, http_name(it), meta, trail, progress)
+    let (progress, tint) = match lv.finish {
+        Some(age) => (Some(fx_bar(s.shown_frac(it), GREEN, 4.0, None, None)), crate::motion::flash(age)),
+        None => {
+            let bar = (it.status != HttpStatus::Completed).then(|| fx_bar(s.shown_frac(it), fill_color(status_fill(st, selected)), 4.0, lv.glint, lv.sweep));
+            (bar, 0.0)
+        }
+    };
+    list_row(&it.id, selected, Icon::Link, http_name(it), meta, trail, progress, tint)
 }
 
 pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
     let st = http_status(it.status);
-    let frac = if it.status == HttpStatus::Completed { Some(1.0) } else { it.fraction() };
+    let running = it.status == HttpStatus::Running;
+    let lv = live(s, &it.id, running, it.speed);
+    let frac = if it.status == HttpStatus::Completed { Some(1.0) } else { it.fraction().map(|f| (s.shown_frac(it) as f64).min(f)) };
     let pct = frac.map(|f| format!("{}%", (f * 100.0).floor() as u32)).unwrap_or_else(|| "—".into());
-    let eta = format_eta_short(it.eta_secs);
+    let eta = format_eta_short(s.shown_eta(&it.id, it.eta_secs));
     let mut of = done_text(it);
-    if it.status == HttpStatus::Running && !eta.is_empty() {
+    if running && !eta.is_empty() {
         of = format!("{of} · {eta} left");
     }
 
@@ -154,13 +170,13 @@ pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         column![
             t(http_name(it), 17.0, TEXT).font(INTER_SEMIBOLD).wrapping(Wrapping::WordOrGlyph),
             row![ts(pct, 28.0, TEXT), t(of, 13.0, TEXT2)].spacing(10).align_y(Alignment::End),
-            bar(frac.unwrap_or(0.0) as f32, status_fill(st, true), 6.0),
+            fx_bar(s.shown_frac(it), fill_color(status_fill(st, true)), 6.0, lv.glint, lv.sweep),
         ]
         .spacing(12),
         buttons.align_y(Alignment::Center).wrap().vertical_spacing(8.0),
-        speed_chart(s, &it.id, it.speed),
+        speed_chart(s, &it.id, s.shown_speed(&it.id, it.speed)),
         kv_list(vec![
-            kv("Download", kv_text(rate(it.speed))),
+            kv("Download", kv_text(rate(s.shown_speed(&it.id, it.speed)))),
             kv("Connections", kv_text(it.connections.to_string())),
             kv("Size", kv_text(it.total.map(size).unwrap_or_else(|| "—".into()))),
             kv("From", kv_text(source_tag(it))),

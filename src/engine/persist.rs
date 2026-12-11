@@ -286,6 +286,7 @@ mod tests {
             downloaded_bytes: 50,
             speed: 0,
             peers: 0,
+            peers_found: 0,
             eta: None,
             files: Some(2),
             error: None,

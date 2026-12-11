@@ -74,8 +74,9 @@ pub fn spinner<'a>(phase: f32, d: f32, color: Color) -> El<'a> {
 /// Grey placeholders where the file rows will be: (indented, name width in %).
 const SKELETON: [(bool, u16); 5] = [(false, 46), (true, 58), (true, 40), (true, 50), (true, 34)];
 
-fn skeleton<'a>() -> El<'a> {
-    let bar = |w: Length, h: f32| container(space()).width(w).height(h).style(theme::dot(SKELETON_BAR));
+/// `phase`: the shine's position (None = still, motion off).
+pub fn skeleton<'a>(phase: Option<f32>) -> El<'a> {
+    let bar = |w: Length, h: f32| canvas(crate::graph::Skeleton { phase }).width(w).height(h);
     let rows = SKELETON.iter().map(|&(sub, pct)| {
         El::from(
             row![
@@ -124,7 +125,8 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
             .align_y(Alignment::Center),
         );
     }
-    c.push(skeleton()).padding([4, 2]).into()
+    let phase = s.motion().then(|| crate::motion::shimmer(s.now.saturating_duration_since(p.since).as_secs_f32()));
+    c.push(skeleton(phase)).padding([4, 2]).into()
 }
 
 fn failed_body<'a>(p: &'a Picker, e: &'a str) -> El<'a> {

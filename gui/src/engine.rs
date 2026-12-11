@@ -877,6 +877,19 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             })),
             None => Task::none(),
         },
+        Effect::FileProgress(id) => {
+            if demo {
+                let list = crate::demo::files(&id);
+                return Task::done(Message::Files(id, list));
+            }
+            let Some(q) = queue else { return Task::none() };
+            Task::future(async move {
+                let ask = id.clone();
+                // may read the cached .torrent the first time
+                let list = tokio::task::spawn_blocking(move || q.file_progress(&ask)).await.ok().flatten();
+                Message::Files(id, list)
+            })
+        }
         Effect::SetAltSpeed(on) => {
             if let Some(q) = queue {
                 q.set_alt_speed(on);

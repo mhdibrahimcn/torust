@@ -7,6 +7,19 @@
 - **Download progress on the app icon** (desktop app): one bar for every unfinished torrent and direct download. On macOS the Dock icon fills with color from the bottom, a badge counts the downloads running, and the icon bounces once when everything has finished. On Windows the taskbar button shows the bar: yellow when everything left is paused, red when nothing downloads and a download failed. On Linux docks that read the Unity launcher API (Ubuntu dock, KDE, Plank) show the bar and the count.
 - **Install and update on Windows with one line**: `irm https://mhdibrahimcn.github.io/torust/install.ps1 | iex` in PowerShell (or the `powershell -Command` form from cmd) installs the desktop app and `torust` on your PATH, per user, no admin, after checking the SHA-256. Run it again to update; `TORUST_CLI=1` installs only `torust.exe`.
 - **Scoop**: `scoop bucket add torust https://github.com/mhdibrahimcn/torust`, then `scoop install torust/torust`. The release workflow updates the manifest with each release, so `scoop update torust` gets new versions.
+- **Right-click a download** (desktop app, torrents and direct downloads): Pause or Resume, Speed limit…, Open folder, Copy magnet or link, Remove. Esc or a click outside closes it.
+- **A torrent's own speed cap shows on its row** as a small tag, for example "↓ 2 MB/s ↑ 256 KB/s" (only the directions it caps).
+- **Motion effects** (Settings > System, on by default): turn off the motion below; numbers and bars still update.
+- **Progress per file** (desktop app, torrent details > Files): every file of the torrent with its size, its own bar and percent; files left out when adding say "Skipped". Long lists scroll inside the tab; a torrent with more than 200 files lists the first 200 and "+N more". It is read only while the tab is open.
+
+### Faster
+
+- **Feels faster** (desktop app): a light glint runs along a downloading bar, quicker the faster it goes. Speed, percent and time left roll to each new value, and the time left follows a smoothed speed instead of jumping. Loading placeholders (the file list, search) shimmer. Every button sinks while pressed.
+- **Adding shows at once**: the dialog closes and the new row slides in at the top ("Starting…") until the engine lists it, then swaps in place.
+- **A finished download** turns green, its check pops in and the row flashes once before it moves to History.
+- **Resume never looks stuck**: until the first bytes arrive, a resumed, newly added or restarted download shows "Connecting · 9 peers found" with the logo's network lighting one spoke per connected peer, and an orange blob searching the empty part of the bar. Peers found counts what DHT and trackers turned up, connected or not.
+- **Resumes reconnect sooner** after a speed-limit or tracker change: the peers a torrent was connected to are remembered and dialled first.
+- **Pause, Resume and Remove** show at once; a resume starts as Downloading when a slot is free. If the engine refuses, the row goes back and says so.
 
 ## 0.4.0 (2026-12-11)
 

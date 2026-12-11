@@ -2,6 +2,7 @@
 //! state and returns `Effect`s that `main.rs` turns into engine calls. That
 //! keeps everything below unit-testable without a running Queue.
 use crate::links::Link;
+use crate::motion;
 use crate::prefs::{Desktop, FinishAction, Form, Prefs};
 use crate::shell::progress::IconProgress;
 use crate::shell::tray::{TrayAction, TrayView};
@@ -413,6 +414,83 @@ pub struct Pending {
     pub since: Instant,
 }
 
+/// What a download's row shows in motion: numbers rolling toward the real
+/// ones, the glint's phase, and when it last started (for "Connecting").
+#[derive(Debug, Clone, Copy)]
+pub struct Roll {
+    /// Speed drawn (bytes/s).
+    pub speed: f32,
+    /// Smoothed speed (about one sample a second) the time left comes from.
+    pub avg: f32,
+    /// Time left the smoothed speed gives (s), counting down between
+    /// snapshots; NaN = unknown.
+    pub eta_target: f32,
+    /// Time left drawn (s); NaN = unknown.
+    pub eta: f32,
+    /// Peers found drawn.
+    pub found: f32,
+    /// The glint's sweep position (0..1); its pace follows the speed.
+    pub glint: f32,
+    /// When it last started (added, resumed, app start, a slot freed up).
+    pub since: Option<Instant>,
+    /// Moved payload bytes since `since`.
+    pub flowed: bool,
+}
+
+impl Roll {
+    fn new(speed: f32, found: f32) -> Self {
+        Self { speed, avg: speed, eta_target: f32::NAN, eta: f32::NAN, found, glint: 0.0, since: None, flowed: speed > 0.0 }
+    }
+    fn start(&mut self, now: Instant) {
+        self.since = Some(now);
+        self.flowed = false;
+        self.speed = 0.0;
+        self.avg = 0.0;
+        self.eta = f32::NAN;
+        self.eta_target = f32::NAN;
+    }
+}
+
+/// A download just asked for, shown at the top of the list ("Starting…")
+/// until its real row arrives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Starting {
+    /// The info hash (lowercase) or URL its row will carry; empty when only
+    /// the engine can tell (a .torrent file or link).
+    pub key: String,
+    pub name: String,
+    pub http: bool,
+    pub at: Instant,
+    /// The engine answered "added" at this instant: the next list has it.
+    pub added: Option<Instant>,
+}
+
+/// A torrent that just finished, kept in the list (green, with its check)
+/// for `motion::FINISH_HOLD` before it leaves for History.
+#[derive(Debug, Clone)]
+pub struct Finishing {
+    pub item: QueueItem,
+    pub at: Instant,
+}
+
+/// The right-click menu of a download row, opened at `at` (window px).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowMenu {
+    pub id: String,
+    pub at: (f32, f32),
+}
+
+/// The inspector's Files tab: per-file progress of one torrent, read from
+/// the engine only while the tab is on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileTab {
+    pub id: String,
+    /// None = no metadata yet (a magnet still asking peers).
+    pub list: Option<FileList>,
+    /// Per file: bytes arrived since the last read (its bar glints).
+    pub moving: Vec<bool>,
+}
+
 /// Keep awake lets go after this long without a byte downloaded.
 pub const AWAKE_IDLE: Duration = Duration::from_secs(180);
 
@@ -494,6 +572,25 @@ pub fn http_status(s: HttpStatus) -> DownloadStatus {
 pub fn http_name(it: &HttpItem) -> String {
     let n = it.name.clone().or_else(|| it.request.filename.clone()).unwrap_or_else(|| crate::links::url_name(it.url()));
     crate::links::display_safe(&n)
+}
+
+/// Files that got bytes since the last read (same list order; a new or
+/// different list has none moving yet).
+fn files_moving(before: Option<&FileList>, now: &FileList) -> Vec<bool> {
+    now.files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| before.and_then(|b| b.files.get(i)).is_some_and(|b| b.path == f.path && f.done > b.done && f.done < f.size))
+        .collect()
+}
+
+/// A direct download's progress for its bar (finished = full, unknown size = 0).
+pub fn http_progress(h: &HttpItem) -> f32 {
+    if h.status == HttpStatus::Completed {
+        1.0
+    } else {
+        h.fraction().unwrap_or(0.0) as f32
+    }
 }
 
 /// One card in the Downloads list.
@@ -724,6 +821,16 @@ pub enum Message {
     DiskFree(Option<(u64, u64)>),
     Escape,
     Noop,
+    // the row menu
+    /// Where the last right press happened (window px); the row's own
+    /// right press (`RowMenu`) follows it.
+    Pointer(f32, f32),
+    RowMenu(String),
+    MenuClose,
+    /// A menu item: close the menu, then run it.
+    MenuPick(Box<Message>),
+    /// A torrent's per-file progress for the Files tab.
+    Files(String, Option<FileList>),
 }
 
 /// Side effects requested by `update`; executed by the app shell.
@@ -771,6 +878,8 @@ pub enum Effect {
     ApplyTransfer { old: Box<Transfer>, new: Box<Transfer> },
     SetAltSpeed(bool),
     SetTorrentLimits { id: String, limits: SpeedLimits },
+    /// Read a torrent's per-file progress (the Files tab is on screen).
+    FileProgress(String),
     /// Hash a torrent's data again.
     Recheck(String),
     /// Every download finished: quit, sleep or shut down (after the countdown).
@@ -921,10 +1030,34 @@ pub struct State {
     pub picker_gen: u64,
     /// Engine work asked for while the engine starts, run on EngineReady.
     pub deferred: Vec<Effect>,
+
+    /// Rolling numbers and motion clocks per download.
+    pub rolls: HashMap<String, Roll>,
+    /// The last frame (or list) time; loops are drawn at `now - epoch`.
+    pub now: Instant,
+    pub epoch: Instant,
+    /// Downloads asked for whose rows have not arrived yet, newest last.
+    pub starting: Vec<Starting>,
+    /// Torrents that just finished, still shown.
+    pub finishing: Vec<Finishing>,
+    /// Direct downloads that just finished (their check and flash).
+    pub http_done: HashMap<String, Instant>,
+    pub menu: Option<RowMenu>,
+    pub pointer: (f32, f32),
+    /// Pause / resume / remove the engine did not carry out ("pause: name").
+    pub refused: Vec<String>,
+    /// Downloads the engine runs at once (0 = no limit), for a resume's
+    /// first guess at Downloading or Queued.
+    pub run_max: usize,
+    /// The Files tab's list, while that tab is on screen.
+    pub files: Option<FileTab>,
+    /// The torrent whose files were last asked for.
+    files_asked: Option<String>,
 }
 
 impl State {
     pub fn new(prefs: Prefs, source_info: Vec<SourceInfo>, engine: EngineState) -> Self {
+        let run_max = crate::engine::effective_max_downloads(prefs.max_downloads, torust::engine::max_downloads_from_env());
         Self {
             view: View::Downloads,
             engine,
@@ -993,6 +1126,18 @@ impl State {
             picker: None,
             picker_gen: 0,
             deferred: vec![],
+            rolls: HashMap::new(),
+            now: Instant::now(),
+            epoch: Instant::now(),
+            starting: vec![],
+            finishing: vec![],
+            http_done: HashMap::new(),
+            menu: None,
+            pointer: (0.0, 0.0),
+            refused: vec![],
+            run_max,
+            files: None,
+            files_asked: None,
         }
     }
 
@@ -1008,12 +1153,24 @@ impl State {
         self.items.iter().filter(|i| self.filter.matches(i.status)).collect()
     }
 
-    /// Torrents and direct downloads under the current filter, newest first.
+    /// Torrents and direct downloads under the current filter, newest first
+    /// (with torrents that just finished, under All and Active).
     pub fn visible_rows(&self) -> Vec<DlRow<'_>> {
         let mut v: Vec<DlRow<'_>> = self.items.iter().map(DlRow::Torrent).chain(self.http.iter().map(DlRow::Http)).collect();
         v.retain(|r| self.filter.matches(r.status()));
+        if matches!(self.filter, DlFilter::All | DlFilter::Active) {
+            v.extend(self.finishing.iter().map(|f| DlRow::Torrent(&f.item)));
+        }
         v.sort_by_key(|r| std::cmp::Reverse(r.added_ms()));
         v
+    }
+
+    /// "Starting…" rows shown above the list (newest first).
+    pub fn starting_rows(&self) -> Vec<&Starting> {
+        if !matches!(self.filter, DlFilter::All | DlFilter::Active) {
+            return vec![];
+        }
+        self.starting.iter().rev().collect()
     }
 
     /// Cards in the Downloads list (finished direct downloads stay there;
@@ -1066,12 +1223,112 @@ impl State {
         self.shown.get(&item.id).copied().unwrap_or(item.progress as f32)
     }
 
-    /// Frames only for what moves on screen: eased bars on Downloads and the
-    /// picker's spinner, and none while the window is in the background.
+    /// A direct download's drawn progress (0 while its size is unknown).
+    pub fn shown_frac(&self, h: &HttpItem) -> f32 {
+        let real = http_progress(h);
+        if !self.window_focused {
+            return real;
+        }
+        self.shown.get(&h.id).copied().unwrap_or(real)
+    }
+
+    /// Motion is on and can be seen (the window is in front).
+    pub fn motion(&self) -> bool {
+        self.prefs.desktop.motion && self.window_focused
+    }
+
+    /// Seconds on the motion clock (loops are drawn at this time).
+    pub fn secs(&self) -> f32 {
+        self.now.saturating_duration_since(self.epoch).as_secs_f32()
+    }
+
+    fn roll(&self, id: &str) -> Option<&Roll> {
+        self.rolls.get(id).filter(|_| self.motion())
+    }
+
+    /// The speed to draw: rolling toward `real`.
+    pub fn shown_speed(&self, id: &str, real: u64) -> u64 {
+        self.roll(id).map(|r| r.speed.max(0.0).round() as u64).unwrap_or(real)
+    }
+
+    /// The time left to draw: from the smoothed speed, counting down
+    /// between lists (the engine's own guess without motion).
+    pub fn shown_eta(&self, id: &str, real: Option<u64>) -> Option<u64> {
+        match self.roll(id) {
+            Some(r) if r.eta.is_finite() => Some(r.eta.max(0.0).ceil() as u64),
+            _ => real,
+        }
+    }
+
+    /// Peers found so far, rolling up.
+    pub fn shown_found(&self, id: &str, real: u32) -> u32 {
+        self.roll(id).map(|r| r.found.max(0.0).round() as u32).unwrap_or(real)
+    }
+
+    /// The glint's position on a moving bar, None when it has none (not
+    /// moving, or motion off).
+    pub fn glint(&self, id: &str, moving: bool) -> Option<f32> {
+        self.roll(id).filter(|_| moving).map(|r| r.glint)
+    }
+
+    /// Started (added, resumed, app start, a slot freed up) and no payload
+    /// byte yet, for at most `motion::CONNECTING_MAX` (then it is just
+    /// stalled). Values only: drawn with or without motion.
+    pub fn connecting(&self, id: &str, active: bool) -> bool {
+        active
+            && self
+                .rolls
+                .get(id)
+                .is_some_and(|r| !r.flowed && r.since.is_some_and(|t| self.now.saturating_duration_since(t) < motion::CONNECTING_MAX))
+    }
+
+    /// How long ago this torrent / direct download finished, while its
+    /// finish is still shown.
+    pub fn finished_age(&self, id: &str) -> Option<f32> {
+        let at = self.finishing.iter().find(|f| f.item.id == id).map(|f| f.at).or_else(|| self.http_done.get(id).copied())?;
+        Some(self.now.saturating_duration_since(at).as_secs_f32())
+    }
+
+    /// A row on screen moves: a glint, the connecting sweep, a number still
+    /// rolling.
+    fn rows_moving(&self) -> bool {
+        let shown = |id: &str, ok: bool| ok || self.selected.as_deref() == Some(id);
+        let torrents = self.items.iter().filter(|i| shown(&i.id, self.filter.matches(i.status))).any(|i| {
+            let active = i.status == DownloadStatus::Downloading;
+            (active && (i.speed > 0 || self.connecting(&i.id, true))) || self.rolls.get(&i.id).is_some_and(|r| !Self::settled(r, i.speed, i.peers_found))
+        });
+        let http = self.http.iter().filter(|h| shown(&h.id, self.filter.matches(http_status(h.status)))).any(|h| {
+            let active = h.status == HttpStatus::Running;
+            (active && (h.speed > 0 || self.connecting(&h.id, true))) || self.rolls.get(&h.id).is_some_and(|r| !Self::settled(r, h.speed, 0))
+        });
+        torrents || http
+    }
+
+    fn settled(r: &Roll, speed: u64, found: u32) -> bool {
+        let eta = (r.eta.is_nan() && r.eta_target.is_nan()) || (r.eta - r.eta_target).abs() < motion::SNAP_SECS;
+        r.speed == speed as f32 && r.found == found as f32 && eta
+    }
+
+    /// Frames only for what moves on screen: eased bars, glints, rolling
+    /// numbers and loading shimmers on Downloads, the picker's spinner, the
+    /// search placeholders; none while the window is in the background.
     pub fn animating(&self) -> bool {
-        self.window_focused
-            && (self.picker.as_ref().is_some_and(|p| p.busy())
-                || (self.view == View::Downloads && self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))))
+        if !self.window_focused || self.window_hidden {
+            return false;
+        }
+        if self.picker.as_ref().is_some_and(|p| p.busy()) {
+            return true;
+        }
+        let m = self.prefs.desktop.motion;
+        match self.view {
+            View::Search => m && self.searching && self.results.is_empty(),
+            View::Downloads => {
+                let bars = self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))
+                    || self.http.iter().any(|h| self.shown.get(&h.id).is_some_and(|s| (s - http_progress(h)).abs() > EASE_SNAP));
+                bars || (m && (!self.starting.is_empty() || !self.finishing.is_empty() || !self.http_done.is_empty() || self.rows_moving()))
+            }
+            _ => false,
+        }
     }
 
     /// The Settings form differs from the saved settings.
@@ -1328,6 +1585,19 @@ impl State {
         }
     }
 
+    /// The engine would start one more download now (as `Queue::resume`
+    /// decides it).
+    fn slot_free(&self, items: &[QueueItem]) -> bool {
+        self.run_max == 0 || items.iter().filter(|i| i.status == DownloadStatus::Downloading).count() < self.run_max
+    }
+
+    /// A download (re)starts: its row shows "Connecting" until bytes flow.
+    fn start_clock(&mut self, id: &str) {
+        let now = Instant::now();
+        self.now = self.now.max(now);
+        self.rolls.entry(id.to_string()).or_insert_with(|| Roll::new(0.0, 0.0)).start(now);
+    }
+
     fn expect(&mut self, id: &str, op: PendingOp) {
         let p = self.pending.entry(id.to_string()).or_insert(Pending { op, outstanding: 0, done_at: None, since: Instant::now() });
         p.op = op;
@@ -1339,10 +1609,27 @@ impl State {
     /// Keep optimistic changes over snapshots taken before the engine applied them.
     fn overlay_pending(&mut self, s: &mut Snapshot) {
         let at = s.at;
-        self.pending.retain(|_, p| {
+        let mut refused = Vec::new();
+        self.pending.retain(|id, p| {
             let confirmed = p.outstanding == 0 && p.done_at.is_some_and(|t| at >= t);
+            if confirmed {
+                // The engine finished the call and the list still disagrees:
+                // it did not carry it out (the list now shows what is true).
+                let item = s.items.iter().find(|i| i.id == *id);
+                let word = match (p.op, item.map(|i| i.status)) {
+                    (PendingOp::Paused, Some(DownloadStatus::Downloading | DownloadStatus::Queued)) => Some("pause"),
+                    (PendingOp::Resumed, Some(DownloadStatus::Paused)) => Some("resume"),
+                    (PendingOp::Removed, Some(_)) => Some("remove"),
+                    _ => None,
+                };
+                if let (Some(w), Some(it)) = (word, item) {
+                    refused.push(format!("Couldn't {w} {}", it.name));
+                }
+            }
             !confirmed && at.saturating_duration_since(p.since) < PENDING_MAX
         });
+        self.refused.extend(refused);
+        let slots = self.slot_free(&s.items);
         for (id, p) in &self.pending {
             match p.op {
                 PendingOp::Removed => {
@@ -1362,9 +1649,11 @@ impl State {
                                 it.speed = 0;
                                 it.eta = None;
                             }
-                            (PendingOp::Resumed, DownloadStatus::Paused) => it.status = DownloadStatus::Queued,
+                            (PendingOp::Resumed, DownloadStatus::Paused) => {
+                                it.status = if slots { DownloadStatus::Downloading } else { DownloadStatus::Queued };
+                            }
                             (PendingOp::Retried, DownloadStatus::Failed) => {
-                                it.status = DownloadStatus::Queued;
+                                it.status = if slots { DownloadStatus::Downloading } else { DownloadStatus::Queued };
                                 it.error = None;
                             }
                             _ => {}
@@ -1384,17 +1673,105 @@ impl State {
         }
     }
 
+    /// The Downloads list is on screen with motion (finishes are shown).
+    fn list_in_view(&self) -> bool {
+        self.motion() && !self.window_hidden && self.view == View::Downloads && matches!(self.filter, DlFilter::All | DlFilter::Active)
+    }
+
+    /// Rolls follow a fresh list: the smoothed speed and time left (about
+    /// once a second), the first payload bytes end "Connecting", and a
+    /// start (new, or into the running state from another) starts its
+    /// clock. `was_active`: None = not in the last list.
+    #[allow(clippy::too_many_arguments)]
+    fn track_roll(&mut self, id: &str, was_active: Option<bool>, active: bool, speed: u64, found: u32, moved: bool, left: Option<u64>, sample: bool) {
+        let now = self.now;
+        let r = self.rolls.entry(id.to_string()).or_insert_with(|| Roll::new(speed as f32, found as f32));
+        // added, app start, resumed from the tray or "Resume all", a slot freed up
+        if active && speed == 0 && was_active != Some(true) {
+            r.start(now);
+        }
+        if active && (speed > 0 || moved) {
+            r.flowed = true;
+        }
+        if !active {
+            r.avg = 0.0;
+            r.eta_target = f32::NAN;
+            return;
+        }
+        if sample {
+            r.avg = if r.avg <= 0.0 { speed as f32 } else { r.avg + motion::ETA_ALPHA * (speed as f32 - r.avg) };
+            r.eta_target = match left {
+                Some(0) => 0.0,
+                Some(l) if r.avg >= 1.0 => l as f32 / r.avg,
+                _ => f32::NAN,
+            };
+            if r.eta.is_nan() {
+                r.eta = r.eta_target;
+            }
+        }
+    }
+
+    /// Without motion every rolling number is its real value.
+    fn snap_rolls(&mut self) {
+        for it in &self.items {
+            if let Some(r) = self.rolls.get_mut(&it.id) {
+                r.speed = if it.status == DownloadStatus::Downloading { it.speed as f32 } else { 0.0 };
+                r.found = it.peers_found as f32;
+                r.eta = r.eta_target;
+            }
+        }
+        for h in &self.http {
+            if let Some(r) = self.rolls.get_mut(&h.id) {
+                r.speed = if h.status == HttpStatus::Running { h.speed as f32 } else { 0.0 };
+                r.eta = r.eta_target;
+            }
+        }
+    }
+
     pub fn apply_snapshot(&mut self, mut s: Snapshot) {
         self.overlay_pending(&mut s);
+        self.now = self.now.max(s.at);
         let sample = self.last_sample.is_none_or(|t| s.at.saturating_duration_since(t) >= Duration::from_millis(900));
         if sample {
             self.last_sample = Some(s.at);
         }
-        let live: HashSet<&str> = s.items.iter().map(|i| i.id.as_str()).chain(self.http.iter().map(|h| h.id.as_str())).collect();
+        // Torrents that left the queue for history finished just now; on
+        // screen they stay a moment, green, before they go.
+        let finished: Vec<QueueItem> =
+            self.items.iter().filter(|p| !s.items.iter().any(|i| i.id == p.id) && s.history.iter().any(|h| h.id == p.id)).cloned().collect();
+        self.completed += finished.len() as u64;
+        if self.list_in_view() {
+            for mut it in finished {
+                if self.finishing.iter().any(|f| f.item.id == it.id) {
+                    continue;
+                }
+                it.status = DownloadStatus::Completed;
+                it.progress = 1.0;
+                it.downloaded_bytes = it.total_bytes;
+                it.speed = 0;
+                it.eta = None;
+                self.finishing.push(Finishing { item: it, at: self.now });
+            }
+        }
+        let now = self.now;
+        self.finishing.retain(|f| now.saturating_duration_since(f.at) < motion::FINISH_HOLD && !s.items.iter().any(|i| i.id == f.item.id));
+        self.match_starting(&s);
+
+        let live: HashSet<&str> = s
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .chain(self.http.iter().map(|h| h.id.as_str()))
+            .chain(self.finishing.iter().map(|f| f.item.id.as_str()))
+            .collect();
         self.shown.retain(|k, _| live.contains(k.as_str()));
         self.samples.retain(|k, _| live.contains(k.as_str()));
+        self.rolls.retain(|k, _| live.contains(k.as_str()));
+        if self.selected.as_deref().is_some_and(|id| !live.contains(id)) {
+            self.selected = None;
+        }
         // Unfocused windows draw no eased frames, so keep `shown` current too.
-        let easing = self.view == View::Downloads && self.window_focused;
+        let easing = self.view == View::Downloads && self.motion();
         for it in &s.items {
             let v = self.shown.entry(it.id.clone()).or_insert(it.progress as f32);
             if !easing {
@@ -1409,16 +1786,15 @@ impl State {
                 }
             }
         }
-        if self.selected.as_deref().is_some_and(|id| !live.contains(id)) {
-            self.selected = None;
+        for it in &s.items {
+            let was = self.items.iter().find(|p| p.id == it.id).map(|p| p.status == DownloadStatus::Downloading);
+            let active = it.status == DownloadStatus::Downloading;
+            let left = (it.total_bytes > 0).then(|| it.total_bytes.saturating_sub(it.downloaded_bytes));
+            self.track_roll(&it.id, was, active, it.speed, it.peers_found, false, left, sample);
         }
-        // Torrents that left the queue for history finished just now.
-        let done = self
-            .items
-            .iter()
-            .filter(|p| !s.items.iter().any(|i| i.id == p.id) && s.history.iter().any(|h| h.id == p.id))
-            .count();
-        self.completed += done as u64;
+        if self.menu.as_ref().is_some_and(|m| !s.items.iter().any(|i| i.id == m.id) && !self.is_http(&m.id)) {
+            self.menu = None;
+        }
         if s.items.iter().any(|i| i.status == DownloadStatus::Downloading && i.speed > 0) {
             self.last_transfer = Some(Instant::now());
         }
@@ -1473,8 +1849,153 @@ impl State {
         if items.iter().any(|i| i.status == HttpStatus::Running && i.speed > 0) {
             self.last_transfer = Some(Instant::now());
         }
+        self.now = self.now.max(at);
+        let now = self.now;
+        // just finished: its check pops and the row flashes
+        if self.list_in_view() {
+            for n in items.iter().filter(|n| n.status == HttpStatus::Completed) {
+                if self.http.iter().any(|o| o.id == n.id && o.status != HttpStatus::Completed) {
+                    self.http_done.insert(n.id.clone(), now);
+                }
+            }
+        }
+        self.http_done.retain(|id, t| now.saturating_duration_since(*t) < motion::FINISH_HOLD && items.iter().any(|n| n.id == *id));
+        self.starting.retain(|p| {
+            let arrived = p.http && (items.iter().any(|n| n.url() == p.key) || p.added.is_some_and(|t| at >= t));
+            !arrived && now.saturating_duration_since(p.at) < motion::STARTING_MAX
+        });
+        for id in &gone {
+            self.shown.remove(id);
+            self.rolls.remove(id);
+        }
+        let easing = self.view == View::Downloads && self.motion();
+        for n in &items {
+            let real = http_progress(n);
+            let v = self.shown.entry(n.id.clone()).or_insert(real);
+            if !easing {
+                *v = real;
+            }
+            let old = self.http.iter().find(|o| o.id == n.id);
+            let was = old.map(|o| o.status == HttpStatus::Running);
+            let moved = old.is_some_and(|o| n.downloaded > o.downloaded);
+            let left = n.total.map(|t| t.saturating_sub(n.downloaded));
+            self.track_roll(&n.id, was, n.status == HttpStatus::Running, n.speed, 0, moved, left, sample);
+        }
         self.http = items;
+        if !self.motion() {
+            self.snap_rolls();
+        }
+        if self.menu.as_ref().is_some_and(|m| !self.items.iter().any(|i| i.id == m.id) && !self.is_http(&m.id)) {
+            self.menu = None;
+        }
         self.check_finished(Instant::now());
+    }
+
+    /// Placeholders whose rows arrived leave: by info hash, the engine's
+    /// "added" (the list after it has the row), or a row the list did not
+    /// have before (for adds whose hash only the engine knows).
+    fn match_starting(&mut self, s: &Snapshot) {
+        if self.starting.iter().all(|p| p.http) {
+            return;
+        }
+        let has = |key: &str| s.items.iter().any(|i| i.id.eq_ignore_ascii_case(key)) || s.seeds.iter().any(|x| x.id.eq_ignore_ascii_case(key));
+        let keyed: Vec<String> = self.starting.iter().filter(|p| !p.http && !p.key.is_empty()).map(|p| p.key.clone()).collect();
+        let fresh = s
+            .items
+            .iter()
+            .filter(|i| !self.items.iter().any(|p| p.id == i.id) && !keyed.iter().any(|k| i.id.eq_ignore_ascii_case(k)))
+            .count();
+        let (at, now) = (s.at, self.now);
+        self.starting.retain(|p| p.http || !((!p.key.is_empty() && has(&p.key)) || p.added.is_some_and(|t| at >= t)));
+        for _ in 0..fresh {
+            match self.starting.iter().position(|p| !p.http && p.key.is_empty()) {
+                Some(i) => {
+                    self.starting.remove(i);
+                }
+                None => break,
+            }
+        }
+        self.starting.retain(|p| now.saturating_duration_since(p.at) < motion::STARTING_MAX);
+    }
+
+    /// The torrent whose Files tab is on screen.
+    pub fn files_tab(&self) -> Option<&str> {
+        if self.view != View::Downloads || self.tab != InspTab::Files || self.window_hidden {
+            return None;
+        }
+        self.selected_item().map(|i| i.id.as_str())
+    }
+
+    /// Per-file progress is read only for the torrent whose Files tab is on
+    /// screen: when the tab shows up, then with each engine snapshot. The
+    /// list is dropped when the tab goes away.
+    fn ask_files(&mut self, tick: bool, out: &mut Vec<Effect>) {
+        let want = self.files_tab().map(str::to_string);
+        if self.files.as_ref().is_some_and(|f| Some(&f.id) != want.as_ref()) {
+            self.files = None;
+        }
+        if let Some(id) = want.as_ref().filter(|w| tick || self.files_asked.as_ref() != Some(*w)) {
+            out.push(Effect::FileProgress(id.clone()));
+        }
+        self.files_asked = want;
+    }
+
+    /// Adds just asked for get their "Starting…" row at once (not when
+    /// they can't run: demo, a failed engine, direct downloads still
+    /// starting).
+    fn note_starting(&mut self, out: &[Effect]) {
+        let torrents = matches!(self.engine, EngineState::Ready | EngineState::Starting);
+        for e in out {
+            let (key, name, http) = match e {
+                Effect::AddPicked { preview, .. } if torrents => {
+                    let name = if preview.name.is_empty() { preview.info_hash.clone() } else { preview.name.clone() };
+                    (preview.info_hash.to_ascii_lowercase(), crate::links::display_safe(&name), false)
+                }
+                Effect::AddDirect { source, .. } if torrents => {
+                    let key = match source {
+                        PickSource::Magnet(m) => m.info_hash.to_ascii_lowercase(),
+                        PickSource::Result(r) if !r.magnet.is_empty() && !r.info_hash.starts_with(LINK_KEY) => r.info_hash.to_ascii_lowercase(),
+                        _ => String::new(),
+                    };
+                    (key, source.label(), false)
+                }
+                Effect::Http(HttpOp::Add(req)) if self.http_ready => {
+                    (req.url.clone(), crate::links::display_safe(&crate::links::url_name(&req.url)), true)
+                }
+                _ => continue,
+            };
+            let listed = !key.is_empty()
+                && if http {
+                    self.http.iter().any(|h| h.url() == key)
+                } else {
+                    self.items.iter().any(|i| i.id.eq_ignore_ascii_case(&key)) || self.seeds.iter().any(|x| x.id.eq_ignore_ascii_case(&key))
+                };
+            if listed || (!key.is_empty() && self.starting.iter().any(|p| p.key == key)) {
+                continue;
+            }
+            self.starting.push(Starting { key, name, http, at: Instant::now(), added: None });
+        }
+    }
+
+    /// The engine answered an add: a failed one's placeholder goes now, an
+    /// added one's with the next list. Matched by name, else the oldest
+    /// placeholder only the engine can name (a .torrent file or link).
+    fn answer_starting(&mut self, name: &str, added: bool) {
+        let name = crate::links::display_safe(name);
+        let open = |p: &Starting| p.added.is_none();
+        let Some(i) = self
+            .starting
+            .iter()
+            .position(|p| open(p) && p.name == name)
+            .or_else(|| self.starting.iter().position(|p| open(p) && !p.http && p.key.is_empty()))
+        else {
+            return;
+        };
+        if added {
+            self.starting[i].added = Some(Instant::now());
+        } else {
+            self.starting.remove(i);
+        }
     }
 
     /// A link from outside: torrents open the picker, web links download.
@@ -1662,16 +2183,53 @@ impl State {
         if let Some(p) = self.picker.as_mut().filter(|p| p.busy()) {
             p.phase = (now.saturating_duration_since(p.since).as_secs_f32() / 0.8).fract();
         }
-        for it in &self.items {
-            let target = it.progress as f32;
-            let Some(v) = self.shown.get_mut(&it.id) else { continue };
+        self.now = self.now.max(now);
+        let bars = self
+            .items
+            .iter()
+            .map(|i| (&i.id, i.progress as f32))
+            .chain(self.finishing.iter().map(|f| (&f.item.id, 1.0)))
+            .chain(self.http.iter().map(|h| (&h.id, http_progress(h))));
+        for (id, target) in bars {
+            let Some(v) = self.shown.get_mut(id) else { continue };
             *v += (target - *v) * k;
             if (target - *v).abs() < EASE_SNAP {
                 *v = target;
             }
         }
+        self.step_rolls(dt);
+        let now = self.now;
+        self.finishing.retain(|f| now.saturating_duration_since(f.at) < motion::FINISH_HOLD);
+        self.http_done.retain(|_, t| now.saturating_duration_since(*t) < motion::FINISH_HOLD);
+        self.starting.retain(|p| now.saturating_duration_since(p.at) < motion::STARTING_MAX);
         if !self.animating() {
             self.last_frame = None;
+        }
+    }
+
+    /// Roll the numbers toward the real ones and run the glints.
+    fn step_rolls(&mut self, dt: f32) {
+        if !self.prefs.desktop.motion {
+            self.snap_rolls();
+            return;
+        }
+        let targets = self
+            .items
+            .iter()
+            .map(|i| (&i.id, i.status == DownloadStatus::Downloading, i.speed, i.peers_found))
+            .chain(self.http.iter().map(|h| (&h.id, h.status == HttpStatus::Running, h.speed, 0)));
+        for (id, active, speed, found) in targets {
+            let Some(r) = self.rolls.get_mut(id) else { continue };
+            let speed = if active { speed as f32 } else { 0.0 };
+            r.speed = motion::roll(r.speed, speed, dt, motion::ROLL_TAU, motion::SNAP_SPEED);
+            r.found = motion::roll(r.found, found as f32, dt, motion::ROLL_TAU, motion::SNAP_COUNT);
+            if r.eta_target.is_finite() {
+                r.eta_target = (r.eta_target - dt).max(0.0);
+            }
+            r.eta = if r.eta.is_nan() || r.eta_target.is_nan() { r.eta_target } else { motion::roll(r.eta, r.eta_target, dt, motion::ETA_TAU, motion::SNAP_SECS) };
+            if active && speed > 0.0 {
+                r.glint = (r.glint + dt / motion::glint_period(speed)).fract();
+            }
         }
     }
 
@@ -1719,7 +2277,10 @@ impl State {
 
     pub fn update(&mut self, msg: Message) -> Vec<Effect> {
         let counting = self.finish.is_some();
+        let tick = matches!(msg, Message::Snapshot(_));
         let mut out = self.update_msg(msg);
+        self.note_starting(&out);
+        self.ask_files(tick, &mut out);
         // The countdown just started: the window may be in the tray or behind
         // another app, so bring it up and say so where it shows.
         if let (false, Some(f)) = (counting, self.finish) {
@@ -1772,6 +2333,7 @@ impl State {
                 self.engine = EngineState::Failed(e.clone());
                 // Each says why it could not run.
                 out.append(&mut self.deferred);
+                self.starting.retain(|p| p.http);
                 if let Some(p) = self.picker.as_mut().filter(|p| p.loading()) {
                     p.stage = PickStage::Failed(crate::engine::not_ready_text(false, Some(&e)));
                 }
@@ -1780,6 +2342,9 @@ impl State {
             Message::Snapshot(s) => {
                 self.apply_snapshot(*s);
                 self.sync_alt_pref(&mut out);
+                for text in std::mem::take(&mut self.refused) {
+                    out.push(self.toast(text, true));
+                }
             }
             // Only until the engine's own lists arrive.
             Message::SavedLists(s) => {
@@ -1851,17 +2416,27 @@ impl State {
                 self.expect(&id, PendingOp::Paused);
                 out.push(Effect::Pause(id));
             }
+            // Downloading at once when a slot is free (as the engine
+            // decides), so the row goes straight to "Connecting".
             Message::Resume(id) => {
-                if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-                    it.status = DownloadStatus::Queued;
+                let slot = self.slot_free(&self.items);
+                let found = self.items.iter_mut().find(|i| i.id == id && i.status == DownloadStatus::Paused).map(|it| {
+                    it.status = if slot { DownloadStatus::Downloading } else { DownloadStatus::Queued };
+                });
+                if found.is_some() && slot {
+                    self.start_clock(&id);
                 }
                 self.expect(&id, PendingOp::Resumed);
                 out.push(Effect::Resume(id));
             }
             Message::Retry(id) => {
-                if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-                    it.status = DownloadStatus::Queued;
+                let slot = self.slot_free(&self.items);
+                let found = self.items.iter_mut().find(|i| i.id == id).map(|it| {
+                    it.status = if slot { DownloadStatus::Downloading } else { DownloadStatus::Queued };
                     it.error = None;
+                });
+                if found.is_some() && slot {
+                    self.start_clock(&id);
                 }
                 self.expect(&id, PendingOp::Retried);
                 out.push(Effect::Retry(id));
@@ -2120,6 +2695,10 @@ impl State {
             Message::WindowFocus(f) => {
                 self.window_focused = f;
                 if !f {
+                    // finishes are shown only while they can be seen
+                    self.finishing.clear();
+                    self.http_done.clear();
+                    self.menu = None;
                     // Snap so refocusing doesn't replay a stale ease.
                     for it in &self.items {
                         if let Some(v) = self.shown.get_mut(&it.id) {
@@ -2263,6 +2842,7 @@ impl State {
             }
             Message::PickerCancel => self.close_picker(&mut out),
             Message::Added { name, result } => {
+                self.answer_starting(&name, result == AddResult::Added);
                 let (text, err) = match result {
                     AddResult::Added => (format!("Added: {name}"), false),
                     AddResult::Duplicate => (format!("Already in your list: {name}"), false),
@@ -2492,7 +3072,9 @@ impl State {
             }
             Message::DiskFree(d) => self.disk = d,
             Message::Escape => {
-                if self.finish.is_some() {
+                if self.menu.is_some() {
+                    self.menu = None;
+                } else if self.finish.is_some() {
                     self.finish = None;
                 } else if self.limit_edit.is_some() {
                     self.limit_edit = None;
@@ -2513,6 +3095,24 @@ impl State {
                 }
             }
             Message::Noop => {}
+            Message::Pointer(x, y) => self.pointer = (x, y),
+            Message::RowMenu(id) => {
+                if self.items.iter().any(|i| i.id == id) || self.is_http(&id) {
+                    self.menu = Some(RowMenu { id, at: self.pointer });
+                }
+            }
+            Message::MenuClose => self.menu = None,
+            Message::Files(id, list) => {
+                if self.files_tab() == Some(id.as_str()) {
+                    let before = self.files.take().filter(|f| f.id == id).and_then(|f| f.list);
+                    let moving = list.as_ref().map(|l| files_moving(before.as_ref(), l)).unwrap_or_default();
+                    self.files = Some(FileTab { id, list, moving });
+                }
+            }
+            Message::MenuPick(m) => {
+                self.menu = None;
+                out = self.update_msg(*m);
+            }
         }
         out
     }
@@ -2551,6 +3151,7 @@ mod tests {
             downloaded_bytes: (progress * 1000.0) as u64,
             speed,
             peers: 3,
+            peers_found: 0,
             eta: Some(60),
             files: Some(1),
             error: None,
@@ -2620,13 +3221,14 @@ mod tests {
         let mut s = st();
         s.update(Message::Nav(View::Downloads));
         let t0 = Instant::now();
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.1, 100)], t0));
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 100)], t0 + Duration::from_secs(1)));
+        // queued: only the bar moves (no glint)
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.1, 0)], t0));
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.5, 0)], t0 + Duration::from_secs(1)));
         assert!(s.animating(), "a jump eases while focused");
         s.update(Message::WindowFocus(false));
         assert!(!s.animating(), "no frames while unfocused");
         assert_eq!(s.shown_progress(&s.items[0].clone()), 0.5);
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.8, 100)], t0 + Duration::from_secs(2)));
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.8, 0)], t0 + Duration::from_secs(2)));
         assert_eq!(s.shown_progress(&s.items[0].clone()), 0.8, "bars follow the real value while unfocused");
         s.update(Message::WindowFocus(true));
         assert!(s.window_focused);
@@ -2653,8 +3255,8 @@ mod tests {
     fn progress_eases_toward_target() {
         let mut s = st();
         let t0 = Instant::now();
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.1, 1)], t0));
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 1)], t0 + Duration::from_secs(1)));
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.1, 0)], t0));
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.5, 0)], t0 + Duration::from_secs(1)));
         assert!(s.animating());
         s.update(Message::Frame(t0));
         s.update(Message::Frame(t0 + Duration::from_millis(50)));
@@ -2673,14 +3275,14 @@ mod tests {
     fn easing_only_runs_on_downloads() {
         let mut s = st();
         let t0 = Instant::now();
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.1, 1)], t0));
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.1, 0)], t0));
         s.update(Message::Nav(View::History));
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 1)], t0 + Duration::from_secs(1)));
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.5, 0)], t0 + Duration::from_secs(1)));
         assert!(!s.animating(), "no frames while the bars are not drawn");
         assert_eq!(s.shown["a"], 0.5, "kept current off-screen");
         s.update(Message::Nav(View::Downloads));
         assert!(!s.animating(), "Downloads opens on the real value");
-        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.9, 1)], t0 + Duration::from_secs(2)));
+        s.update(snap(vec![item("a", DownloadStatus::Queued, 0.9, 0)], t0 + Duration::from_secs(2)));
         assert!(s.animating());
         s.update(Message::Nav(View::Search));
         assert!(!s.animating());
@@ -2694,10 +3296,330 @@ mod tests {
         assert_eq!(s.items[0].status, DownloadStatus::Paused);
         assert_eq!(s.items[0].speed, 0);
         assert_eq!(s.update(Message::Resume("a".into())), vec![Effect::Resume("a".into())]);
-        assert_eq!(s.items[0].status, DownloadStatus::Queued);
+        assert_eq!(s.items[0].status, DownloadStatus::Downloading, "a slot is free: it starts at once");
+        assert!(s.connecting("a", true), "and connects");
         s.items[1].error = Some("disk full".into());
         assert_eq!(s.update(Message::Retry("f".into())), vec![Effect::Retry("f".into())]);
         assert_eq!(s.items[1].error, None);
+        // with every slot taken a resume waits in the queue
+        let mut s = st();
+        s.run_max = 1;
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("p", DownloadStatus::Paused, 0.3, 0)], Instant::now()));
+        s.update(Message::Resume("p".into()));
+        assert_eq!(s.items[1].status, DownloadStatus::Queued);
+        assert!(!s.connecting("p", false));
+    }
+
+    /// A list of `items` taken at `at`, as the engine sends it.
+    fn list(items: Vec<QueueItem>, history: Vec<HistoryItem>, at: Instant) -> Message {
+        Message::Snapshot(Box::new(Snapshot { items, seeds: vec![], history, net: NetworkStatus::default(), bw: None, at }))
+    }
+
+    fn frames(s: &mut State, from: Instant, n: u32) -> Instant {
+        let mut t = from;
+        for _ in 0..n {
+            t += Duration::from_millis(33);
+            s.update(Message::Frame(t));
+        }
+        t
+    }
+
+    #[test]
+    fn connecting_lasts_from_a_start_to_the_first_bytes() {
+        let mut s = st();
+        let t0 = Instant::now();
+        // app start: an active download with no byte yet
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 0), item("q", DownloadStatus::Queued, 0.0, 0)], t0));
+        assert!(s.connecting("a", true));
+        assert!(!s.connecting("q", false), "queued is not connecting");
+        let mut a = item("a", DownloadStatus::Downloading, 0.3, 0);
+        a.peers_found = 9;
+        s.update(snap(vec![a.clone(), item("q", DownloadStatus::Queued, 0.0, 0)], t0 + Duration::from_secs(1)));
+        assert!(s.connecting("a", true), "peers found, no bytes yet");
+        let t = frames(&mut s, t0 + Duration::from_secs(1), 60);
+        assert_eq!(s.shown_found("a", 9), 9, "peers found roll up to the real count");
+        // a slot frees up: the queued one starts connecting
+        a.speed = 20_000;
+        s.update(snap(vec![a.clone(), item("q", DownloadStatus::Downloading, 0.0, 0)], t + Duration::from_secs(1)));
+        assert!(!s.connecting("a", true), "first bytes end it");
+        assert!(s.connecting("q", true));
+        // the speed then rolls up from zero
+        assert!(s.shown_speed("a", 20_000) < 20_000);
+        // stalled past the limit: shown as before (0 B/s)
+        s.rolls.get_mut("q").unwrap().since = Some(s.now - motion::CONNECTING_MAX - Duration::from_secs(1));
+        assert!(!s.connecting("q", true));
+        // paused and resumed: connecting again
+        s.update(Message::Pause("a".into()));
+        assert!(!s.connecting("a", false));
+        s.update(Message::Resume("a".into()));
+        assert!(s.connecting("a", true));
+    }
+
+    #[test]
+    fn numbers_roll_and_the_time_left_is_smooth() {
+        let mut s = st();
+        let t0 = Instant::now();
+        let mut a = item("a", DownloadStatus::Downloading, 0.5, 1_000);
+        a.total_bytes = 100_000;
+        a.downloaded_bytes = 50_000;
+        s.update(snap(vec![a.clone()], t0));
+        assert_eq!(s.shown_speed("a", 1_000), 1_000, "a first value shows as is");
+        let t = frames(&mut s, t0, 3);
+        assert!((s.shown_eta("a", None).unwrap() as i64 - 50).abs() <= 1, "{:?}", s.shown_eta("a", None));
+        a.speed = 3_000;
+        s.update(snap(vec![a.clone()], t0 + Duration::from_secs(1)));
+        let t = frames(&mut s, t.max(t0 + Duration::from_secs(1)), 2);
+        let mid = s.shown_speed("a", 3_000);
+        assert!(mid > 1_000 && mid < 3_000, "rolling: {mid}");
+        // the time left follows the smoothed speed, not the jump
+        let eta = s.shown_eta("a", None).unwrap();
+        assert!(eta > 17 && eta < 49, "{eta}");
+        frames(&mut s, t, 60);
+        assert_eq!(s.shown_speed("a", 3_000), 3_000, "settles on the real speed");
+        // motion off: real values at once
+        let mut s = st();
+        s.prefs.desktop.motion = false;
+        s.update(snap(vec![a.clone()], t0));
+        a.speed = 9_000;
+        s.update(snap(vec![a.clone()], t0 + Duration::from_secs(1)));
+        assert_eq!(s.shown_speed("a", 9_000), 9_000);
+        assert_eq!(s.shown_eta("a", Some(7)), Some(7), "the engine's own guess");
+        assert_eq!(s.glint("a", true), None);
+    }
+
+    #[test]
+    fn glints_run_on_moving_bars_only_and_frames_follow() {
+        let mut s = st();
+        let t0 = Instant::now();
+        s.update(snap(vec![item("fast", DownloadStatus::Downloading, 0.5, 60 << 20), item("slow", DownloadStatus::Downloading, 0.5, 100 << 10), item("p", DownloadStatus::Paused, 0.5, 0)], t0));
+        assert!(s.animating(), "moving bars glint");
+        frames(&mut s, t0, 10);
+        let (fast, slow) = (s.rolls["fast"].glint, s.rolls["slow"].glint);
+        assert!(fast > slow && slow > 0.0, "faster downloads sweep faster: {fast} {slow}");
+        assert!(s.glint("p", false).is_none());
+        // nothing moves: no frames
+        s.update(snap(vec![item("p", DownloadStatus::Paused, 0.5, 0)], t0 + Duration::from_secs(1)));
+        frames(&mut s, t0 + Duration::from_secs(1), 3);
+        assert!(!s.animating());
+        // off screen, in the background, or with motion off: no frames
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 5_000)], t0 + Duration::from_secs(2)));
+        assert!(s.animating());
+        s.update(Message::Nav(View::Settings));
+        assert!(!s.animating());
+        s.update(Message::Nav(View::Downloads));
+        s.update(Message::WindowFocus(false));
+        assert!(!s.animating());
+        s.update(Message::WindowFocus(true));
+        s.prefs.desktop.motion = false;
+        assert!(!s.animating());
+        // the search placeholders shimmer until the first results
+        s.prefs.desktop.motion = true;
+        s.update(Message::Nav(View::Search));
+        s.update(Message::QueryChanged("ubuntu".into()));
+        s.update(Message::SubmitSearch);
+        assert!(s.animating());
+        let gen = s.generation;
+        s.update(Message::Search(gen, SearchUpdate::Results(vec![res(HASH, "tpb-movies", 5, 1)])));
+        assert!(!s.animating());
+    }
+
+    #[test]
+    fn a_refused_pause_or_remove_comes_back_with_an_error() {
+        let mut s = st();
+        let t0 = Instant::now();
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("b", DownloadStatus::Paused, 0.3, 0)], t0));
+        s.update(Message::Pause("a".into()));
+        // a list taken before the engine finished keeps the optimistic state
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("b", DownloadStatus::Paused, 0.3, 0)], Instant::now()));
+        assert_eq!(s.items[0].status, DownloadStatus::Paused);
+        let done = Instant::now();
+        s.update(Message::EngineDone("a".into(), done));
+        // the engine did not pause it: the row comes back, with a toast
+        let fx = s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("b", DownloadStatus::Paused, 0.3, 0)], done + Duration::from_millis(10)));
+        assert_eq!(s.items[0].status, DownloadStatus::Downloading);
+        assert!(s.toasts.iter().any(|t| t.error && t.text == "Couldn't pause a.iso"), "{:?}", s.toasts);
+        assert!(fx.iter().any(|e| matches!(e, Effect::DismissLater(_))));
+        // a confirmed resume that took: no toast
+        s.toasts.clear();
+        s.update(Message::Resume("b".into()));
+        let done = Instant::now();
+        s.update(Message::EngineDone("b".into(), done));
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("b", DownloadStatus::Downloading, 0.3, 0)], done + Duration::from_millis(10)));
+        assert!(s.toasts.is_empty());
+        // a remove the engine did not carry out
+        s.update(Message::AskRemove("b".into()));
+        s.update(Message::ConfirmOk);
+        assert!(s.items.iter().all(|i| i.id != "b"));
+        let done = Instant::now();
+        s.update(Message::EngineDone("b".into(), done));
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("b", DownloadStatus::Downloading, 0.3, 0)], done + Duration::from_millis(10)));
+        assert!(s.items.iter().any(|i| i.id == "b"));
+        assert!(s.toasts.iter().any(|t| t.text == "Couldn't remove b.iso"));
+    }
+
+    #[test]
+    fn an_add_shows_a_starting_row_until_its_own_arrives() {
+        let mut s = st();
+        let t0 = Instant::now();
+        s.update(Message::Nav(View::Search));
+        s.update(Message::QueryChanged("x".into()));
+        s.update(Message::SubmitSearch);
+        let gen = s.generation;
+        s.update(Message::Search(gen, SearchUpdate::Results(vec![res(HASH, "tpb-movies", 5, 1), res("feed", "tpb-movies", 5, 1)])));
+        s.update(Message::ToggleMark(HASH.into()));
+        s.update(Message::DownloadMarked);
+        assert_eq!(s.starting.len(), 1);
+        assert_eq!(s.starting[0].key, HASH);
+        assert!(s.animating() || s.view != View::Downloads);
+        // its row arrives: the placeholder goes, nothing else changes
+        s.update(Message::Nav(View::Downloads));
+        assert!(s.animating(), "the placeholder shimmers");
+        s.update(snap(vec![item(HASH, DownloadStatus::Downloading, 0.0, 0)], t0 + Duration::from_secs(1)));
+        assert!(s.starting.is_empty());
+        assert!(s.connecting(HASH, true), "and the new row connects");
+        // an add that failed: its placeholder goes with the error
+        s.update(Message::ToggleMark("feed".into()));
+        s.update(Message::DownloadMarked);
+        assert_eq!(s.starting.len(), 1);
+        s.update(Message::Added { name: "ubuntu feed".into(), result: AddResult::Error("boom".into()) });
+        assert!(s.starting.is_empty());
+        // a .torrent file: only the engine knows its hash
+        s.update(Message::FileDropped("/tmp/x.torrent".into()));
+        let gen = s.picker_gen;
+        s.picker.as_mut().unwrap().dir_check = DirCheck::Ok;
+        let mut pv = crate::demo::preview();
+        pv.info_hash = String::new();
+        s.update(Message::PickerResolved(gen, Ok(Box::new(pv))));
+        s.update(Message::PickerConfirm);
+        assert_eq!(s.starting.len(), 1);
+        assert!(s.picker.is_none(), "the dialog closes at once");
+        s.update(Message::Added { name: "Some other name".into(), result: AddResult::Added });
+        assert!(s.starting[0].added.is_some());
+        let mut n = item("new", DownloadStatus::Queued, 0.0, 0);
+        n.added_at = 5;
+        s.update(snap(vec![item(HASH, DownloadStatus::Downloading, 0.0, 0), n], Instant::now() + Duration::from_secs(1)));
+        assert!(s.starting.is_empty());
+        // demo mode adds nothing, so no placeholder
+        let mut d = st();
+        d.engine = EngineState::Demo;
+        d.update(Message::Pasted(Some(format!("magnet:?xt=urn:btih:{HASH}"))));
+        let gen = d.picker_gen;
+        let dir = d.picker.as_ref().unwrap().dir.clone();
+        d.update(Message::PickerDirChecked(gen, dir.clone(), Ok(dir), None));
+        d.update(Message::PickerAddAll);
+        assert!(d.starting.is_empty());
+        // a web link: until the queue lists its URL
+        let mut h = st();
+        h.http_ready = true;
+        h.update(Message::MagnetInput("https://cdn.example.org/z.bin".into()));
+        h.update(Message::SubmitMagnet);
+        assert!(h.starting.len() == 1 && h.starting[0].http);
+        h.update(Message::HttpItems(vec![hitem("z", HttpStatus::Queued, 0, 1)], Instant::now()));
+        assert!(h.starting.is_empty());
+    }
+
+    #[test]
+    fn a_finished_torrent_stays_green_a_moment() {
+        let mut s = st();
+        let t0 = Instant::now();
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.98, 5_000), item("b", DownloadStatus::Downloading, 0.5, 5_000)], t0));
+        let h = hist_item("a");
+        s.update(list(vec![item("b", DownloadStatus::Downloading, 0.5, 5_000)], vec![h.clone()], t0 + Duration::from_secs(1)));
+        assert_eq!(s.finishing.len(), 1);
+        let ids: Vec<&str> = s.visible_rows().iter().map(|r| match r { DlRow::Torrent(i) => i.id.as_str(), DlRow::Http(h) => h.id.as_str() }).collect();
+        assert!(ids.contains(&"a"), "still listed: {ids:?}");
+        assert!(s.finished_age("a").is_some());
+        assert_eq!(s.completed, 1);
+        let t = frames(&mut s, t0 + Duration::from_secs(1), 10);
+        assert!(s.shown["a"] > 0.98, "its bar fills");
+        frames(&mut s, t, 40);
+        assert!(s.finishing.is_empty(), "gone after the hold");
+        // not while another filter, view or motion off hides it
+        let mut s = st();
+        s.prefs.desktop.motion = false;
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.98, 5_000)], t0));
+        s.update(list(vec![], vec![h], t0 + Duration::from_secs(1)));
+        assert!(s.finishing.is_empty());
+    }
+
+    #[test]
+    fn file_progress_is_read_only_while_the_files_tab_shows() {
+        let asks = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::FileProgress(_))).count();
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let items = || vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("b", DownloadStatus::Paused, 0.5, 0)];
+        let mut s = st();
+        s.update(snap(items(), t0));
+        s.update(Message::Select("a".into()));
+        assert_eq!(asks(&s.update(snap(items(), at(1)))), 0, "Speed tab: never read");
+        // opening Files reads at once, then once per engine snapshot
+        assert_eq!(s.update(Message::Tab(InspTab::Files)), vec![Effect::FileProgress("a".into())]);
+        assert_eq!(asks(&s.update(Message::Hover("b".into()))), 0);
+        assert_eq!(asks(&s.update(snap(items(), at(2)))), 1);
+        // the next list shows which files got bytes since the last
+        let f = |path: &str, done, selected| FileProgress { path: path.into(), size: 100, done, selected };
+        let l = |d| Some(FileList { files: vec![f("x/1.mkv", d, true), f("2.nfo", 100, true), f("3.txt", 0, false)], total: 3 });
+        s.update(Message::Files("a".into(), l(10)));
+        assert_eq!(s.files.as_ref().unwrap().moving, vec![false; 3]);
+        s.update(Message::Files("a".into(), l(40)));
+        assert_eq!(s.files.as_ref().unwrap().moving, vec![true, false, false]);
+        // a late answer for another torrent is dropped
+        s.update(Message::Files("b".into(), l(50)));
+        assert_eq!(s.files.as_ref().unwrap().id, "a");
+        // another torrent: read at once, the old list not shown for it
+        assert_eq!(s.update(Message::Select("b".into())), vec![Effect::FileProgress("b".into())]);
+        assert!(s.files.is_none());
+        s.update(Message::Files("b".into(), None));
+        assert!(s.files.as_ref().is_some_and(|f| f.id == "b" && f.list.is_none()), "no metadata yet");
+        // another tab, view or a closed inspector: no reads, the list dropped
+        s.update(Message::Tab(InspTab::Peers));
+        assert!(s.files.is_none());
+        assert_eq!(asks(&s.update(snap(items(), at(3)))), 0);
+        assert_eq!(asks(&s.update(Message::Tab(InspTab::Files))), 1);
+        s.update(Message::Nav(View::History));
+        assert_eq!(asks(&s.update(snap(items(), at(4)))), 0);
+        assert_eq!(asks(&s.update(Message::Nav(View::Downloads))), 1);
+        s.update(Message::CloseInspector);
+        assert_eq!(asks(&s.update(snap(items(), at(5)))), 0);
+    }
+
+    #[test]
+    fn the_row_menu_opens_at_the_pointer_and_runs_one_action() {
+        let mut s = st();
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.3, 5)], Instant::now()));
+        s.update(Message::Select("a".into()));
+        // the window reports the pointer first, then the row its right press
+        s.update(Message::Pointer(310.0, 220.0));
+        s.update(Message::RowMenu("a".into()));
+        assert_eq!(s.menu, Some(RowMenu { id: "a".into(), at: (310.0, 220.0) }));
+        let fx = s.update(Message::MenuPick(Box::new(Message::Pause("a".into()))));
+        assert_eq!(fx, vec![Effect::Pause("a".into())]);
+        assert!(s.menu.is_none(), "an item closes it");
+        assert_eq!(s.items[0].status, DownloadStatus::Paused);
+        // Speed limit… opens the limit dialog
+        s.update(Message::RowMenu("a".into()));
+        s.update(Message::MenuPick(Box::new(Message::AskTorrentLimits("a".into()))));
+        assert!(s.limit_edit.as_ref().is_some_and(|e| e.id == "a"));
+        s.update(Message::LimitCancel);
+        // Esc closes the menu first, and only the menu
+        s.update(Message::RowMenu("a".into()));
+        s.update(Message::Escape);
+        assert!(s.menu.is_none());
+        assert_eq!(s.selected.as_deref(), Some("a"));
+        // a click outside
+        s.update(Message::RowMenu("a".into()));
+        s.update(Message::MenuClose);
+        assert!(s.menu.is_none());
+        // no menu for a row that is gone
+        s.update(Message::RowMenu("zz".into()));
+        assert!(s.menu.is_none());
+        s.update(Message::RowMenu("a".into()));
+        s.update(snap(vec![], Instant::now() + Duration::from_secs(1)));
+        assert!(s.menu.is_none(), "closes when its row leaves");
+        // it stays inside the window
+        assert_eq!(crate::view::menu_origin((100.0, 100.0), (200.0, 150.0), (1200.0, 760.0)), (100.0, 100.0));
+        assert_eq!(crate::view::menu_origin((1150.0, 700.0), (200.0, 150.0), (1200.0, 760.0)), (950.0, 550.0));
+        assert_eq!(crate::view::menu_origin((5.0, 740.0), (200.0, 900.0), (1200.0, 760.0)), (8.0, 8.0));
     }
 
     #[test]
@@ -3032,9 +3954,10 @@ mod tests {
         s.update(Message::Resume("a".into()));
         let d1 = Instant::now();
         s.update(Message::EngineDone("a".into(), d1));
-        // the Resume is still running: a Paused snapshot is shown as Queued
+        // the Resume is still running: a Paused snapshot is shown resumed
+        // (Downloading: a slot is free)
         s.update(snap(vec![item("a", DownloadStatus::Paused, 0.5, 0)], d1 + Duration::from_millis(1)));
-        assert_eq!(s.items[0].status, DownloadStatus::Queued);
+        assert_eq!(s.items[0].status, DownloadStatus::Downloading);
     }
 
     #[test]
