@@ -35,7 +35,7 @@ On the real internet, peers and your own connection usually cap download speed, 
 
 `torust-gui` has the same search, downloads, seeding and history as the terminal app, in a window: a grey-and-orange layout with live speed graphs, batch download from search results, and web-link downloads in the same list as torrents. An Integration page connects the browser extension and can make torust the default app for `magnet:` links, `.torrent` files and `torust://` links. Links opened from outside always ask "Add download?" first.
 
-Download the `.dmg` (macOS, Apple Silicon + Intel), `.zip` (Windows) or `.AppImage` (Linux) from [Releases](https://github.com/mhdibrahimcn/torust/releases). The builds are not signed, so the first launch needs one extra click (see the release notes).
+Download the `.dmg` (macOS, Apple Silicon + Intel), `torust-setup-*-x64.exe` (Windows installer, also puts `torust` on your PATH; a portable `.zip` is there too) or `.AppImage` (Linux) from [Releases](https://github.com/mhdibrahimcn/torust/releases). The builds are not signed, so the first launch needs one extra click (see the release notes).
 
 ## Android app
 
@@ -52,7 +52,7 @@ torust
 
 The script downloads the latest release binary for your OS and CPU, checks its SHA-256, and installs it to `~/.local/bin` (no sudo). Set `TORUST_INSTALL_DIR` to change that, or `TORUST_VERSION` to pin a release.
 
-Windows: download `torust-x86_64-pc-windows-msvc.zip` from [Releases](https://github.com/mhdibrahimcn/torust/releases).
+Windows: run `torust-setup-*-x64.exe` from [Releases](https://github.com/mhdibrahimcn/torust/releases) (desktop app plus `torust` on your PATH, no admin needed), or unzip `torust-x86_64-pc-windows-msvc.zip` and put `torust.exe` on your PATH yourself.
 
 From source (needs [Rust](https://rustup.rs)):
 
@@ -144,7 +144,7 @@ When no app is running, the host starts `torust-gui` if it is installed. Otherwi
 ## Known gaps
 
 - `--daemon` is not supported on Windows yet.
-- The desktop app's Windows build and its link handling on Windows have not been tested on a real Windows machine.
+- On Windows, only the installer is tested (a silent install, check and uninstall on GitHub's Windows runners for every push). The desktop app and its link handling have not been tried by hand on a real Windows machine.
 - Android: the detail sheet's Files, Peers and Trackers tabs show summaries only, there is no folder picker, and the speed-limit and encryption settings are saved but not applied yet.
 - Tracker error messages don't show on rows yet, and the incoming-peer count always reads 0.
 - In a localhost test, WebTorrent (torlink) could not download from a torust seeder. Under investigation.

@@ -197,6 +197,8 @@ fn main() -> iced::Result {
         .window(window::Settings {
             size: Size::new(1200.0, 760.0),
             min_size: Some(Size::new(960.0, 620.0)),
+            // Title bar and taskbar (Windows, Linux); macOS uses the bundle's.
+            icon: window::icon::from_file_data(include_bytes!("../../packaging/linux/torust.png"), None).ok(),
             ..Default::default()
         })
         .run()

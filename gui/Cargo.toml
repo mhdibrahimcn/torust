@@ -1,6 +1,6 @@
 [package]
 name = "torust-gui"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "torust desktop app: torrent search and download manager, native Rust (iced)."
 license = "MIT"
@@ -25,6 +25,10 @@ url = "2"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSString", "NSObject", "NSNotification", "NSAppleEventDescriptor", "NSAppleEventManager", "NSURL", "NSOperation"] }
 block2 = "0.6"
+
+# The .exe's icon (Explorer, Start menu, taskbar).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 iced_test = "0.14"

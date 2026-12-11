@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 (2026-12-11)
+
+### New
+
+- **Windows installer** (`torust-setup-0.2.1-x64.exe`): installs the desktop app and `torust.exe` together, with a Start menu entry, `torust` on PATH, and magnet / `.torrent` handling (each a checkbox; magnet: is handed back on uninstall only if torust still owns it). Installs for the current user without an admin prompt; admins can choose all users. Uninstall from Settings → Apps. The portable zips are still there.
+- The desktop app has its icon in the title bar and taskbar (Windows, Linux) and on `torust-gui.exe` itself.
+
+Android is unchanged from 0.2.0 (the 0.2.0 APKs are attached again).
+
 ## 0.2.0 (2026-12-11)
 
 ### New

@@ -67,3 +67,10 @@ jobs:
 
       - name: Build CLI + desktop app
         run: cargo build --locked -p torust -p torust-gui
+
+      - name: Installer builds, installs and uninstalls
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          packaging\windows\make-setup.ps1 -Exes target\debug -Version 0.0.0 -Out dist
+          packaging\windows\test-setup.ps1 -Setup (Get-ChildItem dist -Filter 'torust-setup-*.exe').FullName
