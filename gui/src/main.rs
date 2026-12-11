@@ -54,7 +54,7 @@ impl App {
         let writable = engine::run(state::Effect::CheckWritable(prefs.download_dir.clone()), None, None, &prefs, &EngineState::Starting);
         let state = State::new(prefs, sources, EngineState::Starting);
         let app = Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None };
-        (app, Task::batch([start, engine::start_http(), disk, writable]))
+        (app, Task::batch([start, engine::saved_lists(), engine::start_http(), disk, writable]))
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {

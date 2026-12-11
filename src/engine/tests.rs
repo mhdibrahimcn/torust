@@ -690,3 +690,44 @@ fn default_trackers_are_opt_out_and_follow_user_ones() {
     assert!(DEFAULT_TRACKERS.iter().all(|t| all.iter().any(|x| x == t)));
     assert!(DEFAULT_TRACKERS.iter().all(|t| url::Url::parse(t).is_ok()));
 }
+
+#[test]
+fn saved_lists_read_what_restore_would() {
+    let root = tmp("saved");
+    let dirs = StateDirs::under(&root);
+    assert_eq!(saved_lists(&dirs), (vec![], vec![], vec![]));
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let mut old = bare_item(&a, DownloadStatus::Downloading, 1);
+    old.speed = 99;
+    let new = bare_item(&b, DownloadStatus::Paused, 2);
+    let done = bare_item(&"c".repeat(40), DownloadStatus::Completed, 3);
+    persist::save_queue(&dirs.queue_file, &[old, new, done]).unwrap();
+    let h = HistoryItem {
+        id: "f".repeat(40),
+        name: "F".into(),
+        source: None,
+        magnet: String::new(),
+        dir: "/tmp".into(),
+        size_bytes: 1,
+        files: None,
+        completed_at: 1,
+        seed_time_ms: None,
+        private: None,
+    };
+    persist::save_history(&dirs.history_file, std::slice::from_ref(&h)).unwrap();
+    persist::save_seeds(
+        &dirs.seeds_file,
+        &[
+            persist::SeedRecord { id: h.id.clone(), status: persist::PersistedSeedStatus::Seeding },
+            persist::SeedRecord { id: "9".repeat(40), status: persist::PersistedSeedStatus::Seeding },
+        ],
+    )
+    .unwrap();
+    let (items, seeds, history) = saved_lists(&dirs);
+    assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [b.as_str(), a.as_str()], "newest first, completed dropped");
+    assert_eq!(items[1].speed, 0);
+    assert_eq!(seeds.len(), 1, "seed without history skipped");
+    assert_eq!((seeds[0].id.as_str(), seeds[0].status), (h.id.as_str(), SeedStatus::Seeding));
+    assert_eq!(history, vec![h]);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1454,6 +1454,25 @@ impl Inner {
     }
 }
 
+/// The queue, seeds and history as last saved under `dirs`, read without a
+/// session (newest first, live stats zeroed). Lets a UI show the lists while
+/// `Queue::start` is still restoring; the queue's own lists replace them.
+pub fn saved_lists(dirs: &StateDirs) -> (Vec<QueueItem>, Vec<SeedItem>, Vec<HistoryItem>) {
+    let history = persist::load_history(&dirs.history_file);
+    let mut items = reconcile::reconcile_queue(persist::load_queue(&dirs.queue_file));
+    items.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.id.cmp(&b.id)));
+    let mut seeds: Vec<SeedItem> = Vec::new();
+    for rec in persist::load_seeds(&dirs.seeds_file) {
+        let Some(h) = history.iter().find(|h| h.id == rec.id) else { continue };
+        if seeds.iter().any(|s| s.id == h.id) {
+            continue;
+        }
+        let st = if rec.status == persist::PersistedSeedStatus::Seeding { SeedStatus::Seeding } else { SeedStatus::Paused };
+        seeds.push(State::seed_from_history(h, st));
+    }
+    (items, seeds, history)
+}
+
 impl Queue {
     pub async fn start(opts: QueueOptions) -> anyhow::Result<Self> {
         Self::start_with(opts, StartConfig::default()).await

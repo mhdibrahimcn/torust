@@ -78,6 +78,23 @@ pub fn start(prefs: &Prefs) -> Task<Message> {
     })
 }
 
+/// The lists as last saved, shown while `start` restores the session.
+pub fn saved_lists() -> Task<Message> {
+    Task::future(async {
+        let r = tokio::task::spawn_blocking(|| torust::engine::saved_lists(&torust::engine::StateDirs::from_config())).await;
+        match r {
+            Ok((items, seeds, history)) => Message::SavedLists(Box::new(Snapshot {
+                items,
+                seeds,
+                history,
+                net: Default::default(),
+                at: Instant::now(),
+            })),
+            Err(_) => Message::Noop,
+        }
+    })
+}
+
 /// The direct-download queue (one per process).
 #[derive(Clone)]
 pub struct HttpHandle(pub Arc<HttpManager>);

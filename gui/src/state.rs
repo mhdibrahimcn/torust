@@ -506,6 +506,8 @@ pub enum Message {
     EngineDone(String, Instant),
     CloseRequested,
     Snapshot(Box<Snapshot>),
+    /// The lists as last saved, read while the engine starts.
+    SavedLists(Box<Snapshot>),
     Notice(Notice),
     // downloads
     Filter(DlFilter),
@@ -676,6 +678,25 @@ pub enum Effect {
     Raise,
 }
 
+impl Effect {
+    /// Runs on the torrent queue (so it waits while the engine starts).
+    pub fn needs_engine(&self) -> bool {
+        matches!(
+            self,
+            Effect::Pause(_)
+                | Effect::Resume(_)
+                | Effect::Retry(_)
+                | Effect::Remove { .. }
+                | Effect::ToggleSeed(_)
+                | Effect::StartSeed(_)
+                | Effect::RemoveHistory(_)
+                | Effect::ClearHistory
+                | Effect::AddPicked { .. }
+                | Effect::AddDirect { .. }
+        )
+    }
+}
+
 pub struct State {
     pub view: View,
     pub engine: EngineState,
@@ -751,6 +772,8 @@ pub struct State {
     /// "Choose files" for the torrent being added.
     pub picker: Option<Picker>,
     pub picker_gen: u64,
+    /// Engine work asked for while the engine starts, run on EngineReady.
+    pub deferred: Vec<Effect>,
 }
 
 impl State {
@@ -808,6 +831,7 @@ impl State {
             link_times: VecDeque::new(),
             picker: None,
             picker_gen: 0,
+            deferred: vec![],
         }
     }
 
@@ -967,6 +991,7 @@ impl State {
     pub fn engine_ready(&mut self) -> Vec<Effect> {
         self.engine = EngineState::Ready;
         let mut out = vec![Effect::CheckDisk(self.prefs.download_dir.clone())];
+        out.append(&mut self.deferred);
         self.sync_engine(&mut out);
         // A picker opened while the engine started gets its file list now.
         if let Some(p) = self.picker.as_mut().filter(|p| p.loading() && !p.sent) {
@@ -1343,6 +1368,17 @@ impl State {
     }
 
     pub fn update(&mut self, msg: Message) -> Vec<Effect> {
+        let mut out = self.update_msg(msg);
+        // Adds and list actions wait for the engine instead of failing.
+        if self.engine == EngineState::Starting && out.iter().any(Effect::needs_engine) {
+            let (wait, now): (Vec<Effect>, Vec<Effect>) = out.into_iter().partition(Effect::needs_engine);
+            self.deferred.extend(wait);
+            out = now;
+        }
+        out
+    }
+
+    fn update_msg(&mut self, msg: Message) -> Vec<Effect> {
         let mut out = Vec::new();
         match msg {
             Message::Nav(v) => {
@@ -1372,12 +1408,20 @@ impl State {
             Message::CloseRequested => {}
             Message::EngineFailed(e) => {
                 self.engine = EngineState::Failed(e.clone());
+                // Each says why it could not run.
+                out.append(&mut self.deferred);
                 if let Some(p) = self.picker.as_mut().filter(|p| p.loading()) {
                     p.stage = PickStage::Failed(crate::engine::not_ready_text(false, Some(&e)));
                 }
                 out.push(self.toast(format!("Engine failed to start: {e}"), true));
             }
             Message::Snapshot(s) => self.apply_snapshot(*s),
+            // Only until the engine's own lists arrive.
+            Message::SavedLists(s) => {
+                if self.engine == EngineState::Starting && self.items.is_empty() && self.seeds.is_empty() && self.history.is_empty() {
+                    self.apply_snapshot(Snapshot { net: self.net.clone(), ..*s });
+                }
+            }
             Message::Notice(Notice::Completed { name }) => out.push(self.toast(format!("Finished: {name}"), false)),
             Message::Notice(Notice::Failed { name, error }) => out.push(self.toast(format!("{name}: {error}"), true)),
 
@@ -2343,6 +2387,39 @@ mod tests {
         // already applied: saving again unchanged emits nothing for the engine
         let fx = s.update(Message::SaveSettings);
         assert!(!fx.iter().any(|e| matches!(e, Effect::ApplyNetwork(_) | Effect::SetTrackers(_))));
+    }
+
+    #[test]
+    fn adds_and_actions_wait_for_the_engine_instead_of_failing() {
+        let mut s = st();
+        s.engine = EngineState::Starting;
+        let saved = Snapshot { items: vec![item("a", DownloadStatus::Paused, 0.5, 0)], seeds: vec![], history: vec![], net: NetworkStatus::default(), at: Instant::now() };
+        s.update(Message::SavedLists(Box::new(saved.clone())));
+        assert_eq!(s.items.len(), 1, "saved lists show while the engine starts");
+        assert!(s.net.online, "the provisional lists keep the network state");
+        let fx = s.update(Message::Resume("a".into()));
+        assert!(!fx.iter().any(Effect::needs_engine));
+        s.update(Message::SubmitSearch);
+        s.update(Message::Search(1, SearchUpdate::Results(vec![res("b", "nyaa", 5, 300)])));
+        s.update(Message::ToggleMark("b".into()));
+        let fx = s.update(Message::DownloadMarked);
+        assert!(!fx.iter().any(Effect::needs_engine));
+        assert_eq!(s.deferred.len(), 2);
+        let fx = s.engine_ready();
+        assert!(fx.contains(&Effect::Resume("a".into())));
+        assert!(fx.iter().any(|e| matches!(e, Effect::AddDirect { .. })));
+        assert!(s.deferred.is_empty());
+        // ready: nothing is held back, and saved lists no longer apply
+        assert!(s.update(Message::Pause("a".into())).contains(&Effect::Pause("a".into())));
+        s.update(snap(vec![], Instant::now()));
+        s.update(Message::SavedLists(Box::new(saved)));
+        assert!(s.items.is_empty());
+        // failed engine: held work comes out (each run says why it failed)
+        let mut s = st();
+        s.engine = EngineState::Starting;
+        s.update(Message::Retry("x".into()));
+        let fx = s.update(Message::EngineFailed("boom".into()));
+        assert!(fx.contains(&Effect::Retry("x".into())));
     }
 
     #[test]
