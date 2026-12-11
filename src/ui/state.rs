@@ -467,17 +467,26 @@ impl App {
         self.notice = Some(s.into());
         self.notice_at = Some(Instant::now());
     }
-    /// Advance animation; expire the notice (never on the splash).
-    pub fn on_tick(&mut self) {
+    /// Advance animation; expire the notice (never on the splash). True
+    /// when the notice went away (the screen changed).
+    pub fn on_tick(&mut self) -> bool {
         self.tick = self.tick.wrapping_add(1);
         if self.view == View::Browser {
             if let Some(at) = self.notice_at {
                 if at.elapsed() >= Duration::from_millis(NOTICE_MS) {
                     self.notice = None;
                     self.notice_at = None;
+                    return true;
                 }
             }
         }
+        false
+    }
+
+    /// Something on screen moves with the tick: a downloading bar's sheen
+    /// or a search spinner. Otherwise the tick need not redraw.
+    pub fn animating(&self) -> bool {
+        self.items.iter().any(|i| i.status == DownloadStatus::Downloading) || self.search.per_source.values().any(|x| x.loading)
     }
 
     // ---- search / results -------------------------------------------------

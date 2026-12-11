@@ -39,7 +39,11 @@ pub struct LaunchArgs {
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 const SNAPSHOT_MIN: Duration = Duration::from_millis(200);
-const SNAPSHOT_MAX: Duration = Duration::from_millis(1000);
+/// Re-read the queue this often even when it sent no event (safety net; the
+/// engine sends one every second while anything is active).
+const SNAPSHOT_MAX: Duration = Duration::from_secs(10);
+/// Idle screens still redraw this often (relative times, clocks).
+const REDRAW_IDLE: Duration = Duration::from_secs(1);
 
 /// Text from the command line / a handoff -> what to send.
 fn handoff_for(input: &str) -> Handoff {
@@ -132,6 +136,7 @@ async fn event_loop(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty_q = false;
     let mut last_snap = Instant::now();
+    let mut last_draw = Instant::now();
     let mut title_active = usize::MAX;
     if let Ok(sz) = term.size() {
         app.cols = sz.width;
@@ -171,20 +176,22 @@ async fn event_loop(
                 }
             }
             _ = tick.tick() => {
-                app.on_tick();
+                redraw = app.on_tick();
                 let since = last_snap.elapsed();
                 if (dirty_q && since >= SNAPSHOT_MIN) || since >= SNAPSHOT_MAX {
                     app.on_msg(Msg::Snapshot { items: rt.queue.items(), seeds: rt.queue.seeds(), history: rt.queue.history() });
                     last_snap = Instant::now();
                     dirty_q = false;
+                    redraw = true;
                 }
-                redraw = true;
+                redraw |= app.animating() || last_draw.elapsed() >= REDRAW_IDLE;
             }
         }
         if app.quit {
             break;
         }
         if redraw {
+            last_draw = Instant::now();
             term.draw(|f| {
                 render::draw(app, f);
                 theme::fit_colors(f.buffer_mut());
