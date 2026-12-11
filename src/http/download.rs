@@ -620,6 +620,11 @@ async fn probe(
         match r {
             Ok(mut p) => {
                 p.ttfb_ms = t0.elapsed().as_millis() as u64;
+                if p.ranged_total.is_none() {
+                    // No ranges: each wave request is streaming the whole
+                    // file too. Close them now, not after the .part is set up.
+                    wave.clear();
+                }
                 return Ok(p);
             }
             Err(e) if e.retryable() && attempt < SEGMENT_ATTEMPTS.min(opts.max_retries.max(1)) => {
@@ -898,6 +903,14 @@ struct Ctx {
     /// `origin` when a signed redirect target expires.
     url: Mutex<url::Url>,
     file: Arc<std::fs::File>,
+    /// Held around each write to `file`. Many workers writing one file at
+    /// once all queue on its inode lock in the kernel, which spins: 4.4 s
+    /// of system time per GiB on 12 threads against 0.9 s on one (S1).
+    /// Waiting here parks the thread instead.
+    write_lock: Mutex<()>,
+    /// When the transfer started, and the bytes done then (a resume).
+    t0: Instant,
+    bytes0: u64,
     total: u64,
     validator: Option<Validator>,
     progress: Arc<Progress>,
@@ -1013,7 +1026,10 @@ fn write_chunk(ctx: &Ctx, seg: &Seg, chunk: &[u8]) -> Result<bool, DlError> {
                 return Ok(true);
             }
             let n = (chunk.len() - off).min(MAX_WRITE).min((end - pos) as usize);
-            write_at(&ctx.file, &chunk[off..off + n], pos)?;
+            {
+                let _w = ctx.write_lock.lock();
+                write_at(&ctx.file, &chunk[off..off + n], pos)?;
+            }
             seg.pos.store(pos + n as u64, SeqCst);
             ctx.progress.add(n as u64);
             if ctx.paths.len() > 1 {
@@ -1168,19 +1184,28 @@ struct SidecarWriter {
 }
 
 impl SidecarWriter {
-    async fn flush(&self, file: &Arc<std::fs::File>, segs: Vec<SegState>) -> Result<(), DlError> {
+    /// `durable`: fdatasync the data first, so the sidecar never claims
+    /// bytes the disk lacks even after a power cut. Only the last write of
+    /// a stopped download asks for it: a periodic fdatasync pushes the
+    /// whole file to the disk inside the transfer (seconds per GiB on a
+    /// busy disk, measured in the S1/S3 benchmarks), while after a process
+    /// crash the page cache still holds every byte the sidecar claims.
+    fn job(&self, file: &Arc<std::fs::File>, segs: Vec<SegState>, durable: bool) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
         let mut s = self.base.clone();
         s.segments = segs;
         s.segments.sort_by_key(|x| x.start);
         let path = self.path.clone();
         let file = file.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            // Data first, so the sidecar never claims bytes the disk lacks.
-            file.sync_data()?;
+        move || {
+            if durable {
+                file.sync_data()?;
+            }
             write_sidecar(&path, &s)
-        })
-        .await
-        .map_err(|e| DlError::Io(e.to_string()))??;
+        }
+    }
+
+    async fn flush(&self, file: &Arc<std::fs::File>, segs: Vec<SegState>, durable: bool) -> Result<(), DlError> {
+        tokio::task::spawn_blocking(self.job(file, segs, durable)).await.map_err(|e| DlError::Io(e.to_string()))??;
         Ok(())
     }
 }
@@ -1248,20 +1273,33 @@ fn fill_slot(
             (segs[*j].pos.load(SeqCst), segs[*j].end.load(SeqCst), v)
         })
         .collect();
+    // A new connection moves nothing for about its time to first byte,
+    // then ramps up for a few more round trips. Every connection so far,
+    // finished ones included.
+    let ttfbs: Vec<f64> = segs
+        .iter()
+        .map(|s| s.ttfb_ms.load(SeqCst))
+        .filter(|t| *t != TTFB_UNKNOWN)
+        .map(|t| t as f64 / 1000.0)
+        .collect();
+    let dead = STEAL_DEAD_TTFB * median(ttfbs);
     let pick = if fresh > 0.0 {
-        // A new connection moves nothing for about its time to
-        // first byte, then ramps up for a few more round trips.
-        // Every connection so far, finished ones included.
-        let ttfbs: Vec<f64> = segs
-            .iter()
-            .map(|s| s.ttfb_ms.load(SeqCst))
-            .filter(|t| *t != TTFB_UNKNOWN)
-            .map(|t| t as f64 / 1000.0)
-            .collect();
-        pick_steal_timed(&views, fresh, STEAL_DEAD_TTFB * median(ttfbs))
+        pick_steal_timed(&views, fresh, dead)
     } else {
-        // No speed yet (a fast start): plain halving.
-        pick_steal(&views.iter().map(|(p, e, _)| (*p, *e)).collect::<Vec<_>>())
+        // No per-connection speed yet (the first samples only set a
+        // baseline, so a transfer under about a second has none). Assume
+        // the bytes moved so far were shared evenly: plain halving here
+        // split a 1 GiB local download into ~35 tail requests down to
+        // 280 KB, dropping ~65 MB mid-body (S1).
+        let moved = ctx.progress.downloaded().saturating_sub(ctx.bytes0) as f64;
+        let secs = ctx.t0.elapsed().as_secs_f64();
+        let per = if secs > 0.0 { moved / secs / (idx.len().max(1) as f64) } else { 0.0 };
+        if per >= 1.0 {
+            let even: Vec<(u64, u64, f64)> = views.iter().map(|(p, e, _)| (*p, *e, per)).collect();
+            pick_steal_timed(&even, per, dead)
+        } else {
+            pick_steal(&views.iter().map(|(p, e, _)| (*p, *e)).collect::<Vec<_>>())
+        }
     };
     if let Some((k, mid)) = pick {
         let victim = &segs[idx[k]];
@@ -1341,6 +1379,7 @@ async fn run_segmented(
     let mut lag_tries = 0u32;
     let mut hold_until: Option<Instant> = None;
     let mut refused = false;
+    let mut saving: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
     loop {
         tokio::select! {
             // With every worker gone but a retry pending, wait for the retry.
@@ -1470,24 +1509,40 @@ async fn run_segmented(
                     }
                 }
             }
+            // Off the loop: a slow disk must not keep free slots empty.
+            // One at a time (they share the .tmp name); a tick that finds
+            // the last one still running skips.
             _ = tick.tick() => {
+                if let Some(h) = &saving {
+                    if !h.is_finished() {
+                        continue;
+                    }
+                }
+                if let Some(h) = saving.take() {
+                    h.await.map_err(|e| DlError::Io(e.to_string()))??;
+                }
                 let st: Vec<SegState> = segs.iter().map(|s| s.state()).collect();
-                sidecar.flush(&ctx.file, st).await?;
+                saving = Some(tokio::task::spawn_blocking(sidecar.job(&ctx.file, st, false)));
             }
         }
+    }
+    // Finish the periodic write before the last one (or the caller's
+    // removal of the sidecar) so it can't land after them.
+    if let Some(h) = saving.take() {
+        h.await.map_err(|e| DlError::Io(e.to_string()))??;
     }
     let st: Vec<SegState> = segs.iter().map(|s| s.state()).collect();
     let all_done = st.iter().all(|s| s.pos >= s.end);
     if let Some(e) = fatal {
-        sidecar.flush(&ctx.file, st).await?;
+        sidecar.flush(&ctx.file, st, true).await?;
         return Err(e);
     }
     if cancel.is_cancelled() && !all_done {
-        sidecar.flush(&ctx.file, st).await?;
+        sidecar.flush(&ctx.file, st, true).await?;
         return Err(DlError::Cancelled);
     }
     if !all_done {
-        sidecar.flush(&ctx.file, st).await?;
+        sidecar.flush(&ctx.file, st, true).await?;
         return Err(DlError::Fatal("download stopped with segments unfinished".into()));
     }
     Ok(())
@@ -1524,7 +1579,7 @@ async fn run_single(
                     r
                 }
             };
-            file.set_len(0)?;
+            empty(file)?;
             progress.set_downloaded(0);
             let mut pos = 0u64;
             loop {
@@ -1585,9 +1640,21 @@ fn open_part(path: &Path, truncate: bool) -> Result<std::fs::File, DlError> {
         }
     }
     if truncate {
-        f.set_len(0)?;
+        empty(&f)?;
     }
     Ok(f)
+}
+
+/// Truncate to 0, but only a file that has bytes. On ext4 any truncate to
+/// 0 (an already empty file included) marks the file for the
+/// "replace via truncate" heuristic, which makes the last close() write
+/// all its data out: 2 s for 1 GiB on the benchmark box (S2), on the
+/// exit path.
+fn empty(f: &std::fs::File) -> std::io::Result<()> {
+    if f.metadata()?.len() > 0 {
+        f.set_len(0)?;
+    }
+    Ok(())
 }
 
 /// Run blocking file work off the async workers (fsync of GBs to a slow
@@ -1855,6 +1922,9 @@ async fn attempt(
             origin: origin.clone(),
             url: Mutex::new(probe.final_url.clone()),
             file: file.clone(),
+            write_lock: Mutex::new(()),
+            t0: Instant::now(),
+            bytes0: progress.downloaded(),
             total,
             validator,
             progress: progress.clone(),
@@ -1865,7 +1935,7 @@ async fn attempt(
             paths,
         });
         // Write the sidecar up front so even an instant crash can resume.
-        writer.flush(&file, segs.iter().map(|s| s.state()).collect()).await?;
+        writer.flush(&file, segs.iter().map(|s| s.state()).collect(), false).await?;
         if ctx.paths.len() > 1 {
             *progress.paths.lock() = ctx.paths.iter().map(|p| (p.name.clone(), 0)).collect();
             tracing::info!(target: "torust::http", "bonding {} interfaces: {}", ctx.paths.len(), ctx.paths.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
@@ -1873,17 +1943,18 @@ async fn attempt(
         for (i, sg) in segs.iter().enumerate() {
             sg.path.store(i % ctx.paths.len(), SeqCst);
         }
+        // No fsync at the end: like curl, wget, aria2 and axel, a finished
+        // file is left to the kernel's writeback. Waiting for 1 GiB to reach
+        // a busy disk cost 1-3 s of every run (S1, S3, S6 benchmarks).
         run_segmented(ctx, segs, firsts, queued, cap, &writer, cancel).await?;
-        blocking(move || Ok(file.sync_all()?)).await?;
+        drop(file);
     } else {
         drop(wave);
         let p = part.clone();
         let file = Arc::new(blocking(move || open_part(&p, true)).await?);
         // Not resumable, but marks the .part as ours.
-        writer.flush(&file, vec![]).await?;
+        writer.flush(&file, vec![], false).await?;
         run_single(req, origin, probe.resp, &file, total, progress, opts, cancel).await?;
-        let f = file.clone();
-        blocking(move || Ok(f.sync_all()?)).await?;
         if total.is_none() {
             progress.total.store(progress.downloaded(), SeqCst);
         }
