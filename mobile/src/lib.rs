@@ -93,7 +93,6 @@ impl Shared {
             seed_time_ms: settings::seed_time_ms(s),
             delete_files_on_reap: false,
             restore: true,
-            trackers: s.trackers.clone(),
         }
     }
 
