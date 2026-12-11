@@ -140,7 +140,8 @@ pub fn registry_by_group() -> Vec<(SourceGroup, Vec<Arc<dyn Source>>)> {
         .collect()
 }
 
-fn select_sources(group: Option<SourceGroup>) -> Vec<Arc<dyn Source>> {
+/// Every source, or those in `group`.
+pub fn select_sources(group: Option<SourceGroup>) -> Vec<Arc<dyn Source>> {
     match group {
         None => registry(),
         Some(g) => registry_by_group().into_iter().find(|(x, _)| *x == g).map(|(_, v)| v).unwrap_or_default(),
@@ -308,6 +309,32 @@ pub fn search_all(
         }
     });
     rx
+}
+
+/// Search `sources` at once and wait for all: the merged, deduplicated
+/// results in the default order (a link-only row's key cleared: use its
+/// `link`), and each source's report. For callers that want one answer
+/// (`torust mcp`), not a stream.
+pub async fn search_merged(sources: Vec<Arc<dyn Source>>, query: String, timeout: Duration) -> (Vec<TorrentResult>, Vec<SourceReport>) {
+    let attempts = futures::future::join_all(sources.into_iter().map(|s| {
+        let q = query.clone();
+        tokio::spawn(attempt(s, q, timeout))
+    }))
+    .await;
+    let mut reports = Vec::new();
+    let mut collected = Vec::new();
+    for a in attempts.into_iter().flatten() {
+        reports.push(a.report());
+        collected.extend(a.results);
+    }
+    let mut results = dedupe_results(collected);
+    default_order(&mut results);
+    for r in &mut results {
+        if r.info_hash.starts_with(LINK_KEY) {
+            r.info_hash.clear();
+        }
+    }
+    (results, reports)
 }
 
 // ---- `torust search` (cli/search.ts) ----------------------------------------

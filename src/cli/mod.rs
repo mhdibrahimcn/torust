@@ -60,6 +60,10 @@ pub async fn main() -> anyhow::Result<()> {
             // stdout is the browser's channel: nothing else may print there.
             std::process::exit(crate::http::native::run_host());
         }
+        CliCommand::Mcp => {
+            // stdout carries MCP messages only.
+            std::process::exit(crate::mcp::serve_stdio().await);
+        }
         CliCommand::Invalid(arg) => {
             eprintln!("error: unknown argument '{arg}'\n");
             eprintln!("{}", help::HELP_TEXT);
@@ -181,7 +185,7 @@ pub async fn main() -> anyhow::Result<()> {
         }
         CliCommand::Browser(c) => exit(get::run_browser(c)),
         CliCommand::Run(c) => exit(run_tui(c, network, transfer).await),
-        CliCommand::Help(_) | CliCommand::Version | CliCommand::Invalid(_) | CliCommand::NativeHost => unreachable!(),
+        CliCommand::Help(_) | CliCommand::Version | CliCommand::Invalid(_) | CliCommand::NativeHost | CliCommand::Mcp => unreachable!(),
     }
 }
 

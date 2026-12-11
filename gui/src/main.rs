@@ -47,11 +47,31 @@ struct App {
     /// Download progress on the Dock icon / taskbar button / launcher
     /// (main thread only).
     progress: Option<ProgressIcon>,
+    /// The local API for AI agents, while "Allow AI agents" is on.
+    agent_api: Option<torust::daemon::agent::AgentApi>,
+    agent_starting: bool,
+    /// It failed to start: not tried again until the switch goes off and on.
+    agent_failed: bool,
 }
 
 impl App {
     fn new(state: State) -> Self {
-        Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None, tray: None, tray_failed: false, awake: None, progress: None }
+        Self {
+            state,
+            queue: None,
+            http: None,
+            http_handle: None,
+            handle: None,
+            search: None,
+            preview: None,
+            tray: None,
+            tray_failed: false,
+            awake: None,
+            progress: None,
+            agent_api: None,
+            agent_starting: false,
+            agent_failed: false,
+        }
     }
 
     /// `hidden`: a login start opens to the tray without a window.
@@ -103,12 +123,62 @@ impl App {
             Message::CloseRequested => return self.close(None),
             Message::Tray(TrayAction::Show) => return self.run(state::Effect::Raise),
             Message::Tray(TrayAction::Quit) => return self.close(None),
+            Message::AgentApi(r) => {
+                self.agent_starting = false;
+                match r {
+                    // turned off while it started
+                    Ok(api) if !self.state.prefs.agents.enabled => api.stop(),
+                    Ok(api) => self.agent_api = Some(api.clone()),
+                    Err(e) => {
+                        eprintln!("torust: AI agents' local API did not start: {e}");
+                        self.agent_failed = true;
+                    }
+                }
+            }
+            Message::AgentTick => {
+                self.state.agents_connected = self.agent_api.as_ref().map_or(0, |a| a.clients(Duration::from_secs(60)));
+                return Task::none();
+            }
             _ => {}
         }
         let effects = self.state.update(msg);
         let task = Task::batch(effects.into_iter().map(|e| self.run(e)));
         let shell = self.sync_shell();
-        Task::batch([task, shell])
+        let agents = self.sync_agents();
+        Task::batch([task, shell, agents])
+    }
+
+    /// The local API for AI agents follows "Allow AI agents" and the prefs
+    /// it reads (switches, download folder). Cheap when nothing changed.
+    fn sync_agents(&mut self) -> Task<Message> {
+        if self.state.engine == EngineState::Demo {
+            return Task::none();
+        }
+        let p = self.state.prefs.agents;
+        if !p.enabled {
+            if let Some(a) = self.agent_api.take() {
+                a.stop();
+            }
+            self.agent_failed = false;
+            self.state.agent_status = state::AgentStatus::Off;
+            self.state.agents_connected = 0;
+            return Task::none();
+        }
+        if let Some(a) = &self.agent_api {
+            a.sync(p, &self.state.prefs.download_dir);
+            return Task::none();
+        }
+        if self.agent_failed || self.agent_starting {
+            return Task::none();
+        }
+        // It serves the engine and the direct downloads: wait for both.
+        let (Some(q), Some(h)) = (self.queue.clone(), self.http.clone()) else {
+            self.state.agent_status = state::AgentStatus::Starting;
+            return Task::none();
+        };
+        self.agent_starting = true;
+        self.state.agent_status = state::AgentStatus::Starting;
+        engine::start_agent_api(q, h, &self.state.prefs)
     }
 
     /// Tray icon, keep-awake lock, progress on the app icon: follow the
@@ -170,6 +240,10 @@ impl App {
         }
         self.handle = None;
         self.http_handle = None;
+        // agents can't reach a closing app (and the discovery file goes)
+        if let Some(a) = self.agent_api.take() {
+            a.stop();
+        }
         let (q, h) = (self.queue.take(), self.http.take());
         Task::future(async move {
             // Flush queue state; never hang the close on a stuck session.
@@ -260,6 +334,11 @@ impl App {
         if self.state.engine != EngineState::Demo {
             subs.push(engine::links_subscription());
             subs.push(engine::tray_subscription());
+            subs.push(engine::agent_subscription());
+        }
+        if self.agent_api.is_some() && self.state.view == state::View::Integration {
+            // the "N agents connected" line
+            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Message::AgentTick));
         }
         if self.state.finish.is_some() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(Message::FinishTick));
@@ -309,6 +388,11 @@ fn absolute(arg: String) -> String {
 
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // AI agents start `torust-gui mcp` (the macOS app ships no torust CLI):
+    // the MCP server on stdio, no window. It controls the running app.
+    if args.first().map(String::as_str) == Some("mcp") {
+        std::process::exit(torust::mcp::run_stdio_blocking());
+    }
     // Browsers start the extension's native host through the launcher that
     // Install (Integration panel) writes (`torust-gui native-host ...`), or on
     // Windows this exe directly with the browser's own arguments.
@@ -317,7 +401,7 @@ fn main() -> iced::Result {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "torust-gui [--demo] [--minimized] [magnet:… | file.torrent | https://… | torust://add?url=…]\n\n  --demo        show fake data (no network, no downloads)\n  --minimized   start in the tray / menu bar without a window (open at login uses it)\n  links         open in the running app (or this one), each after an Add download? check"
+            "torust-gui [--demo] [--minimized] [magnet:… | file.torrent | https://… | torust://add?url=…]\n       torust-gui mcp\n\n  --demo        show fake data (no network, no downloads)\n  --minimized   start in the tray / menu bar without a window (open at login uses it)\n  links         open in the running app (or this one), each after an Add download? check\n  mcp           MCP server on stdio for AI agents (Claude, Cursor, Codex): it controls\n                the running app (Integration → AI agents has the setup)"
         );
         return Ok(());
     }

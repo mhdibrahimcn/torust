@@ -100,6 +100,7 @@ torust watch <dir>     download anything dropped into a folder
 torust serve           HTTP API to add and control torrents (:9161)
 torust files           serve finished downloads over HTTP (:9160)
 torust attach          keep the TUI alive in tmux across ssh sessions
+torust mcp             MCP server for AI agents (see AI agents below)
 ```
 
 Add `--daemon` to keep `seed`, `watch`, `serve` or `files` running after you log out. `--interface <name>` binds every connection to one interface, such as a VPN. `torust --help` lists everything.
@@ -154,6 +155,41 @@ torust browser uninstall
 `install` registers torust as the browser's native messaging host (`dev.mhdibrahimcn.torust`). The torust extension then hands each download to `torust native-host`, which puts it in torust's inbox. The running app downloads it with the referrer and cookies of the site the link came from. Cookies are sent only to that exact host, the referrer only within the same site (full Public Suffix List), and nothing goes from https to http. When torust is not running and can't be started, the extension is told so and the browser keeps the download. Files fetched this way are marked as downloaded from the internet (quarantine on macOS, Mark-of-the-Web on Windows).
 
 When no app is running, the host starts `torust-gui` if it is installed. Otherwise the link waits in the inbox. On Windows, `install` prints the `reg add` lines to run.
+
+## AI agents (MCP)
+
+AI apps that speak MCP (Claude Desktop, Claude Code, Cursor, Codex and others) can search, add, watch and control torust's downloads. Downloads run in the torust app (or a `torust serve` daemon), so they keep going after the agent's chat ends.
+
+The desktop app's Integration page has the exact command for your install, with Copy buttons. With the `torust` CLI on your PATH:
+
+```
+claude mcp add torust -- torust mcp
+codex mcp add torust -- torust mcp
+```
+
+Claude Desktop and Cursor take a JSON entry in their MCP settings file:
+
+```json
+{ "mcpServers": { "torust": { "command": "torust", "args": ["mcp"] } } }
+```
+
+The macOS app has no `torust` CLI: use `/Applications/torust.app/Contents/MacOS/torust-gui` with `mcp`. It runs the same server without opening a window.
+
+Tools:
+
+| Tool | What it does |
+| --- | --- |
+| `search_torrents` | `query`, `source?` (movies, tv, anime, games or a source id), `limit?`: name, size, seeders, leechers, source, magnet |
+| `add_download` | `link` (magnet, info hash, `.torrent` URL or any http(s) link), `folder?` |
+| `list_downloads` | `status?` (all, active, queued, paused, failed, seeding, finished): id, name, status, percent, speeds, ETA, peers, size. Direct downloads included |
+| `download_details` | `id`: also each file's progress, trackers and the torrent's own limits |
+| `pause`, `resume` | `id` |
+| `remove` | `id`, `delete_files?` (default false: files stay) |
+| `set_speed_limit` | `id?` (none = the global torrent limits), `down?`, `up?` ("2MB", "500KB", bytes per second, "off") |
+
+Search runs inside `torust mcp`. Everything else goes to the running app over a local API on 127.0.0.1 (a random port and token, written to `agent-api.json` in torust's data folder, readable only by you). When the app isn't running, `torust mcp` uses a `torust serve` daemon (`TORUST_API_PORT`, `TORUST_API_TOKEN`), or starts the app if it is installed.
+
+In the app, Integration > AI agents has a switch for each kind of request: search, add, see, pause and resume, remove, delete files on remove, speed limits. All are on by default. A request whose switch is off fails with a message the agent passes on. "Allow AI agents" turns the local API off entirely.
 
 ## Known gaps
 

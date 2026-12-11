@@ -643,6 +643,21 @@ pub struct Integration {
     pub extension_id: String,
     /// An app drained the browser inbox in the last 15 s.
     pub inbox_live: bool,
+    /// This app's own executable: what an AI agent's config runs (`<exe> mcp`).
+    pub exe: Option<PathBuf>,
+}
+
+/// The local API AI agents talk to (`torust mcp`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum AgentStatus {
+    /// "Allow AI agents" is off (or demo mode).
+    #[default]
+    Off,
+    /// On, waiting for the engine or the port.
+    Starting,
+    Ready,
+    /// It could not start: why.
+    Failed(String),
 }
 
 /// A link opened from outside, waiting for "Add download?".
@@ -708,6 +723,17 @@ pub enum Message {
     BrowserDone(Result<String, String>),
     RegisterHandlers,
     HandlersDone(Result<String, String>),
+    // AI agents
+    /// The switches as they should be now (saved at once).
+    AgentPerms(torust::config::agents::AgentPermissions),
+    /// The local API started (the app shell keeps the handle), or why not.
+    AgentApi(Result<torust::daemon::agent::AgentApi, String>),
+    /// Something an agent did that the app shows or saves.
+    AgentEvent(torust::daemon::agent::AgentEvent),
+    /// Recount the agents connected (the app shell fills it in).
+    AgentTick,
+    /// Copy a setup command or config block.
+    CopyCommand(String),
     // seeding / history
     ToggleSeed(String),
     StartSeed(String),
@@ -1021,6 +1047,9 @@ pub struct State {
     pub integration: Integration,
     /// An install / remove for the browsers is running.
     pub integration_busy: bool,
+    pub agent_status: AgentStatus,
+    /// `torust mcp` processes that called the local API in the last minute.
+    pub agents_connected: usize,
     /// Links opened from outside, oldest first; the sheet shows the front.
     pub incoming: VecDeque<Incoming>,
     /// When recent outside links arrived (rate limit).
@@ -1121,6 +1150,8 @@ impl State {
             last_http_sample: None,
             integration: Integration::default(),
             integration_busy: false,
+            agent_status: AgentStatus::Off,
+            agents_connected: 0,
             incoming: VecDeque::new(),
             link_times: VecDeque::new(),
             picker: None,
@@ -2541,6 +2572,46 @@ impl State {
                 self.pump_incoming(&mut out);
             }
             Message::IntegrationLoaded(i) => self.integration = i,
+            Message::AgentPerms(p) => {
+                if p == self.prefs.agents {
+                    return out;
+                }
+                let was = self.prefs.agents.enabled;
+                self.prefs.agents = p;
+                out.push(Effect::SavePrefs(self.prefs.clone()));
+                if was != p.enabled {
+                    if !p.enabled {
+                        self.agents_connected = 0;
+                    }
+                    let note = if p.enabled { "AI agents can use torust" } else { "AI agents turned off: the local API is closed" };
+                    out.push(self.toast(note, false));
+                }
+            }
+            Message::AgentApi(Ok(_)) => {
+                if self.prefs.agents.enabled {
+                    self.agent_status = AgentStatus::Ready;
+                }
+            }
+            Message::AgentApi(Err(e)) => self.agent_status = AgentStatus::Failed(e),
+            Message::AgentEvent(ev) => match ev {
+                torust::daemon::agent::AgentEvent::Added(name) => {
+                    out.push(self.toast(format!("An AI agent added {}", torust::util::format::truncate(&name, 60)), false));
+                }
+                torust::daemon::agent::AgentEvent::Limits(l) => {
+                    // already in force: keep the prefs and the form in step
+                    self.prefs.transfer.bandwidth.normal = l;
+                    self.engine_transfer.bandwidth.normal = l;
+                    self.form.down_limit = l.down.map(crate::prefs::format_rate).unwrap_or_default();
+                    self.form.up_limit = l.up.map(crate::prefs::format_rate).unwrap_or_default();
+                    out.push(Effect::SavePrefs(self.prefs.clone()));
+                    out.push(self.toast(format!("An AI agent set the speed limits: {}", torust::daemon::agent::describe_limits(l)), false));
+                }
+            },
+            Message::AgentTick => {}
+            Message::CopyCommand(c) => {
+                out.push(Effect::WriteClipboard(c));
+                out.push(self.toast("Copied", false));
+            }
             Message::InstallBrowser(b) => {
                 self.integration_busy = true;
                 out.push(Effect::InstallBrowsers(b.into_iter().collect()));
@@ -4763,5 +4834,34 @@ mod tests {
         let fx = s.update(Message::AutostartDone(Err("permission denied".into())));
         assert!(!s.prefs.desktop.open_at_login && !s.form.desktop.open_at_login);
         assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(p) if !p.desktop.open_at_login)));
+    }
+
+    #[test]
+    fn agent_switches_save_at_once_and_agent_limits_reach_the_prefs() {
+        use torust::config::agents::AgentPermissions;
+        use torust::daemon::agent::AgentEvent;
+        let mut s = st();
+        let mut p = s.prefs.agents;
+        p.delete_files = false;
+        let fx = s.update(Message::AgentPerms(p));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(x) if !x.agents.delete_files)), "{fx:?}");
+        // nothing changed: nothing saved
+        assert!(s.update(Message::AgentPerms(p)).is_empty());
+        // the master switch says so
+        s.agents_connected = 2;
+        s.update(Message::AgentPerms(AgentPermissions { enabled: false, ..p }));
+        assert_eq!(s.agents_connected, 0);
+        assert!(s.toasts.iter().any(|t| t.text.contains("AI agents turned off")));
+        s.update(Message::AgentApi(Err("address in use".into())));
+        assert_eq!(s.agent_status, AgentStatus::Failed("address in use".into()));
+        // an agent's limits are already in force: prefs, form and engine follow
+        let l = SpeedLimits { down: Some(2 << 20), up: None };
+        let fx = s.update(Message::AgentEvent(AgentEvent::Limits(l)));
+        assert_eq!((s.prefs.transfer.bandwidth.normal, s.engine_transfer.bandwidth.normal), (l, l));
+        assert_eq!((s.form.down_limit.as_str(), s.form.up_limit.as_str()), ("2 MB/s", ""));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(x) if x.transfer.bandwidth.normal == l)));
+        assert!(!s.settings_dirty());
+        s.update(Message::AgentEvent(AgentEvent::Added("Sintel (2010)".into())));
+        assert!(s.toasts.iter().any(|t| t.text == "An AI agent added Sintel (2010)"));
     }
 }

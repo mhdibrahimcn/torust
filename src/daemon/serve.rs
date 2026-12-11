@@ -1,7 +1,9 @@
 //! Headless HTTP add API (ports daemon/serve.ts): POST /add, POST /control,
-//! GET /downloads, GET /health, GET/POST /network.
+//! GET /downloads, GET /health, GET/POST /network, and the AI agents'
+//! `/agent/*` routes (`daemon::agent`), which the desktop app serves too.
 use super::auth::{host_header_ok, is_authorized, is_loopback_host, local_request_ok};
 use super::runtime::*;
+use crate::config::agents::Permission;
 use crate::engine::AddOutcome;
 use crate::util::format::parse_duration;
 use axum::body::Body;
@@ -282,6 +284,25 @@ pub async fn handle_api<B: Backend>(
     if !is_authorized(token, auth) {
         return err(401, "unauthorized");
     }
+    if path.starts_with("/agent/") {
+        return super::agent::route(b, method, path, body).await;
+    }
+    // The desktop app's switches cover these too (a daemon allows them all).
+    let perms = b.permissions();
+    let need: &[Permission] = match (method, path) {
+        ("GET", "/downloads" | "/status" | "/network") => &[Permission::See],
+        ("POST", "/add") => &[Permission::Add],
+        ("POST", "/network") => &[Permission::Limits],
+        ("POST", "/control") => match parse_control(body) {
+            Some(c) if c.action == "delete" || (c.action == "remove" && c.delete_files) => &[Permission::Remove, Permission::DeleteFiles],
+            Some(c) if c.action == "remove" => &[Permission::Remove],
+            _ => &[Permission::PauseResume],
+        },
+        _ => &[],
+    };
+    if let Some(denied) = need.iter().find_map(|p| super::agent::gate(&perms, *p)) {
+        return denied;
+    }
     match (method, path) {
         ("GET", "/downloads" | "/status") => (200, status_payload(b)),
         ("GET", "/network") => (200, json!(b.network_status())),
@@ -313,7 +334,7 @@ pub async fn handle_api<B: Backend>(
             let Some(m) = extract_magnet(body) else {
                 return err(400, "missing magnet, info hash, torrent link or .torrent");
             };
-            let opts = AddOptions { seed_time_ms, expect: extract_claimed_hash(body), allow_torrent_path: false };
+            let opts = AddOptions { seed_time_ms, expect: extract_claimed_hash(body), allow_torrent_path: false, dir: None };
             let r = b.add_input(Input::Text(m), opts).await;
             if r.outcome == AddOutcome::Invalid {
                 return err(400, "invalid magnet, info hash or torrent link");
@@ -355,28 +376,49 @@ fn hdr<'a>(req: &'a Request<Body>, name: header::HeaderName) -> Option<&'a str> 
 }
 
 async fn handle(rt: Arc<Runtime>, token: Option<Arc<str>>, req: Request<Body>) -> Response<Body> {
+    let local_only = token.is_none();
+    respond(&*rt, token.as_deref(), req, local_only, Some("serve")).await
+}
+
+/// One HTTP request through `handle_api`. `local_only`: refuse a non-loopback
+/// Host header or any Origin (DNS rebinding, web pages). `log_mode`: log the
+/// request on stdout under this mode (None = quiet).
+pub async fn respond<B: Backend>(b: &B, token: Option<&str>, req: Request<Body>, local_only: bool, log_mode: Option<&str>) -> Response<Body> {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
-    if token.is_none() && !local_request_ok(hdr(&req, header::HOST), hdr(&req, header::ORIGIN)) {
+    let say = |m: String| {
+        if let Some(mode) = log_mode {
+            log(mode, &m);
+        }
+    };
+    if local_only && !local_request_ok(hdr(&req, header::HOST), hdr(&req, header::ORIGIN)) {
         let why = if host_header_ok(hdr(&req, header::HOST)) { "origin" } else { "host" };
-        log("serve", &format!("{method} {path} -> 403 ({why})"));
+        say(format!("{method} {path} -> 403 ({why})"));
         return json_response(403, &json!({ "error": format!("forbidden {why}") }), false);
     }
     let auth = hdr(&req, header::AUTHORIZATION).map(String::from);
+    if is_authorized(token, auth.as_deref()) {
+        if let Some(id) = req.headers().get(super::agent::CLIENT_HEADER).and_then(|v| v.to_str().ok()) {
+            let id = id.trim();
+            if !id.is_empty() && id.len() <= 64 {
+                b.note_client(id);
+            }
+        }
+    }
     let body = if method == "POST" {
         match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(_) => {
-                log("serve", &format!("{method} {path} -> 413"));
+                say(format!("{method} {path} -> 413"));
                 return json_response(413, &json!({ "error": "body too large" }), true);
             }
         }
     } else {
         String::new()
     };
-    let (status, out) = handle_api(&*rt, token.as_deref(), &method, &path, auth.as_deref(), &body).await;
+    let (status, out) = handle_api(b, token, &method, &path, auth.as_deref(), &body).await;
     if method != "GET" || path != "/health" {
-        log("serve", &format!("{method} {path} -> {status}"));
+        say(format!("{method} {path} -> {status}"));
     }
     json_response(status, &out, false)
 }

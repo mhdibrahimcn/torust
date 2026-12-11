@@ -11,6 +11,8 @@ pub mod config;
 pub mod daemon;
 pub mod engine;
 pub mod http;
+#[cfg(feature = "tui")]
+pub mod mcp;
 pub mod sources;
 pub mod types;
 #[cfg(feature = "tui")]

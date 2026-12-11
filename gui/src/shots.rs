@@ -99,6 +99,20 @@ fn screenshots() {
 
     s.view = View::Integration;
     render("integration", &s, &dir);
+    // the AI agents section: ready with an agent connected, at the normal
+    // and the smallest width; then some switches off, then the master off
+    render_at("agents", &s, &dir, (1200.0, 1360.0));
+    render_at("narrow-agents", &s, &dir, (960.0, 1360.0));
+    let all_on = s.prefs.agents;
+    let mut p = all_on;
+    p.remove = false;
+    p.limits = false;
+    s.update(Message::AgentPerms(p));
+    render_at("agents-some-off", &s, &dir, (1200.0, 1360.0));
+    s.update(Message::AgentPerms(torust::config::agents::AgentPermissions { enabled: false, ..p }));
+    render_at("agents-off", &s, &dir, (1200.0, 760.0));
+    s.update(Message::AgentPerms(all_on));
+    s.toasts.clear();
     // the whole scrolling pages, to check their lower sections
     render_at("tall-integration", &s, &dir, (1200.0, 1500.0));
     s.view = View::Settings;

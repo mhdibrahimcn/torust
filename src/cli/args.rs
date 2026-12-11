@@ -106,6 +106,8 @@ pub enum CliCommand {
     Browser(BrowserCmd),
     /// The browser extension's native messaging host (stdio).
     NativeHost,
+    /// MCP server for AI agents (stdio).
+    Mcp,
     Invalid(String),
 }
 
@@ -455,6 +457,7 @@ fn parse_command(argv: &[String]) -> CliCommand {
     let tail = &args[1..];
     match a {
         "attach" => return CliCommand::Attach,
+        "mcp" => return CliCommand::Mcp,
         "update" => return CliCommand::Update { force: tail.iter().any(|x| x == "--force") },
         "search" => return parse_search(tail),
         "get" => return parse_get(tail),
@@ -709,6 +712,9 @@ mod tests {
         assert_eq!(p(&["--nope"]), inv("--nope"));
         assert_eq!(p(&["hello"]), inv("hello"));
         assert_eq!(p(&["attach"]), CliCommand::Attach);
+        assert_eq!(p(&["mcp"]), CliCommand::Mcp);
+        assert_eq!(p(&["mcp", "--help"]), CliCommand::Help(Some("mcp")));
+        assert_eq!(p(&["help", "mcp"]), CliCommand::Help(Some("mcp")));
         assert_eq!(p(&["update"]), CliCommand::Update { force: false });
         assert_eq!(p(&["update", "--force"]), CliCommand::Update { force: true });
     }
