@@ -23,7 +23,7 @@ required-features = ["tui"]
 default = ["tui"]
 # The HTTP download tests' file server (`http::testserver`), for other crates' tests.
 testserver = []
-tui = ["dep:ratatui", "dep:crossterm", "dep:clap", "dep:tracing-subscriber", "dep:axum", "dep:tower-http", "dep:notify", "dep:humantime", "dep:arboard", "dep:open", "dep:unicode-width"]
+tui = ["dep:ratatui", "dep:crossterm", "dep:clap", "dep:tracing-subscriber", "dep:axum", "dep:tower-http", "dep:notify", "dep:humantime", "dep:arboard", "dep:open", "dep:unicode-width", "dep:mimalloc"]
 
 [dependencies]
 anyhow = "1"
@@ -64,6 +64,8 @@ encoding_rs = "0.8"
 network-interface = "2"
 unicode-width = { version = "0.2", optional = true }
 psl = "2"
+# The torust binary's allocator (src/main.rs); never in the lean core.
+mimalloc = { version = "0.1.52", optional = true }
 
 [workspace]
 members = [".", "gui", "mobile"]
@@ -72,6 +74,14 @@ members = [".", "gui", "mobile"]
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# Shipped binaries (release workflow): whole-program LTO, one codegen unit.
+# panic stays "unwind": with "abort" a panic in one tokio task would kill the
+# whole app instead of that task.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

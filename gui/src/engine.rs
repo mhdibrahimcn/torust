@@ -92,9 +92,59 @@ impl Hash for HttpHandle {
     }
 }
 
+/// The tokio runtime built in main before iced, which iced then runs on
+/// (`Executor`), and the HTTP queue already started on it.
+static EARLY_RUNTIME: Mutex<Option<tokio::runtime::Runtime>> = Mutex::new(None);
+static EARLY_HTTP: Mutex<Option<Arc<HttpManager>>> = Mutex::new(None);
+
+/// Start the HTTP queue and the inbox watcher before iced creates the
+/// window: the inbox heartbeat a browser hand-off waits for (after it
+/// launched this app) appears without waiting on window and GPU setup.
+pub fn start_early() {
+    let Ok(rt) = tokio::runtime::Runtime::new() else { return };
+    let m = {
+        let _in = rt.enter();
+        let m = HttpManager::start(HttpConfig::from_config());
+        m.watch_inbox();
+        m
+    };
+    *EARLY_HTTP.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+    *EARLY_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
+}
+
+/// iced's tokio executor, on the runtime `start_early` built (a fresh one
+/// when there is none, as iced's default does).
+pub struct Executor(tokio::runtime::Runtime);
+
+impl iced::Executor for Executor {
+    fn new() -> Result<Self, std::io::Error> {
+        match EARLY_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(rt) => Ok(Self(rt)),
+            None => tokio::runtime::Runtime::new().map(Self),
+        }
+    }
+
+    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        drop(self.0.spawn(future));
+    }
+
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _in = self.0.enter();
+        f()
+    }
+
+    fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
+        self.0.block_on(future)
+    }
+}
+
 /// Start the HTTP queue (inside the runtime) and feed it the browser
 /// inbox: requests already waiting are drained first, new ones as they land.
+/// Hands over the queue `start_early` started, if any.
 pub fn start_http() -> Task<Message> {
+    if let Some(m) = EARLY_HTTP.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Task::done(Message::HttpReady(HttpHandle(m)));
+    }
     Task::future(async move {
         let cfg = tokio::task::spawn_blocking(HttpConfig::from_config).await.unwrap_or_else(|_| HttpConfig::from_config());
         let m = HttpManager::start(cfg);
@@ -788,6 +838,19 @@ pub fn subscription(h: &QueueHandle) -> iced::Subscription<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executor_runs_on_the_early_runtime() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let early = rt.handle().id();
+        *EARLY_RUNTIME.lock().unwrap() = Some(rt);
+        let ex = <Executor as iced::Executor>::new().unwrap();
+        assert!(EARLY_RUNTIME.lock().unwrap().is_none(), "taken once");
+        assert_eq!(iced::Executor::block_on(&ex, async { tokio::runtime::Handle::current().id() }), early);
+        // Nothing left: a fresh runtime, as iced's default executor makes.
+        let other = <Executor as iced::Executor>::new().unwrap();
+        assert_ne!(other.0.handle().id(), early);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lane_runs_calls_for_one_id_in_order() {

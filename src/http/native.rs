@@ -7,8 +7,12 @@
 //!    "referrer":..,"user_agent":..,"cookies":"k=v; k2=v2","size":..,"mime":..,
 //!    "source":"chrome","private":false}
 //!   {"v":1,"type":"withdraw","id":"<client id>"}
+//!   {"v":1,"type":"download_many","items":[<download fields>, ...]}
 //! Replies: {"ok":true,"id":".."} / {"ok":true,"version":"0.1.0","app_running":b}
-//! / {"ok":true,"withdrawn":b} / {"ok":false,"error":".."}.
+//! / {"ok":true,"withdrawn":b} / {"ok":true,"results":[<download reply>, ...]}
+//! (one per item, in order) / {"ok":false,"error":".."}.
+//! "download_many" takes a whole selection in one host start; hosts older
+//! than it answer "unknown message type", and the browser sends one by one.
 //! A valid download goes into the inbox (inbox::push); when no app is
 //! draining it, the desktop app is started if installed. "ok":true means an
 //! app is draining the inbox; otherwise the request is taken back and the
@@ -28,6 +32,9 @@ pub const MAX_OUT: usize = 1024 * 1024;
 /// How long a download waits for a just-started app to show up.
 pub const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_COOKIES: usize = 16 * 1024;
+/// Most downloads in one "download_many".
+pub const MAX_BATCH: usize = 500;
+const NOT_RUNNING: &str = "torust is not running and could not be started";
 const MAX_FIELD: usize = 4 * 1024;
 
 /// One message, or None at a clean end of input.
@@ -166,29 +173,41 @@ pub fn handle_message_wait(body: &[u8], inbox_dir: &Path, launch: &dyn Fn() -> b
     match v.get("type").and_then(Value::as_str) {
         Some("ping") => json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "app_running": inbox::app_running_in(inbox_dir)}),
         Some("download") => {
-            let req = match parse_download(&v) {
-                Ok(r) => r,
+            let (id, file) = match queue(&v, inbox_dir) {
+                Ok(x) => x,
                 Err(e) => return err(e),
             };
-            let id = req.id.clone().unwrap_or_default();
-            let file = match inbox::push_in(inbox_dir, &req) {
-                Ok(f) => f,
-                Err(e) => return err(format!("could not queue the download: {e}")),
-            };
-            if !inbox::app_running_in(inbox_dir) {
-                let t0 = std::time::Instant::now();
-                if launch() {
-                    while !inbox::app_running_in(inbox_dir) && t0.elapsed() < wait {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                }
-                // Nobody will fetch it: take it back so the browser keeps
-                // its own download. A failed delete means an app claimed it.
-                if !inbox::app_running_in(inbox_dir) && std::fs::remove_file(&file).is_ok() {
-                    return err("torust is not running and could not be started");
-                }
+            // Nobody will fetch it: take it back so the browser keeps its
+            // own download. A failed delete means an app claimed it.
+            if !app_up(inbox_dir, launch, wait) && std::fs::remove_file(&file).is_ok() {
+                return err(NOT_RUNNING);
             }
             json!({"ok": true, "id": id})
+        }
+        Some("download_many") => {
+            let Some(items) = v.get("items").and_then(Value::as_array) else { return err("missing items") };
+            if items.len() > MAX_BATCH {
+                return err(format!("more than {MAX_BATCH} downloads at once"));
+            }
+            let mut results = Vec::with_capacity(items.len());
+            let mut queued = Vec::new();
+            for it in items {
+                match queue(it, inbox_dir) {
+                    Ok((id, file)) => {
+                        queued.push((results.len(), file));
+                        results.push(json!({"ok": true, "id": id}));
+                    }
+                    Err(e) => results.push(err(e)),
+                }
+            }
+            if !queued.is_empty() && !app_up(inbox_dir, launch, wait) {
+                for (i, file) in queued {
+                    if std::fs::remove_file(&file).is_ok() {
+                        results[i] = err(NOT_RUNNING);
+                    }
+                }
+            }
+            json!({"ok": true, "results": results})
         }
         Some("withdraw") => match v.get("id").and_then(Value::as_str) {
             Some(id) => json!({"ok": true, "withdrawn": inbox::withdraw_in(inbox_dir, id)}),
@@ -196,6 +215,42 @@ pub fn handle_message_wait(body: &[u8], inbox_dir: &Path, launch: &dyn Fn() -> b
         },
         Some(t) => err(format!("unknown message type '{t}'")),
         None => err("missing type"),
+    }
+}
+
+/// Check one download message and put it in the inbox: (id, inbox file).
+fn queue(v: &Value, inbox_dir: &Path) -> Result<(String, std::path::PathBuf), String> {
+    let req = parse_download(v)?;
+    let id = req.id.clone().unwrap_or_default();
+    let file = inbox::push_in(inbox_dir, &req).map_err(|e| format!("could not queue the download: {e}"))?;
+    Ok((id, file))
+}
+
+/// Is an app draining the inbox? If not, start one and wait up to `wait`.
+fn app_up(inbox_dir: &Path, launch: &dyn Fn() -> bool, wait: std::time::Duration) -> bool {
+    if inbox::app_running_in(inbox_dir) {
+        return true;
+    }
+    let t0 = std::time::Instant::now();
+    if launch() {
+        while !inbox::app_running_in(inbox_dir) && t0.elapsed() < wait {
+            // Short: every step here delays a cold-start hand-off.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    inbox::app_running_in(inbox_dir)
+}
+
+/// True when `args` (without argv[0]) are how a browser starts a native
+/// host: Chrome passes its caller origin (`chrome-extension://<id>/`, and
+/// `--parent-window=` on Windows), Firefox the manifest path and the
+/// extension id. Lets a manifest point straight at the exe.
+pub fn is_host_args(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("native-host") => true,
+        Some(a) if a.starts_with("chrome-extension://") => true,
+        Some(a) => a.to_ascii_lowercase().ends_with(".json") && args.get(1).is_some_and(|id| id == super::FIREFOX_EXTENSION_ID),
+        None => false,
     }
 }
 

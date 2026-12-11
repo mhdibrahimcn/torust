@@ -184,8 +184,26 @@ pub fn paths() -> Vec<Path> {
 /// macOS and Linux: IP_BOUND_IF / SO_BINDTODEVICE, so the route lookup uses
 /// that link (a source address alone still leaves through the default one).
 /// Elsewhere: the source address (Windows' strong host model honors it).
-#[allow(unused_variables)]
+type BoundKey = (String, std::net::IpAddr);
+
+fn bound_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<BoundKey, reqwest::Client>> {
+    static CACHE: OnceLock<parking_lot::Mutex<std::collections::HashMap<BoundKey, reqwest::Client>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Cached per (interface, address), so later downloads reuse its pooled
+/// connections and TLS sessions; an address change builds a new one.
 fn bound_client(name: &str, ip: std::net::IpAddr) -> Option<reqwest::Client> {
+    let key = (name.to_string(), ip);
+    if let Some(c) = bound_cache().lock().get(&key) {
+        return Some(c.clone());
+    }
+    let c = build_bound(name, ip)?;
+    Some(bound_cache().lock().entry(key).or_insert(c).clone())
+}
+
+#[allow(unused_variables)]
+fn build_bound(name: &str, ip: std::net::IpAddr) -> Option<reqwest::Client> {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios"))]
     let b = builder().interface(name).local_address(ip);
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios")))]
@@ -227,4 +245,22 @@ pub async fn get_following(
     // Out of hops: hand back the last redirect as is; the caller reports it.
     let resp = client.get(cur.clone()).headers(headers_for(req, origin, &cur)).send().await?;
     Ok((resp, cur))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bound_clients_are_cached_per_interface_and_address() {
+        // Building a client opens no socket, so any name will do.
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        let other = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let has = |n: &str, ip| super::bound_cache().lock().contains_key(&(n.to_string(), ip));
+        let count = || super::bound_cache().lock().keys().filter(|k| k.0 == "torust-test0").count();
+        super::bound_client("torust-test0", ip).unwrap();
+        assert!(has("torust-test0", ip));
+        super::bound_client("torust-test0", ip).unwrap();
+        assert_eq!(count(), 1, "same interface and address: the same client");
+        super::bound_client("torust-test0", other).unwrap();
+        assert_eq!(count(), 2, "a new address gets its own client");
+    }
 }

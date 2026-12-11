@@ -330,7 +330,7 @@ fn parse_command(argv: &[String]) -> CliCommand {
     }
     // Browsers start the host with their own arguments (Chrome: the caller
     // origin; Firefox: manifest path + extension id); accept and ignore them.
-    if a == "native-host" || a.starts_with("chrome-extension://") {
+    if crate::http::native::is_host_args(&args) {
         return CliCommand::NativeHost;
     }
     if a == "help" {
@@ -759,6 +759,9 @@ mod tests {
         assert_eq!(p(&["native-host", "chrome-extension://abc/"]), CliCommand::NativeHost);
         assert_eq!(p(&["chrome-extension://abc/"]), CliCommand::NativeHost);
         assert_eq!(p(&["native-host", "/path/manifest.json", "torust@mhdibrahimcn.dev"]), CliCommand::NativeHost);
+        // Windows manifests point at the exe itself: the browser's own arguments.
+        assert_eq!(p(&["chrome-extension://abc/", "--parent-window=0"]), CliCommand::NativeHost);
+        assert_eq!(p(&[r"C:\Users\a\dev.mhdibrahimcn.torust.json", "torust@mhdibrahimcn.dev"]), CliCommand::NativeHost);
         assert_eq!(p(&["get", "--help"]), CliCommand::Help(Some("get")));
         assert_eq!(p(&["browser", "-h"]), CliCommand::Help(Some("browser")));
     }
