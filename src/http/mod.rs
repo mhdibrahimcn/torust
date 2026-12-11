@@ -10,8 +10,8 @@ pub mod names;
 pub mod native;
 pub mod scope;
 
-#[cfg(test)]
-mod testserver;
+#[cfg(any(test, feature = "testserver"))]
+pub mod testserver;
 #[cfg(test)]
 mod tests;
 

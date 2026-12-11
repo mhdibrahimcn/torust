@@ -29,6 +29,8 @@ data class AddRequest(
     val text: String = "",
     val torrentName: String? = null,
     val torrentBytes: ByteArray? = null,
+    /** SHARED when the text came from another app's share sheet (tags a direct download). */
+    val origin: LinkOrigin = LinkOrigin.LINK,
     val nonce: Long = System.nanoTime(),
 ) {
     override fun equals(other: Any?) = other is AddRequest && other.nonce == nonce

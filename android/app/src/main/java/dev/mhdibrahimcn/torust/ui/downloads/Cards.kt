@@ -92,15 +92,36 @@ fun DownloadItem.barKind(): BarKind = when (status) {
     DownloadStatus.QUEUED -> BarKind.QUEUED
 }
 
-val DownloadItem.metadataPending: Boolean get() = status == DownloadStatus.DOWNLOADING && totalBytes == 0L
+val DownloadItem.metadataPending: Boolean get() = !isLink && status == DownloadStatus.DOWNLOADING && totalBytes == 0L
+
+/** A direct download whose size the server hasn't reported (yet, or at all). */
+val DownloadItem.sizeUnknown: Boolean get() = isLink && http?.sizeKnown != true
+
+/**
+ * Row meta bytes. Direct downloads use the compact "164/312 MB" (their row also carries the
+ * LINK tag and the connection count), or just "164 MB" while the size is unknown.
+ */
+fun DownloadItem.bytesText(): String = when {
+    sizeUnknown -> Fmt.bytes(downloadedBytes)
+    isLink -> Fmt.bytesOf(downloadedBytes, totalBytes).replace(" of ", "/")
+    else -> Fmt.bytesOf(downloadedBytes, totalBytes)
+}
+
+/** "LINK" / "SHARED" tag of a direct download. */
+val DownloadItem.linkTag: String? get() = http?.origin?.let { if (it == dev.mhdibrahimcn.torust.LinkOrigin.SHARED) "Shared" else "Link" }
+    ?: if (isLink) "Link" else null
+
+/** Live connection count of a direct download: "16 conn"; "connecting" before any byte arrived. */
+fun DownloadItem.connText(): String = (http?.connections ?: 0).let { if (it > 0 || downloadedBytes > 0) "$it conn" else "connecting" }
 
 fun DownloadItem.describe(): String = buildString {
     append(name).append(", ")
     append(
         when (status) {
-            DownloadStatus.DOWNLOADING -> "Downloading, ${Fmt.percent(progress)}, ${Fmt.rate(speedBps)}" + (etaSeconds?.let { ", ${Fmt.eta(it)} left" } ?: "")
+            DownloadStatus.DOWNLOADING -> "Downloading, ${if (sizeUnknown) bytesText() else Fmt.percent(progress)}, ${Fmt.rate(speedBps)}" +
+                (etaSeconds?.let { ", ${Fmt.eta(it)} left" } ?: "") + (if (isLink) ", ${connText()}" else "")
             DownloadStatus.QUEUED -> "Queued"
-            DownloadStatus.PAUSED -> "Paused at ${Fmt.percent(progress)}"
+            DownloadStatus.PAUSED -> "Paused at ${if (sizeUnknown) bytesText() else Fmt.percent(progress)}"
             DownloadStatus.FAILED -> "Failed: ${error ?: "unknown error"}"
             DownloadStatus.COMPLETED -> "Done"
         },
@@ -241,13 +262,13 @@ fun DownloadCard(
             }
         } else {
             Row(Modifier.padding(start = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (d.metadataPending) {
+                if (d.metadataPending || d.sizeUnknown && d.status == DownloadStatus.DOWNLOADING) {
                     WavyProgress(Modifier.weight(1f))
                 } else {
-                    TorustProgress(d.progress.toFloat(), d.barKind(), Modifier.weight(1f))
+                    TorustProgress(if (d.sizeUnknown && d.status != DownloadStatus.COMPLETED) 0f else d.progress.toFloat(), d.barKind(), Modifier.weight(1f))
                 }
                 Text(
-                    if (d.metadataPending) "" else Fmt.percent(d.progress),
+                    if (d.metadataPending || d.sizeUnknown && d.status != DownloadStatus.COMPLETED) "" else Fmt.percent(if (d.status == DownloadStatus.COMPLETED) 1.0 else d.progress),
                     style = TType.bodyMedium.merge(TType.num).copy(fontWeight = FontWeight.SemiBold),
                     color = if (d.status == DownloadStatus.QUEUED) TColors.text3 else TColors.text1,
                     textAlign = TextAlign.End,
@@ -261,15 +282,19 @@ fun DownloadCard(
 @Composable
 private fun MetaLine(d: DownloadItem, heldByRule: Boolean) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        if (d.isLink) {
-            SourceBadge("Link")
+        d.linkTag?.let {
+            SourceBadge(it)
             Spacer(Modifier.width(6.dp))
         }
+        val host = d.http?.host ?: d.source ?: "direct"
         val text = when {
             d.metadataPending -> "Fetching metadata · ${d.peers} peers"
+            d.isLink && d.status == DownloadStatus.QUEUED -> (if (d.sizeUnknown) host else Fmt.bytes(d.totalBytes)) + " · waits for a free slot"
             d.status == DownloadStatus.QUEUED -> "${Fmt.bytes(d.totalBytes)} · waits for a free slot"
-            d.isLink -> "${Fmt.bytesOf(d.downloadedBytes, d.totalBytes)} · ${d.source ?: "direct"}"
-            d.status == DownloadStatus.PAUSED -> "${Fmt.bytesOf(d.downloadedBytes, d.totalBytes)} · " + if (heldByRule) "Wi-Fi only" else "paused"
+            d.isLink && d.status == DownloadStatus.DOWNLOADING -> "${d.bytesText()} · "
+            d.isLink && d.status == DownloadStatus.COMPLETED -> "${Fmt.bytes(d.downloadedBytes)} · $host"
+            d.status == DownloadStatus.PAUSED -> "${d.bytesText()} · " + if (heldByRule) "Wi-Fi only" else "paused"
+            d.isLink -> "${d.bytesText()} · $host"
             d.status == DownloadStatus.FAILED -> "${Fmt.bytesOf(d.downloadedBytes, d.totalBytes)}"
             else -> "${Fmt.bytesOf(d.downloadedBytes, d.totalBytes)} · "
         }
@@ -278,6 +303,10 @@ private fun MetaLine(d: DownloadItem, heldByRule: Boolean) {
             HealthBars(healthFor(d.peers))
             Spacer(Modifier.width(4.dp))
             Text("${d.peers} peers", style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1)
+        }
+        // Direct downloads show their parallel connections where torrents show peers.
+        if (d.status == DownloadStatus.DOWNLOADING && d.isLink) {
+            Text(d.connText(), style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1, softWrap = false)
         }
     }
 }

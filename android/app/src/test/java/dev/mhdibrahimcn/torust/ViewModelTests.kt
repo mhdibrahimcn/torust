@@ -10,7 +10,6 @@ import dev.mhdibrahimcn.torust.data.TransferRules
 import dev.mhdibrahimcn.torust.ui.add.AddOutcome
 import dev.mhdibrahimcn.torust.ui.add.AddViewModel
 import dev.mhdibrahimcn.torust.ui.add.INVALID_INPUT
-import dev.mhdibrahimcn.torust.ui.add.LINKS_SOON
 import dev.mhdibrahimcn.torust.ui.downloads.DownloadFilter
 import dev.mhdibrahimcn.torust.ui.downloads.DownloadsViewModel
 import dev.mhdibrahimcn.torust.ui.downloads.SeedingViewModel
@@ -238,11 +237,47 @@ class DownloadsViewModelTest : VmTest() {
 
     @Test
     fun simulationCompletesIntoSeedingAndHistory() = test {
-        val name = "blender-4.3.2-linux-x64.tar.xz"
-        repeat(80) { repo.tick(1.0) }
+        val name = "Big Buck Bunny (2008) 2160p"
+        repeat(200) { repo.tick(1.0) }
         assertTrue(repo.downloads.value.none { it.name == name })
         assertTrue(repo.seeds.value.any { it.name == name })
         assertTrue(repo.history.value.any { it.name == name })
+    }
+
+    @Test
+    fun directDownloadFinishesInTheList() = test {
+        val name = "blender-4.3.2-linux-x64.tar.xz"
+        repeat(80) { repo.tick(1.0) }
+        val d = repo.downloads.value.single { it.name == name }
+        assertEquals(DownloadStatus.COMPLETED, d.status)
+        assertEquals(0, d.http!!.connections)
+        assertTrue(repo.seeds.value.none { it.name == name } && repo.history.value.none { it.name == name })
+        // Done rows rank last and don't count toward the badge.
+        val vm = DownloadsViewModel(repo)
+        advanceUntilIdle()
+        assertEquals(d.id, vm.state.value.items.last().id)
+        assertTrue(vm.state.value.all.none { it.id == d.id && it.status == DownloadStatus.DOWNLOADING })
+    }
+
+    @Test
+    fun directDownloadPausesAndResumesBySwipe() = test {
+        val vm = DownloadsViewModel(repo)
+        advanceUntilIdle()
+        val link = repo.downloads.value.first { it.isLink }
+        assertEquals(16, link.http!!.connections)
+        vm.togglePause(link.id)
+        advanceUntilIdle()
+        val paused = repo.downloads.value.first { it.id == link.id }
+        assertEquals(DownloadStatus.PAUSED, paused.status)
+        assertEquals(0, paused.http!!.connections)
+        assertEquals(link.downloadedBytes, paused.downloadedBytes)
+        vm.togglePause(link.id)
+        advanceUntilIdle()
+        assertEquals(DownloadStatus.DOWNLOADING, repo.downloads.value.first { it.id == link.id }.status)
+        vm.remove(link.id)
+        vm.commitRemove(link.id, deleteFiles = true)
+        advanceUntilIdle()
+        assertTrue(repo.downloads.value.none { it.id == link.id })
     }
 }
 
@@ -288,12 +323,57 @@ class AddViewModelTest : VmTest() {
     }
 
     @Test
-    fun directHttpLinkIsNotYetSupported() = test {
+    fun directHttpLinkAddsAsLinkDownload() = test {
         val vm = AddViewModel(repo)
+        val outcomes = mutableListOf<AddOutcome>()
+        val job = launch { vm.outcomes.collect { outcomes += it } }
         vm.open(null)
-        vm.paste("https://download.blender.org/release/blender-4.3.2-linux-x64.tar.xz")
-        assertEquals(LINKS_SOON, vm.state.value.error)
+        advanceUntilIdle()
+        vm.paste("https://ash-speed.hetzner.com/100MB.bin")
+        val s = vm.state.value
+        assertNull(s.error)
+        assertTrue(s.isHttp && s.canSubmit)
+        assertEquals("100MB.bin", s.linkFileName)
+        assertEquals(16, s.connections)
+        assertEquals(LinkOrigin.LINK, s.origin)
+        vm.submit(paused = false)
+        advanceUntilIdle()
+        assertEquals(AddOutcome.Added("100MB.bin", false), outcomes.single())
+        val d = repo.downloads.value.first { it.name == "100MB.bin" }
+        assertTrue(d.isLink)
+        assertEquals("ash-speed.hetzner.com", d.http!!.host)
+        assertEquals(LinkOrigin.LINK, d.http!!.origin)
+        // Three downloads already run (max 3): it waits its turn like a torrent would.
+        assertEquals(DownloadStatus.QUEUED, d.status)
+        job.cancel()
+    }
+
+    @Test
+    fun sharedLinkIsTaggedAndDuplicateDetected() = test {
+        val url = "https://proof.ovh.net/files/100Mb.dat"
+        val vm = AddViewModel(repo)
+        vm.open(dev.mhdibrahimcn.torust.AddRequest(text = url, origin = LinkOrigin.SHARED))
+        advanceUntilIdle()
+        vm.submit(paused = true)
+        advanceUntilIdle()
+        val d = repo.downloads.value.first { it.http?.url == url }
+        assertEquals(LinkOrigin.SHARED, d.http!!.origin)
+        assertEquals(DownloadStatus.PAUSED, d.status)
+        // Same link again (even with a #fragment): already in Downloads.
+        vm.open(dev.mhdibrahimcn.torust.AddRequest(text = "$url#x"))
+        advanceUntilIdle()
+        assertEquals(d.id, vm.state.value.duplicate?.id)
         assertFalse(vm.state.value.canSubmit)
+    }
+
+    @Test
+    fun connectionsFromSettingsShowInPreview() = test {
+        repo.updateSettings(repo.settings().copy(httpConnections = 8))
+        val vm = AddViewModel(repo)
+        vm.open(dev.mhdibrahimcn.torust.AddRequest(text = "https://example.com/"))
+        advanceUntilIdle()
+        assertEquals(8, vm.state.value.connections)
+        assertNull("no file name in the link", vm.state.value.linkFileName)
     }
 
     @Test
@@ -339,6 +419,24 @@ class SettingsViewModelTest : VmTest() {
         assertEquals(5, reopened.settings().maxDownloads)
         assertFalse(reopened.settings().wifiOnly)
         assertTrue(vm.state.value.ui.seedOnlyWhileCharging)
+    }
+
+    @Test
+    fun directDownloadSettingsClampAndPersist() = test {
+        val engine = EngineSettings(repo, repoScope)
+        val vm = SettingsViewModel(repo, engine, prefs)
+        advanceUntilIdle()
+        assertEquals(16, vm.state.value.engine!!.httpConnections)
+        assertEquals(0L, vm.state.value.engine!!.httpSpeedLimit)
+        vm.setHttpConnections(99)
+        advanceUntilIdle()
+        assertEquals(32, vm.state.value.engine!!.httpConnections)
+        vm.setHttpConnections(0)
+        vm.setHttpSpeedLimit(10L * 1024 * 1024)
+        advanceUntilIdle()
+        val reopened = FakeTorustRepository(repoScope, store, simulate = false)
+        assertEquals(1, reopened.settings().httpConnections)
+        assertEquals(10L * 1024 * 1024, reopened.settings().httpSpeedLimit)
     }
 
     @Test
@@ -407,6 +505,24 @@ class TransferRulesTest : VmTest() {
         assertEquals(3, repo.downloads.value.count { it.status == DownloadStatus.DOWNLOADING })
         assertEquals(DownloadStatus.PAUSED, repo.downloads.value.first { it.name.startsWith("Night") }.status)
         assertTrue(prefs.idSet(TransferRules.KEY_HELD).isEmpty())
+    }
+
+    @Test
+    fun wifiOnlyHoldsDirectDownloadsToo() = test {
+        val conditions = FixedDeviceConditions(metered = false)
+        val rules = TransferRules(repo, EngineSettings(repo, repoScope), prefs, conditions, repoScope)
+        rules.start()
+        advanceUntilIdle()
+        val link = repo.downloads.value.first { it.isLink }
+        assertEquals(DownloadStatus.DOWNLOADING, link.status)
+        conditions.metered.value = true
+        advanceUntilIdle()
+        assertEquals(DownloadStatus.PAUSED, repo.downloads.value.first { it.id == link.id }.status)
+        assertTrue(rules.isHeldByRule(link.id))
+        assertTrue(prefs.idSet(TransferRules.KEY_HELD).contains(link.id))
+        conditions.metered.value = false
+        advanceUntilIdle()
+        assertEquals(DownloadStatus.DOWNLOADING, repo.downloads.value.first { it.id == link.id }.status)
     }
 
     @Test

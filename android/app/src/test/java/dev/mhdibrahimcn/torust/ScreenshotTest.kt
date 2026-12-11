@@ -9,6 +9,7 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
@@ -132,6 +133,31 @@ class ScreenshotTest {
         waitForTag("addDownload")
         rule.onNodeWithTag("addDownload").performClick()
         shot("04b_add_sheet_invalid")
+    }
+
+    @Test
+    fun add_sheet_link() {
+        show(Tab.DOWNLOADS)
+        container.addRequests.value = AddRequest(text = "https://ash-speed.hetzner.com/100MB.bin", origin = LinkOrigin.SHARED)
+        waitForTag("linkCard")
+        shot("04c_add_sheet_link")
+    }
+
+    @Test
+    fun http_detail_sheet() {
+        show(Tab.DOWNLOADS)
+        rule.onNodeWithTag("download:blender-4.3.2-linux-x64.tar.xz").performClick()
+        waitForTag("httpDetail")
+        shot("03b_http_detail_sheet")
+    }
+
+    @Test
+    fun settings_direct_downloads() {
+        show()
+        rule.onAllNodesWithContentDescription("Settings").onFirst().performClick()
+        waitForTag("httpConnections")
+        rule.onNodeWithTag("httpConnections").performScrollTo()
+        shot("06b_settings_direct_downloads")
     }
 
     @Test

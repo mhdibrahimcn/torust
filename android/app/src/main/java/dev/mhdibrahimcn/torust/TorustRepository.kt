@@ -23,6 +23,13 @@ interface TorustRepository {
     suspend fun add(input: String, dir: String? = null): AddResult
     suspend fun addTorrentBytes(bytes: ByteArray, name: String?): AddResult
 
+    /**
+     * Direct HTTP/HTTPS download of [url] into the download dir. Shows up in [downloads] with an id
+     * starting with [DownloadItem.LINK_KEY] and [DownloadItem.http] set; pause/resume/retry/remove
+     * take that id like any other row.
+     */
+    suspend fun addLink(url: String, fileName: String? = null, referrer: String? = null, origin: LinkOrigin = LinkOrigin.LINK): AddResult
+
     suspend fun pause(id: String)
     suspend fun resume(id: String)
     suspend fun retry(id: String)
@@ -45,7 +52,10 @@ enum class DownloadStatus { DOWNLOADING, QUEUED, PAUSED, COMPLETED, FAILED }
 /** `SeedStatus` in Rust. */
 enum class SeedStatus { SEEDING, PAUSED, MISSING }
 
-/** `QueueItem` in Rust. Rows whose [id] starts with [LINK_KEY] are direct HTTP downloads. */
+/**
+ * `QueueItem` (torrent) or `HttpDownload` (direct link) in Rust. Rows whose [id] starts with
+ * [LINK_KEY] are direct HTTP downloads and carry [http]; their [source] is the host.
+ */
 data class DownloadItem(
     val id: String,
     val name: String,
@@ -62,6 +72,8 @@ data class DownloadItem(
     val error: String? = null,
     /** Folder the item is saved in (null = the engine's download dir). */
     val dir: String? = null,
+    /** Set for direct downloads. */
+    val http: HttpInfo? = null,
 ) {
     val isLink: Boolean get() = id.startsWith(LINK_KEY)
 
@@ -69,6 +81,31 @@ data class DownloadItem(
         const val LINK_KEY = "link:"
     }
 }
+
+/** Where a direct link came from: typed or pasted in the app, or shared from another app. */
+enum class LinkOrigin(val tag: String) {
+    LINK("link"), SHARED("shared");
+
+    companion object {
+        fun of(tag: String?): LinkOrigin = entries.firstOrNull { it.tag.equals(tag, ignoreCase = true) } ?: LINK
+    }
+}
+
+/** The direct-download half of `HttpDownload` in Rust. */
+data class HttpInfo(
+    val url: String,
+    /** Host without "www.". */
+    val host: String,
+    val origin: LinkOrigin,
+    /** Connections open now (0 unless downloading). */
+    val connections: Int,
+    /** Server takes ranges: pausing keeps the bytes. */
+    val resumable: Boolean,
+    /** False until the server reported a size ([DownloadItem.totalBytes] is 0 then). */
+    val sizeKnown: Boolean,
+    /** The finished file, or where it lands once the name is known. */
+    val savedPath: String? = null,
+)
 
 /** `SeedItem` in Rust. */
 data class SeedItem(
@@ -129,7 +166,16 @@ data class Settings(
     val seedMinutes: Int,
     val wifiOnly: Boolean,
     val trackers: List<String>,
-)
+    /** Connections per direct download, 1..32. */
+    val httpConnections: Int = DEFAULT_HTTP_CONNECTIONS,
+    /** Direct downloads together, bytes per second; 0 = no limit. */
+    val httpSpeedLimit: Long = 0,
+) {
+    companion object {
+        const val DEFAULT_HTTP_CONNECTIONS = 16
+        const val MAX_HTTP_CONNECTIONS = 32
+    }
+}
 
 sealed interface AddResult {
     data class Added(val id: String, val name: String) : AddResult

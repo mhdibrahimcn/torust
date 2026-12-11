@@ -46,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mhdibrahimcn.torust.BuildConfig
+import dev.mhdibrahimcn.torust.Settings
 import dev.mhdibrahimcn.torust.ui.Fmt
 import dev.mhdibrahimcn.torust.ui.components.CircleIconButton
 import dev.mhdibrahimcn.torust.ui.components.RowTile
@@ -123,6 +124,15 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, modifier: Modifier
             SwitchRow(Lucide.Plus, "Skip the Add sheet", "Add straight to the queue with defaults", ui.skipAddSheet, vm::setSkipAddSheet)
             Divider()
             SwitchRow(Lucide.Clipboard, "Watch clipboard for magnets", "Offers to add a copied magnet", ui.watchClipboard, vm::setWatchClipboard)
+        }
+
+        SectionHeader("Direct downloads")
+        Group {
+            ListRow(Lucide.Zap, "Connections", "Per download, 1–32. More is faster on most servers", Modifier.testTag("httpConnections")) {
+                Stepper(engine?.httpConnections ?: Settings.DEFAULT_HTTP_CONNECTIONS, vm::setHttpConnections, min = 1, max = Settings.MAX_HTTP_CONNECTIONS)
+            }
+            Divider()
+            ChoiceRow(Lucide.Gauge, "Speed limit", HTTP_LIMITS, engine?.httpSpeedLimit ?: 0L, vm::setHttpSpeedLimit)
         }
 
         SectionHeader("Seeding")
@@ -212,6 +222,11 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, modifier: Modifier
         )
     }
 }
+
+private const val MIB = 1024L * 1024
+/** Speed-limit choices for direct downloads (all of them together). */
+// Three, so "10 MB/s" fits its segment on a 360 dp phone.
+private val HTTP_LIMITS = listOf(0L to "Off", 2 * MIB to "2 MB/s", 10 * MIB to "10 MB/s")
 
 @Composable
 private fun sliderColors() = SliderDefaults.colors(thumbColor = TColors.orange, activeTrackColor = TColors.orange, inactiveTrackColor = TColors.surface3)

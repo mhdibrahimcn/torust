@@ -94,7 +94,7 @@ fun AddSheetContent(vm: AddViewModel, modifier: Modifier = Modifier) {
         Text("Add", style = TType.headlineMedium, color = TColors.text1)
         InputField(s, onChange = vm::setText, onClear = { vm.setText("") })
         Text(
-            s.error ?: "Magnet links, .torrent files and .torrent URLs. Direct HTTP links land in Downloads the same way.",
+            s.error ?: "Magnet links, .torrent files and http(s) links. Direct links download in parallel pieces.",
             style = TType.bodySmall,
             color = if (s.error != null) TColors.red else TColors.text2,
             modifier = Modifier.padding(horizontal = 4.dp).testTag("addHelper"),
@@ -103,7 +103,7 @@ fun AddSheetContent(vm: AddViewModel, modifier: Modifier = Modifier) {
             PillButton("Paste", { vm.paste(clipboard.getText()?.text.orEmpty()) }, style = PillStyle.TONAL, icon = Lucide.Clipboard, height = 44.dp, highlighted = clipHasText && s.isEmpty, enabled = clipHasText)
             PillButton("Open .torrent", { picker.launch(arrayOf("application/x-bittorrent", "application/octet-stream")) }, style = PillStyle.TONAL, icon = Lucide.File, height = 44.dp)
         }
-        MetaCard(s)
+        if (s.isHttp) LinkCard(s) else MetaCard(s)
         s.duplicate?.let { d ->
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(TColors.tanContainer).padding(16.dp),
@@ -192,6 +192,50 @@ private fun InputField(s: AddUiState, onChange: (String) -> Unit, onClear: () ->
         }
         if (!s.isEmpty) CircleIconButton(Lucide.X, "Clear", onClear, bg = Color.Transparent, tint = TColors.text2)
         else Spacer(Modifier.height(48.dp))
+    }
+}
+
+/** Direct http(s) link: file name from the link, host, and how it will download. */
+@Composable
+private fun LinkCard(s: AddUiState) {
+    val p = s.parsed
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(TColors.surface2).testTag("linkCard"),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            RowTile(Lucide.Link, TColors.surface3, TColors.tan, size = 40.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    s.linkFileName ?: p.host ?: "Download",
+                    style = TType.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                    color = TColors.text1, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    p.host.orEmpty(),
+                    style = TType.bodySmall, color = TColors.text2, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (s.origin == dev.mhdibrahimcn.torust.LinkOrigin.SHARED) {
+                Spacer(Modifier.width(8.dp))
+                dev.mhdibrahimcn.torust.ui.components.SourceBadge("Shared")
+            }
+        }
+        HorizontalDivider(color = TColors.divider)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Lucide.Zap, null, tint = TColors.tan, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "Direct download · ${s.connections} connection${if (s.connections == 1) "" else "s"}",
+                style = TType.bodyMedium.copy(fontWeight = FontWeight.SemiBold), color = TColors.text1,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("linkPreview"),
+            )
+        }
+        Text(
+            "The size is checked when it starts. Pausing keeps the progress when the server allows it.",
+            style = TType.bodySmall, color = TColors.text2,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+        )
     }
 }
 

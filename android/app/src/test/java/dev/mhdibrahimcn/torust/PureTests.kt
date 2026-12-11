@@ -6,7 +6,14 @@ import dev.mhdibrahimcn.torust.data.RuleReason
 import dev.mhdibrahimcn.torust.data.TorrentMeta
 import dev.mhdibrahimcn.torust.service.NotificationText
 import dev.mhdibrahimcn.torust.ui.Fmt
+import dev.mhdibrahimcn.torust.ui.downloads.bytesText
+import dev.mhdibrahimcn.torust.ui.downloads.connText
+import dev.mhdibrahimcn.torust.ui.downloads.describe
+import dev.mhdibrahimcn.torust.ui.downloads.linkTag
+import dev.mhdibrahimcn.torust.ui.downloads.metadataPending
+import dev.mhdibrahimcn.torust.ui.downloads.sizeUnknown
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -60,6 +67,14 @@ class InputParserTest {
         val shared = "Grab this: magnet:?xt=urn:btih:${"c".repeat(40)} enjoy"
         assertEquals("magnet:?xt=urn:btih:${"c".repeat(40)}", InputParser.extractLink(shared))
         assertNull(InputParser.extractLink("just words"))
+        // Chrome shares "title\nurl"; other apps wrap links in sentences.
+        assertEquals("https://ash-speed.hetzner.com/100MB.bin", InputParser.extractLink("Hetzner speed test\nhttps://ash-speed.hetzner.com/100MB.bin"))
+        assertEquals("https://x.org/a.iso", InputParser.extractLink("get it (https://x.org/a.iso)."))
+        assertTrue(InputParser.sameLink("https://x.org/a.iso#sha256=ab", " https://x.org/a.iso"))
+        val p = InputParser.parse("https://www.example.com/dl/My%20File.iso?token=1")
+        assertEquals(InputKind.HTTP_URL, p.kind)
+        assertEquals("My File.iso", p.name)
+        assertEquals("example.com", p.host)
     }
 }
 
@@ -104,5 +119,44 @@ class FormatAndNotificationTest {
         assertEquals("Paused: waiting for Wi-Fi", paused.text)
         val seeding = NotificationText.ongoing(emptyList(), listOf(SeedItem("s", "Sintel", null, 10, SeedStatus.SEEDING, 2048, 5, 3)), null)
         assertEquals("Seeding 1", seeding.title)
+    }
+
+    private fun link(status: DownloadStatus, total: Long, done: Long, conns: Int, sizeKnown: Boolean = total > 0, origin: LinkOrigin = LinkOrigin.LINK) = DownloadItem(
+        DownloadItem.LINK_KEY + "abc", "100MB.bin", "ash-speed.hetzner.com", status, if (total > 0) done.toDouble() / total else 0.0,
+        total, done, 1000, 0, 0, 3,
+        http = HttpInfo("https://ash-speed.hetzner.com/100MB.bin", "ash-speed.hetzner.com", origin, conns, resumable = true, sizeKnown = sizeKnown),
+    )
+
+    @Test
+    fun notificationCoversDirectDownloads() {
+        val torrent = DownloadItem("a", "Sintel", "yts", DownloadStatus.DOWNLOADING, 0.5, 1000, 500, 100, 10, 5, 5)
+        // Unknown size: counts toward speed and connections, not the percentage.
+        val c = NotificationText.ongoing(listOf(torrent, link(DownloadStatus.DOWNLOADING, 0, 4000, 16)), emptyList(), null)
+        assertEquals("2 downloading · 50%", c.title)
+        assertTrue(c.text, c.text.endsWith("· 16 conn"))
+        assertEquals(0.5, c.progress!!, 1e-9)
+        val known = NotificationText.ongoing(listOf(link(DownloadStatus.DOWNLOADING, 1000, 250, 8)), emptyList(), null)
+        assertEquals("1 downloading · 25%", known.title)
+        assertEquals(listOf(DownloadItem.LINK_KEY + "abc"), NotificationText.finishedLinks(listOf(torrent, link(DownloadStatus.COMPLETED, 10, 10, 0))))
+        assertTrue(NotificationText.finishedLinks(listOf(link(DownloadStatus.PAUSED, 10, 5, 0))).isEmpty())
+    }
+
+    @Test
+    fun directDownloadRowTexts() {
+        val running = link(DownloadStatus.DOWNLOADING, 100L * 1024 * 1024, 42L * 1024 * 1024, 16)
+        assertEquals("16 conn", running.connText())
+        assertEquals("Link", running.linkTag)
+        assertEquals("42/100 MB", running.bytesText())
+        assertFalse(running.metadataPending)
+        val probing = link(DownloadStatus.DOWNLOADING, 0, 3L * 1024 * 1024, 0, origin = LinkOrigin.SHARED)
+        assertTrue(probing.sizeUnknown)
+        assertEquals("3 MB", probing.bytesText())
+        assertEquals("0 conn", probing.connText())
+        assertEquals("connecting", probing.copy(downloadedBytes = 0).connText())
+        assertEquals("Shared", probing.linkTag)
+        assertTrue(probing.describe().contains("3 MB") && probing.describe().contains("0 conn"))
+        assertNull(DownloadItem("t", "x", null, DownloadStatus.QUEUED, 0.0, 1, 0, 0, 0, 0).linkTag)
+        assertEquals(LinkOrigin.SHARED, LinkOrigin.of("Shared"))
+        assertEquals(LinkOrigin.LINK, LinkOrigin.of(null))
     }
 }

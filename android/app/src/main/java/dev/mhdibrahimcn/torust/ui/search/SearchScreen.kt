@@ -457,7 +457,7 @@ private fun LinkRow(kind: InputKind, onClick: () -> Unit) {
             when (kind) {
                 InputKind.MAGNET, InputKind.INFO_HASH -> "Add this magnet"
                 InputKind.TORRENT_URL -> "Add this .torrent link"
-                else -> "Add this link"
+                else -> "Download this link"
             },
             style = TType.bodyLarge.copy(fontWeight = FontWeight.SemiBold), color = TColors.orangeText,
         )

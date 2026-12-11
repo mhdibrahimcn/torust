@@ -58,11 +58,19 @@ object InputParser {
 
     private fun decode(s: String): String = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
 
-    /** Finds a magnet or URL inside shared text ("Check this out: magnet:?xt=..."). */
+    /**
+     * Finds a magnet or URL inside shared text ("Check this out: magnet:?xt=...", Chrome's
+     * "Page title\nhttps://..."). Sentence punctuation around a link is dropped.
+     */
     fun extractLink(text: String): String? {
-        val tokens = text.split(Regex("\\s+"))
+        val tokens = text.split(Regex("\\s+")).map { it.trimStart('(', '<', '"', '\'', '[').trimEnd(*TRAILING) }
         return tokens.firstOrNull { it.startsWith("magnet:?", true) }
             ?: tokens.firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }
             ?: text.trim().takeIf { parse(it).kind == InputKind.INFO_HASH }
     }
+
+    private val TRAILING = charArrayOf('.', ',', ';', ':', '!', '?', ')', '>', '"', '\'', ']')
+
+    /** The link without its #fragment, for duplicate checks. */
+    fun sameLink(a: String, b: String): Boolean = a.trim().substringBefore('#') == b.trim().substringBefore('#')
 }

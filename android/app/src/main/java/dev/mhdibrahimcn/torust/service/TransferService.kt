@@ -41,6 +41,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 class TransferService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val knownHistory = mutableSetOf<String>()
+    /** Direct downloads already finished (they stay in the downloads list, not history). */
+    private val knownLinksDone = mutableSetOf<String>()
     @Volatile private var timedOut = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -63,6 +65,7 @@ class TransferService : Service() {
         }
         NotificationManagerCompat.from(this).cancel(WAITING_ID)
         knownHistory += c.repository.history.value.map { it.id }
+        knownLinksDone += NotificationText.finishedLinks(c.repository.downloads.value)
         scope.launch {
             val since = System.currentTimeMillis()
             while (isActive) {
@@ -96,6 +99,14 @@ class TransferService : Service() {
                 h.filter { it.id !in knownHistory }.forEach { item ->
                     knownHistory += item.id
                     notify(item.id.hashCode(), completed(item.name))
+                }
+            }
+        }
+        scope.launch {
+            c.repository.downloads.collect { list ->
+                NotificationText.finishedLinks(list).filter { it !in knownLinksDone }.forEach { id ->
+                    knownLinksDone += id
+                    list.firstOrNull { it.id == id }?.let { notify(id.hashCode(), completed(it.name)) }
                 }
             }
         }
@@ -253,6 +264,10 @@ object NotificationText {
         val seeding: Boolean,
     )
 
+    /** Ids of direct downloads that are done (they stay in the downloads list). */
+    fun finishedLinks(downloads: List<DownloadItem>): List<String> =
+        downloads.filter { it.isLink && it.status == DownloadStatus.COMPLETED }.map { it.id }
+
     fun ongoing(downloads: List<DownloadItem>, seeds: List<SeedItem>, reason: RuleReason?): Content {
         val active = downloads.filter { it.status == DownloadStatus.DOWNLOADING }
         val seeding = seeds.filter { it.status == SeedStatus.SEEDING }
@@ -264,16 +279,20 @@ object NotificationText {
             val t = "Seeding ${seeding.size}"
             return Content(t, t, "Seeding ${seeding.size} · ↑ ${Fmt.rate(up)}", null, false, seeding.isNotEmpty())
         }
-        val total = active.sumOf { it.totalBytes }
-        val done = active.sumOf { it.downloadedBytes }
+        // Direct downloads of unknown size count toward speed, not toward the percentage.
+        val sized = active.filter { it.totalBytes > 0 }
+        val total = sized.sumOf { it.totalBytes }
+        val done = sized.sumOf { it.downloadedBytes }
         val p = if (total > 0) done.toDouble() / total else 0.0
         val down = active.sumOf { it.speedBps }
-        val eta = if (down > 0) (total - done) / down else null
+        val eta = if (down > 0 && total > 0) (total - done) / down else null
         val title = "${active.size} downloading · ${Fmt.percent(p)}"
         val expanded = active.first().name + if (active.size > 1) " and ${active.size - 1} more" else ""
         val text = buildString {
             append("↓ ${Fmt.rate(down)} · ↑ ${Fmt.rate(up)}")
             if (eta != null) append(" · ${Fmt.etaShort(eta)}")
+            val conns = active.sumOf { it.http?.connections ?: 0 }
+            if (conns > 0) append(" · $conns conn")
         }
         return Content(title, expanded, text, p, true, seeding.isNotEmpty())
     }

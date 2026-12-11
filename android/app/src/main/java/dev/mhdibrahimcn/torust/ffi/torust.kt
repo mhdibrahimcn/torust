@@ -673,6 +673,12 @@ internal interface UniffiCallbackInterfaceSnapshotListenerMethod1 : com.sun.jna.
 internal interface UniffiCallbackInterfaceSnapshotListenerMethod2 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceSnapshotListenerMethod3 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceSnapshotListenerMethod4 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 @Structure.FieldOrder("onEvent", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceSearchListener(
     @JvmField internal var `onEvent`: UniffiCallbackInterfaceSearchListenerMethod0? = null,
@@ -689,28 +695,50 @@ internal open class UniffiVTableCallbackInterfaceSearchListener(
     }
 
 }
-@Structure.FieldOrder("onSnapshot", "onCompleted", "onFailed", "uniffiFree")
+@Structure.FieldOrder("onSnapshot", "onCompleted", "onFailed", "onHttpCompleted", "onHttpFailed", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceSnapshotListener(
     @JvmField internal var `onSnapshot`: UniffiCallbackInterfaceSnapshotListenerMethod0? = null,
     @JvmField internal var `onCompleted`: UniffiCallbackInterfaceSnapshotListenerMethod1? = null,
     @JvmField internal var `onFailed`: UniffiCallbackInterfaceSnapshotListenerMethod2? = null,
+    @JvmField internal var `onHttpCompleted`: UniffiCallbackInterfaceSnapshotListenerMethod3? = null,
+    @JvmField internal var `onHttpFailed`: UniffiCallbackInterfaceSnapshotListenerMethod4? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
         `onSnapshot`: UniffiCallbackInterfaceSnapshotListenerMethod0? = null,
         `onCompleted`: UniffiCallbackInterfaceSnapshotListenerMethod1? = null,
         `onFailed`: UniffiCallbackInterfaceSnapshotListenerMethod2? = null,
+        `onHttpCompleted`: UniffiCallbackInterfaceSnapshotListenerMethod3? = null,
+        `onHttpFailed`: UniffiCallbackInterfaceSnapshotListenerMethod4? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceSnapshotListener(`onSnapshot`,`onCompleted`,`onFailed`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfaceSnapshotListener(`onSnapshot`,`onCompleted`,`onFailed`,`onHttpCompleted`,`onHttpFailed`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceSnapshotListener) {
         `onSnapshot` = other.`onSnapshot`
         `onCompleted` = other.`onCompleted`
         `onFailed` = other.`onFailed`
+        `onHttpCompleted` = other.`onHttpCompleted`
+        `onHttpFailed` = other.`onHttpFailed`
         `uniffiFree` = other.`uniffiFree`
     }
 
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -850,15 +878,31 @@ fun uniffi_torust_mobile_checksum_method_snapshotlistener_on_completed(
 ): Short
 fun uniffi_torust_mobile_checksum_method_snapshotlistener_on_failed(
 ): Short
+fun uniffi_torust_mobile_checksum_method_snapshotlistener_on_http_completed(
+): Short
+fun uniffi_torust_mobile_checksum_method_snapshotlistener_on_http_failed(
+): Short
 fun uniffi_torust_mobile_checksum_method_subscription_cancel(
 ): Short
 fun uniffi_torust_mobile_checksum_method_torustengine_add(
+): Short
+fun uniffi_torust_mobile_checksum_method_torustengine_add_http(
 ): Short
 fun uniffi_torust_mobile_checksum_method_torustengine_add_torrent_bytes(
 ): Short
 fun uniffi_torust_mobile_checksum_method_torustengine_cancel_search(
 ): Short
 fun uniffi_torust_mobile_checksum_method_torustengine_clear_history(
+): Short
+fun uniffi_torust_mobile_checksum_method_torustengine_http_cancel(
+): Short
+fun uniffi_torust_mobile_checksum_method_torustengine_http_pause(
+): Short
+fun uniffi_torust_mobile_checksum_method_torustengine_http_remove(
+): Short
+fun uniffi_torust_mobile_checksum_method_torustengine_http_resume(
+): Short
+fun uniffi_torust_mobile_checksum_method_torustengine_http_retry(
 ): Short
 fun uniffi_torust_mobile_checksum_method_torustengine_is_ready(
 ): Short
@@ -961,6 +1005,10 @@ fun uniffi_torust_mobile_fn_method_snapshotlistener_on_completed(`ptr`: Pointer,
 ): Unit
 fun uniffi_torust_mobile_fn_method_snapshotlistener_on_failed(`ptr`: Pointer,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_torust_mobile_fn_method_snapshotlistener_on_http_completed(`ptr`: Pointer,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_torust_mobile_fn_method_snapshotlistener_on_http_failed(`ptr`: Pointer,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_torust_mobile_fn_clone_subscription(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Pointer
 fun uniffi_torust_mobile_fn_free_subscription(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -975,12 +1023,24 @@ fun uniffi_torust_mobile_fn_constructor_torustengine_new(`dataDir`: RustBuffer.B
 ): Pointer
 fun uniffi_torust_mobile_fn_method_torustengine_add(`ptr`: Pointer,`input`: RustBuffer.ByValue,`dir`: RustBuffer.ByValue,
 ): Long
+fun uniffi_torust_mobile_fn_method_torustengine_add_http(`ptr`: Pointer,`url`: RustBuffer.ByValue,`filename`: RustBuffer.ByValue,`referrer`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,
+): Long
 fun uniffi_torust_mobile_fn_method_torustengine_add_torrent_bytes(`ptr`: Pointer,`bytes`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,
 ): Long
 fun uniffi_torust_mobile_fn_method_torustengine_cancel_search(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_torust_mobile_fn_method_torustengine_clear_history(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_torust_mobile_fn_method_torustengine_http_cancel(`ptr`: Pointer,`id`: RustBuffer.ByValue,
+): Long
+fun uniffi_torust_mobile_fn_method_torustengine_http_pause(`ptr`: Pointer,`id`: RustBuffer.ByValue,
+): Long
+fun uniffi_torust_mobile_fn_method_torustengine_http_remove(`ptr`: Pointer,`id`: RustBuffer.ByValue,`deleteFiles`: Byte,
+): Long
+fun uniffi_torust_mobile_fn_method_torustengine_http_resume(`ptr`: Pointer,`id`: RustBuffer.ByValue,
+): Long
+fun uniffi_torust_mobile_fn_method_torustengine_http_retry(`ptr`: Pointer,`id`: RustBuffer.ByValue,
+): Long
 fun uniffi_torust_mobile_fn_method_torustengine_is_ready(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_torust_mobile_fn_method_torustengine_pause(`ptr`: Pointer,`id`: RustBuffer.ByValue,
@@ -1147,10 +1207,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_torust_mobile_checksum_method_snapshotlistener_on_failed() != 10146.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_torust_mobile_checksum_method_snapshotlistener_on_http_completed() != 53813.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_snapshotlistener_on_http_failed() != 54316.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_torust_mobile_checksum_method_subscription_cancel() != 12544.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_torust_mobile_checksum_method_torustengine_add() != 47294.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_torustengine_add_http() != 26778.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_torust_mobile_checksum_method_torustengine_add_torrent_bytes() != 60123.toShort()) {
@@ -1160,6 +1229,21 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_torust_mobile_checksum_method_torustengine_clear_history() != 28212.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_torustengine_http_cancel() != 34801.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_torustengine_http_pause() != 44028.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_torustengine_http_remove() != 6914.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_torustengine_http_resume() != 32053.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_torustengine_http_retry() != 48151.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_torust_mobile_checksum_method_torustengine_is_ready() != 55008.toShort()) {
@@ -2001,6 +2085,16 @@ public interface SnapshotListener {
     
     fun `onFailed`(`id`: kotlin.String, `name`: kotlin.String, `error`: kotlin.String)
     
+    /**
+     * A direct download finished; `path` is the saved file.
+     */
+    fun `onHttpCompleted`(`id`: kotlin.String, `name`: kotlin.String, `path`: kotlin.String)
+    
+    /**
+     * A direct download failed (not called for a user cancel).
+     */
+    fun `onHttpFailed`(`id`: kotlin.String, `name`: kotlin.String, `error`: kotlin.String)
+    
     companion object
 }
 
@@ -2126,6 +2220,34 @@ open class SnapshotListenerImpl: Disposable, AutoCloseable, SnapshotListener
     
 
     
+    /**
+     * A direct download finished; `path` is the saved file.
+     */override fun `onHttpCompleted`(`id`: kotlin.String, `name`: kotlin.String, `path`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_snapshotlistener_on_http_completed(
+        it, FfiConverterString.lower(`id`),FfiConverterString.lower(`name`),FfiConverterString.lower(`path`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * A direct download failed (not called for a user cancel).
+     */override fun `onHttpFailed`(`id`: kotlin.String, `name`: kotlin.String, `error`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_snapshotlistener_on_http_failed(
+        it, FfiConverterString.lower(`id`),FfiConverterString.lower(`name`),FfiConverterString.lower(`error`),_status)
+}
+    }
+    
+    
+
+    
 
     
     
@@ -2175,6 +2297,34 @@ internal object uniffiCallbackInterfaceSnapshotListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
+    internal object `onHttpCompleted`: UniffiCallbackInterfaceSnapshotListenerMethod3 {
+        override fun callback(`uniffiHandle`: Long,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeSnapshotListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onHttpCompleted`(
+                    FfiConverterString.lift(`id`),
+                    FfiConverterString.lift(`name`),
+                    FfiConverterString.lift(`path`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onHttpFailed`: UniffiCallbackInterfaceSnapshotListenerMethod4 {
+        override fun callback(`uniffiHandle`: Long,`id`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeSnapshotListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onHttpFailed`(
+                    FfiConverterString.lift(`id`),
+                    FfiConverterString.lift(`name`),
+                    FfiConverterString.lift(`error`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
 
     internal object uniffiFree: UniffiCallbackInterfaceFree {
         override fun callback(handle: Long) {
@@ -2186,6 +2336,8 @@ internal object uniffiCallbackInterfaceSnapshotListener {
         `onSnapshot`,
         `onCompleted`,
         `onFailed`,
+        `onHttpCompleted`,
+        `onHttpFailed`,
         uniffiFree,
     )
 
@@ -2574,6 +2726,15 @@ public interface TorustEngineInterface {
     suspend fun `add`(`input`: kotlin.String, `dir`: kotlin.String?): AddResult
     
     /**
+     * Queue a direct download of an http(s) link into the settings' download
+     * dir. `filename` overrides the name from the server / link;
+     * `source` tags where the link came from ("link", "shared"; default
+     * "link"). The same link while still queued / running / paused is a
+     * `Duplicate`.
+     */
+    suspend fun `addHttp`(`url`: kotlin.String, `filename`: kotlin.String?, `referrer`: kotlin.String?, `source`: kotlin.String?): AddResult
+    
+    /**
      * Raw .torrent file contents (e.g. read from a content:// uri).
      */
     suspend fun `addTorrentBytes`(`bytes`: kotlin.ByteArray, `name`: kotlin.String?): AddResult
@@ -2584,6 +2745,34 @@ public interface TorustEngineInterface {
     fun `cancelSearch`()
     
     fun `clearHistory`()
+    
+    /**
+     * Stop and discard the partial data; the row stays as failed
+     * ("cancelled") so it can be retried.
+     */
+    suspend fun `httpCancel`(`id`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Pause a queued or running direct download (progress kept when the
+     * server takes ranges). False when nothing changed.
+     */
+    suspend fun `httpPause`(`id`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Drop the row; `delete_files` also deletes the file or partial data.
+     */
+    suspend fun `httpRemove`(`id`: kotlin.String, `deleteFiles`: kotlin.Boolean): kotlin.Boolean
+    
+    /**
+     * Queue a paused download again.
+     */
+    suspend fun `httpResume`(`id`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Start a failed (or paused) download again, from its saved progress
+     * when the file is unchanged.
+     */
+    suspend fun `httpRetry`(`id`: kotlin.String): kotlin.Boolean
     
     /**
      * True once the queue runs; false while starting or after a failure.
@@ -2765,6 +2954,34 @@ open class TorustEngine: Disposable, AutoCloseable, TorustEngineInterface
 
     
     /**
+     * Queue a direct download of an http(s) link into the settings' download
+     * dir. `filename` overrides the name from the server / link;
+     * `source` tags where the link came from ("link", "shared"; default
+     * "link"). The same link while still queued / running / paused is a
+     * `Duplicate`.
+     */
+    @Throws(TorustException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `addHttp`(`url`: kotlin.String, `filename`: kotlin.String?, `referrer`: kotlin.String?, `source`: kotlin.String?) : AddResult {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_torustengine_add_http(
+                thisPtr,
+                FfiConverterString.lower(`url`),FfiConverterOptionalString.lower(`filename`),FfiConverterOptionalString.lower(`referrer`),FfiConverterOptionalString.lower(`source`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeAddResult.lift(it) },
+        // Error FFI converter
+        TorustException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Raw .torrent file contents (e.g. read from a content:// uri).
      */
     @Throws(TorustException::class)
@@ -2811,6 +3028,129 @@ open class TorustEngine: Disposable, AutoCloseable, TorustEngineInterface
     }
     
     
+
+    
+    /**
+     * Stop and discard the partial data; the row stays as failed
+     * ("cancelled") so it can be retried.
+     */
+    @Throws(TorustException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `httpCancel`(`id`: kotlin.String) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_torustengine_http_cancel(
+                thisPtr,
+                FfiConverterString.lower(`id`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        TorustException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Pause a queued or running direct download (progress kept when the
+     * server takes ranges). False when nothing changed.
+     */
+    @Throws(TorustException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `httpPause`(`id`: kotlin.String) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_torustengine_http_pause(
+                thisPtr,
+                FfiConverterString.lower(`id`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        TorustException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Drop the row; `delete_files` also deletes the file or partial data.
+     */
+    @Throws(TorustException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `httpRemove`(`id`: kotlin.String, `deleteFiles`: kotlin.Boolean) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_torustengine_http_remove(
+                thisPtr,
+                FfiConverterString.lower(`id`),FfiConverterBoolean.lower(`deleteFiles`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        TorustException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Queue a paused download again.
+     */
+    @Throws(TorustException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `httpResume`(`id`: kotlin.String) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_torustengine_http_resume(
+                thisPtr,
+                FfiConverterString.lower(`id`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        TorustException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Start a failed (or paused) download again, from its saved progress
+     * when the file is unchanged.
+     */
+    @Throws(TorustException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `httpRetry`(`id`: kotlin.String) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_torustengine_http_retry(
+                thisPtr,
+                FfiConverterString.lower(`id`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        TorustException.ErrorHandler,
+    )
+    }
 
     
     /**
@@ -3294,6 +3634,133 @@ public object FfiConverterTypeHistoryItem: FfiConverterRustBuffer<HistoryItem> {
 
 
 
+/**
+ * One direct HTTP/HTTPS download (`TorustEngine::add_http`). Ids are 12 hex
+ * characters, so they never collide with a torrent's 40-char info hash.
+ */
+data class HttpDownload (
+    var `id`: kotlin.String, 
+    /**
+     * The file name (final once the server named it), else from the link.
+     */
+    var `name`: kotlin.String, 
+    var `url`: kotlin.String, 
+    /**
+     * The link's host without "www.".
+     */
+    var `host`: kotlin.String, 
+    /**
+     * Where the link came from: "link" (typed / pasted), "shared" (share
+     * sheet), or what the app passed to add_http.
+     */
+    var `source`: kotlin.String, 
+    var `status`: DownloadStatus, 
+    var `downloadedBytes`: kotlin.ULong, 
+    /**
+     * None until the server reported a size (or never, for chunked bodies).
+     */
+    var `totalBytes`: kotlin.ULong?, 
+    var `speedBps`: kotlin.ULong, 
+    var `etaSeconds`: kotlin.ULong?, 
+    /**
+     * Connections open right now (0 unless downloading).
+     */
+    var `connections`: kotlin.UInt, 
+    /**
+     * The server takes byte ranges: pausing keeps the progress.
+     */
+    var `resumable`: kotlin.Boolean, 
+    /**
+     * Folder the file is saved in.
+     */
+    var `dir`: kotlin.String, 
+    /**
+     * The finished file, or where it will be once the name is known.
+     */
+    var `savedPath`: kotlin.String?, 
+    var `error`: kotlin.String?, 
+    /**
+     * unix ms
+     */
+    var `addedAt`: kotlin.Long, 
+    /**
+     * unix ms
+     */
+    var `completedAt`: kotlin.Long?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHttpDownload: FfiConverterRustBuffer<HttpDownload> {
+    override fun read(buf: ByteBuffer): HttpDownload {
+        return HttpDownload(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeDownloadStatus.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterOptionalLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: HttpDownload) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`url`) +
+            FfiConverterString.allocationSize(value.`host`) +
+            FfiConverterString.allocationSize(value.`source`) +
+            FfiConverterTypeDownloadStatus.allocationSize(value.`status`) +
+            FfiConverterULong.allocationSize(value.`downloadedBytes`) +
+            FfiConverterOptionalULong.allocationSize(value.`totalBytes`) +
+            FfiConverterULong.allocationSize(value.`speedBps`) +
+            FfiConverterOptionalULong.allocationSize(value.`etaSeconds`) +
+            FfiConverterUInt.allocationSize(value.`connections`) +
+            FfiConverterBoolean.allocationSize(value.`resumable`) +
+            FfiConverterString.allocationSize(value.`dir`) +
+            FfiConverterOptionalString.allocationSize(value.`savedPath`) +
+            FfiConverterOptionalString.allocationSize(value.`error`) +
+            FfiConverterLong.allocationSize(value.`addedAt`) +
+            FfiConverterOptionalLong.allocationSize(value.`completedAt`)
+    )
+
+    override fun write(value: HttpDownload, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`url`, buf)
+            FfiConverterString.write(value.`host`, buf)
+            FfiConverterString.write(value.`source`, buf)
+            FfiConverterTypeDownloadStatus.write(value.`status`, buf)
+            FfiConverterULong.write(value.`downloadedBytes`, buf)
+            FfiConverterOptionalULong.write(value.`totalBytes`, buf)
+            FfiConverterULong.write(value.`speedBps`, buf)
+            FfiConverterOptionalULong.write(value.`etaSeconds`, buf)
+            FfiConverterUInt.write(value.`connections`, buf)
+            FfiConverterBoolean.write(value.`resumable`, buf)
+            FfiConverterString.write(value.`dir`, buf)
+            FfiConverterOptionalString.write(value.`savedPath`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+            FfiConverterLong.write(value.`addedAt`, buf)
+            FfiConverterOptionalLong.write(value.`completedAt`, buf)
+    }
+}
+
+
+
 data class SearchResult (
     /**
      * Lowercase hex info hash, or "link:<url>" for rows that only have a
@@ -3449,7 +3916,17 @@ data class Settings (
     /**
      * Extra trackers added to every magnet (udp/http/https/ws/wss).
      */
-    var `trackers`: List<kotlin.String>
+    var `trackers`: List<kotlin.String>, 
+    /**
+     * Connections per direct download, 1-32 (config.json `httpConnections`,
+     * shared with the desktop app). Applies to downloads started afterwards.
+     */
+    var `httpConnections`: kotlin.UInt, 
+    /**
+     * Cap for all direct downloads together, bytes per second; 0 = no limit
+     * (config.json `httpSpeedLimit`).
+     */
+    var `httpSpeedLimit`: kotlin.ULong
 ) {
     
     companion object
@@ -3466,6 +3943,8 @@ public object FfiConverterTypeSettings: FfiConverterRustBuffer<Settings> {
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterSequenceString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -3474,7 +3953,9 @@ public object FfiConverterTypeSettings: FfiConverterRustBuffer<Settings> {
             FfiConverterUInt.allocationSize(value.`maxDownloads`) +
             FfiConverterUInt.allocationSize(value.`seedMinutes`) +
             FfiConverterBoolean.allocationSize(value.`wifiOnly`) +
-            FfiConverterSequenceString.allocationSize(value.`trackers`)
+            FfiConverterSequenceString.allocationSize(value.`trackers`) +
+            FfiConverterUInt.allocationSize(value.`httpConnections`) +
+            FfiConverterULong.allocationSize(value.`httpSpeedLimit`)
     )
 
     override fun write(value: Settings, buf: ByteBuffer) {
@@ -3483,6 +3964,8 @@ public object FfiConverterTypeSettings: FfiConverterRustBuffer<Settings> {
             FfiConverterUInt.write(value.`seedMinutes`, buf)
             FfiConverterBoolean.write(value.`wifiOnly`, buf)
             FfiConverterSequenceString.write(value.`trackers`, buf)
+            FfiConverterUInt.write(value.`httpConnections`, buf)
+            FfiConverterULong.write(value.`httpSpeedLimit`, buf)
     }
 }
 
@@ -3491,7 +3974,12 @@ public object FfiConverterTypeSettings: FfiConverterRustBuffer<Settings> {
 data class Snapshot (
     var `downloads`: List<DownloadItem>, 
     var `seeds`: List<SeedItem>, 
-    var `history`: List<HistoryItem>
+    var `history`: List<HistoryItem>, 
+    /**
+     * Direct downloads, in add order. Finished ones stay here (Completed)
+     * until removed.
+     */
+    var `http`: List<HttpDownload>
 ) {
     
     companion object
@@ -3506,19 +3994,22 @@ public object FfiConverterTypeSnapshot: FfiConverterRustBuffer<Snapshot> {
             FfiConverterSequenceTypeDownloadItem.read(buf),
             FfiConverterSequenceTypeSeedItem.read(buf),
             FfiConverterSequenceTypeHistoryItem.read(buf),
+            FfiConverterSequenceTypeHttpDownload.read(buf),
         )
     }
 
     override fun allocationSize(value: Snapshot) = (
             FfiConverterSequenceTypeDownloadItem.allocationSize(value.`downloads`) +
             FfiConverterSequenceTypeSeedItem.allocationSize(value.`seeds`) +
-            FfiConverterSequenceTypeHistoryItem.allocationSize(value.`history`)
+            FfiConverterSequenceTypeHistoryItem.allocationSize(value.`history`) +
+            FfiConverterSequenceTypeHttpDownload.allocationSize(value.`http`)
     )
 
     override fun write(value: Snapshot, buf: ByteBuffer) {
             FfiConverterSequenceTypeDownloadItem.write(value.`downloads`, buf)
             FfiConverterSequenceTypeSeedItem.write(value.`seeds`, buf)
             FfiConverterSequenceTypeHistoryItem.write(value.`history`, buf)
+            FfiConverterSequenceTypeHttpDownload.write(value.`http`, buf)
     }
 }
 
@@ -4200,6 +4691,34 @@ public object FfiConverterSequenceTypeHistoryItem: FfiConverterRustBuffer<List<H
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeHistoryItem.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeHttpDownload: FfiConverterRustBuffer<List<HttpDownload>> {
+    override fun read(buf: ByteBuffer): List<HttpDownload> {
+        val len = buf.getInt()
+        return List<HttpDownload>(len) {
+            FfiConverterTypeHttpDownload.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<HttpDownload>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeHttpDownload.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<HttpDownload>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeHttpDownload.write(it, buf)
         }
     }
 }

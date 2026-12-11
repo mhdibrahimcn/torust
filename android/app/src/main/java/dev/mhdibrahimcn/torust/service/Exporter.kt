@@ -28,6 +28,27 @@ object Exporter {
         StatFs(f.absolutePath).availableBytes
     }.getOrDefault(0L)
 
+    /** FileProvider authority (see AndroidManifest.xml / res/xml/file_paths.xml). */
+    fun authority(context: Context) = "${context.packageName}.files"
+
+    /**
+     * Opens a finished file in whatever app handles its type, through a content:// uri.
+     * Returns an error message for the snackbar, or null when an app was started.
+     */
+    fun open(context: Context, file: File): String? {
+        if (!file.isFile) return "Nothing on disk for ${file.name}"
+        val uri = runCatching { androidx.core.content.FileProvider.getUriForFile(context, authority(context), file) }
+            .getOrElse { return "Can't share ${file.name} from here" }
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+        val view = android.content.Intent(android.content.Intent.ACTION_VIEW)
+            .setDataAndType(uri, mime)
+            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(android.content.Intent.createChooser(view, "Open ${file.name}").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            null
+        }.getOrElse { "No app opens ${file.name}" }
+    }
+
     /** Copies [name] (file or folder) from [dir] into Downloads/torust. Returns the number of files copied. */
     suspend fun exportToDownloads(context: Context, dir: String, name: String): Int = withContext(Dispatchers.IO) {
         val src = File(dir, name)

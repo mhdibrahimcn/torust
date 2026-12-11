@@ -96,6 +96,7 @@ import dev.mhdibrahimcn.torust.ui.theme.TColors
 import dev.mhdibrahimcn.torust.ui.theme.TShapes
 import dev.mhdibrahimcn.torust.ui.theme.TType
 import kotlinx.coroutines.launch
+import java.io.File
 
 enum class Tab(val route: String, val label: String, val icon: ImageVector) {
     SEARCH("search", "Search", Lucide.Search),
@@ -398,11 +399,28 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
                         )
                     },
                     export = {
-                        val itemDir = when (detail) {
-                            is DetailItem.Download -> detail.d.dir
-                            is DetailItem.Seed -> detail.s.dir
+                        val saved = (detail as? DetailItem.Download)?.d?.http?.savedPath?.let(::File)
+                        if (saved != null) {
+                            // A direct download: the finished file itself.
+                            export(saved.parent, saved.name)
+                        } else {
+                            val itemDir = when (detail) {
+                                is DetailItem.Download -> detail.d.dir
+                                is DetailItem.Seed -> detail.s.dir
+                            }
+                            export(itemDir, detail.name)
                         }
-                        export(itemDir, detail.name)
+                    },
+                    copyLink = {
+                        (detail as? DetailItem.Download)?.d?.http?.url?.let {
+                            clipboard.setText(AnnotatedString(it))
+                            Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    open = {
+                        val path = (detail as? DetailItem.Download)?.d?.http?.savedPath
+                        val msg = if (path == null) "Nothing on disk yet" else Exporter.open(context, File(path))
+                        if (msg != null) scope.launch { snackbar.showSnackbar(msg) }
                     },
                 ),
             )
@@ -414,7 +432,7 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
 /** Saves an [AddRequest]; .torrent bytes only when small enough for the saved-state Bundle. */
 private val AddRequestSaver = androidx.compose.runtime.saveable.Saver<AddRequest?, Any>(
     save = { r ->
-        r?.let { arrayListOf<Any?>(it.text, it.torrentName, it.torrentBytes?.takeIf { b -> b.size <= 256 * 1024 }) }
+        r?.let { arrayListOf<Any?>(it.text, it.torrentName, it.torrentBytes?.takeIf { b -> b.size <= 256 * 1024 }, it.origin.tag) }
     },
     restore = { v ->
         @Suppress("UNCHECKED_CAST")
@@ -422,7 +440,7 @@ private val AddRequestSaver = androidx.compose.runtime.saveable.Saver<AddRequest
         val bytes = l[2] as ByteArray?
         val text = l[0] as String
         if (bytes == null && text.isEmpty() && l[1] != null) null // large .torrent: can't restore it
-        else AddRequest(text = text, torrentName = l[1] as String?, torrentBytes = bytes)
+        else AddRequest(text = text, torrentName = l[1] as String?, torrentBytes = bytes, origin = dev.mhdibrahimcn.torust.LinkOrigin.of(l.getOrNull(3) as String?))
     },
 )
 

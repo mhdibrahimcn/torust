@@ -6,6 +6,8 @@ import dev.mhdibrahimcn.torust.Category
 import dev.mhdibrahimcn.torust.DownloadItem
 import dev.mhdibrahimcn.torust.DownloadStatus
 import dev.mhdibrahimcn.torust.HistoryItem
+import dev.mhdibrahimcn.torust.HttpInfo
+import dev.mhdibrahimcn.torust.LinkOrigin
 import dev.mhdibrahimcn.torust.SearchEvent
 import dev.mhdibrahimcn.torust.SearchResult
 import dev.mhdibrahimcn.torust.SeedItem
@@ -62,6 +64,11 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
             Log.w(TAG, "download failed: $name: $error")
             _failures.tryEmit(Triple(id, name, error))
         }
+        override fun onHttpCompleted(id: String, name: String, path: String) {}
+        override fun onHttpFailed(id: String, name: String, error: String) {
+            Log.w(TAG, "direct download failed: $name: $error")
+            _failures.tryEmit(Triple(DownloadItem.LINK_KEY + id, name, error))
+        }
     })
 
     init {
@@ -80,7 +87,9 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
         val gone = recentlyRemoved.keys
         _seeds.value = s.seeds.filter { it.id !in gone }.map { it.toApp() }
         _history.value = s.history.map { it.toApp() }
-        _downloads.value = s.downloads.filter { it.id !in gone }.map { it.toApp() }
+        // Direct downloads share the list with torrents (ids prefixed with LINK_KEY).
+        _downloads.value = s.downloads.filter { it.id !in gone }.map { it.toApp() } +
+            s.http.map { it.toApp() }.filter { it.id !in gone }
         if (!_ready.value) _ready.value = engine.isReady()
     }
 
@@ -114,41 +123,74 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
         engine.addTorrentBytes(bytes, name)
     }
 
-    private inline fun addResult(block: () -> dev.mhdibrahimcn.torust.ffi.AddResult): AddResult = try {
+    override suspend fun addLink(url: String, fileName: String?, referrer: String?, origin: LinkOrigin): AddResult {
+        val r = addResult(DownloadItem.LINK_KEY) {
+            engine.addHttp(url.trim(), fileName?.takeIf { it.isNotBlank() }, referrer?.takeIf { it.isNotBlank() }, origin.tag)
+        }
+        // Show the new row at once instead of on the next push.
+        if (r is AddResult.Added) publish(engine.snapshot())
+        return r
+    }
+
+    /** [prefix]: what the app puts before the engine's id ([DownloadItem.LINK_KEY] for direct downloads). */
+    private inline fun addResult(prefix: String = "", block: () -> dev.mhdibrahimcn.torust.ffi.AddResult): AddResult = try {
         when (val r = block()) {
             is dev.mhdibrahimcn.torust.ffi.AddResult.Added -> {
-                synchronized(this) { recentlyRemoved.remove(r.id) }
-                AddResult.Added(r.id, r.name)
+                synchronized(this) { recentlyRemoved.remove(prefix + r.id) }
+                AddResult.Added(prefix + r.id, r.name)
             }
             is dev.mhdibrahimcn.torust.ffi.AddResult.Invalid -> AddResult.Invalid(r.reason)
             is dev.mhdibrahimcn.torust.ffi.AddResult.Duplicate -> {
-                val d = downloads.value.firstOrNull { it.id == r.id }
-                val name = d?.name ?: seeds.value.firstOrNull { it.id == r.id }?.name
-                    ?: history.value.firstOrNull { it.id == r.id }?.name ?: r.id
-                AddResult.Duplicate(r.id, name, d?.progress ?: 1.0)
+                val id = prefix + r.id
+                val d = downloads.value.firstOrNull { it.id == id }
+                val name = d?.name ?: seeds.value.firstOrNull { it.id == id }?.name
+                    ?: history.value.firstOrNull { it.id == id }?.name ?: id
+                AddResult.Duplicate(id, name, d?.progress ?: 1.0)
             }
         }
     } catch (e: TorustException) {
         AddResult.Invalid(e.describe())
     }
 
+    /** The engine id of a direct download row, or null for torrents. */
+    private fun httpId(id: String) = if (id.startsWith(DownloadItem.LINK_KEY)) id.removePrefix(DownloadItem.LINK_KEY) else null
+
     /** Seeds have no pause in the core: pausing one stops seeding, resuming starts it again. */
     private fun isSeed(id: String) = seeds.value.any { it.id == id } && downloads.value.none { it.id == id }
 
     override suspend fun pause(id: String) = guard(Unit) {
         trace("pause", id)
-        if (isSeed(id)) engine.stopSeeding(id) else engine.pause(id)
+        val h = httpId(id)
+        when {
+            h != null -> { engine.httpPause(h); publish(engine.snapshot()) }
+            isSeed(id) -> engine.stopSeeding(id)
+            else -> engine.pause(id)
+        }
     }
 
     override suspend fun resume(id: String) = guard(Unit) {
         trace("resume", id)
-        if (isSeed(id)) engine.startSeeding(id) else engine.resume(id)
+        val h = httpId(id)
+        when {
+            h != null -> { engine.httpResume(h); publish(engine.snapshot()) }
+            isSeed(id) -> engine.startSeeding(id)
+            else -> engine.resume(id)
+        }
     }
 
-    override suspend fun retry(id: String) = guard(Unit) { engine.retry(id) }
+    override suspend fun retry(id: String) = guard(Unit) {
+        val h = httpId(id)
+        if (h != null) {
+            engine.httpRetry(h)
+            publish(engine.snapshot())
+        } else {
+            engine.retry(id)
+        }
+    }
 
     override suspend fun remove(id: String, deleteFiles: Boolean) = guard(Unit) {
-        engine.remove(id, deleteFiles)
+        val h = httpId(id)
+        if (h != null) engine.httpRemove(h, deleteFiles) else engine.remove(id, deleteFiles)
         synchronized(this) { recentlyRemoved[id] = System.currentTimeMillis() }
         publish(engine.snapshot())
     }
@@ -158,7 +200,10 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
     // ---- settings -------------------------------------------------------------------
 
     override suspend fun settings(): Settings = engine.settings().let {
-        Settings(it.downloadDir, it.maxDownloads.toInt(), it.seedMinutes.toInt(), it.wifiOnly, it.trackers)
+        Settings(
+            it.downloadDir, it.maxDownloads.toInt(), it.seedMinutes.toInt(), it.wifiOnly, it.trackers,
+            httpConnections = it.httpConnections.toInt(), httpSpeedLimit = it.httpSpeedLimit.clampToLong(),
+        )
     }
 
     /** Not guarded: callers must learn that the change was not saved. */
@@ -170,6 +215,8 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
                 seedMinutes = s.seedMinutes.coerceAtLeast(0).toUInt(),
                 wifiOnly = s.wifiOnly,
                 trackers = s.trackers,
+                httpConnections = s.httpConnections.coerceIn(1, Settings.MAX_HTTP_CONNECTIONS).toUInt(),
+                httpSpeedLimit = s.httpSpeedLimit.coerceAtLeast(0).toULong(),
             ),
         )
     } catch (e: TorustException) {
@@ -253,6 +300,35 @@ internal fun dev.mhdibrahimcn.torust.ffi.DownloadItem.toApp() = DownloadItem(
     error = error,
     dir = dir.orNullIfBlank(),
 )
+
+internal fun dev.mhdibrahimcn.torust.ffi.HttpDownload.toApp(): DownloadItem {
+    val total = totalBytes?.clampToLong()?.takeIf { it > 0 }
+    val done = downloadedBytes.clampToLong()
+    return DownloadItem(
+        id = DownloadItem.LINK_KEY + id,
+        name = name,
+        source = host.orNullIfBlank(),
+        status = status.toApp(),
+        progress = if (total != null) (done.toDouble() / total).coerceIn(0.0, 1.0) else 0.0,
+        totalBytes = total ?: 0,
+        downloadedBytes = done,
+        speedBps = speedBps.clampToLong(),
+        uploadBps = 0,
+        peers = 0,
+        etaSeconds = etaSeconds?.clampToLong(),
+        error = error,
+        dir = dir.orNullIfBlank(),
+        http = HttpInfo(
+            url = url,
+            host = host,
+            origin = LinkOrigin.of(source),
+            connections = connections.toInt(),
+            resumable = resumable,
+            sizeKnown = total != null,
+            savedPath = savedPath,
+        ),
+    )
+}
 
 internal fun dev.mhdibrahimcn.torust.ffi.SeedItem.toApp() = SeedItem(
     id = id,
