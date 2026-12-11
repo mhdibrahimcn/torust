@@ -7617,6 +7617,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "torust",
  "url",
  "winresource",

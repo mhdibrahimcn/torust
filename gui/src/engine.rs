@@ -148,7 +148,8 @@ pub fn start_http() -> Task<Message> {
     Task::future(async move {
         let cfg = tokio::task::spawn_blocking(HttpConfig::from_config).await.unwrap_or_else(|_| HttpConfig::from_config());
         let m = HttpManager::start(cfg);
-        m.watch_inbox();
+        // Magnets from the browser extension open the picker like any link.
+        m.watch_inbox_with(crate::links::post_claim);
         Message::HttpReady(HttpHandle(m))
     })
 }
@@ -205,8 +206,12 @@ fn link_events() -> impl Stream<Item = Message> {
     iced::stream::channel(16, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
         let Some(mut rx) = crate::links::take_receiver() else { return };
         tokio::spawn(crate::links::serve());
-        while let Some(batch) = rx.recv().await {
-            if out.send(Message::LinksOpened(batch)).await.is_err() {
+        while let Some(posted) = rx.recv().await {
+            let msg = match posted {
+                crate::links::Posted::Links(batch) => Message::LinksOpened(batch),
+                crate::links::Posted::Inbox(url, ack) => Message::InboxLink(url, ack),
+            };
+            if out.send(msg).await.is_err() {
                 break;
             }
         }
@@ -377,19 +382,114 @@ fn loaded(info: torust::sources::torrent_file::TorrentFileInfo) -> LoadedTorrent
     }
 }
 
-async fn add_loaded(q: Queue, t: LoadedTorrent, prefs: Prefs) -> Message {
+async fn add_loaded(q: Queue, t: LoadedTorrent, source: Option<String>, dir: PathBuf, seed_time_ms: Option<u64>) -> Message {
     let label = if t.name.is_empty() { t.info_hash.clone() } else { t.name.clone() };
     let input = AddInput {
         id: t.info_hash,
         name: t.name,
         magnet: t.magnet,
         torrent_bytes: (!t.bytes.is_empty()).then_some(t.bytes),
-        source: None,
+        source,
         size_bytes: (t.size > 0).then_some(t.size),
-        seed_time_ms: prefs.seed_time_ms,
+        seed_time_ms,
         private: Some(t.private),
     };
-    outcome(label, q.add(input, prefs.download_dir).await)
+    outcome(label, q.add(input, dir).await)
+}
+
+/// How long the picker waits for a file list before offering "Add without choosing".
+pub const PICKER_SLOW: Duration = Duration::from_secs(15);
+
+fn read_torrent_file(path: PathBuf) -> impl Future<Output = Result<torust::sources::torrent_file::TorrentFileInfo, String>> {
+    async move {
+        let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let res = tokio::task::spawn_blocking(move || torust::sources::torrent_file::magnet_from_torrent_file(&path)).await.ok().flatten();
+        res.ok_or_else(|| format!("Not a readable .torrent: {shown}"))
+    }
+}
+
+/// A preview failure in the picker's words.
+pub fn preview_error(e: torust::engine::PreviewError) -> String {
+    use torust::engine::PreviewError as E;
+    let secs = torust::engine::PREVIEW_TIMEOUT.as_secs();
+    match e {
+        E::Timeout => format!("No peer sent the file list in {secs} seconds. The torrent may have no seeds right now."),
+        E::Offline => "The torrent network is offline. If torust is bound to a VPN, check that it is connected.".into(),
+        E::Cancelled => "Cancelled".into(),
+        E::Invalid(m) | E::Failed(m) => {
+            let mut c = m.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().chain(c).collect(),
+                None => "Could not read the torrent".into(),
+            }
+        }
+    }
+}
+
+/// The file list for the picker. Dropping the future (abort) stops it.
+async fn preview(q: Queue, source: PickSource) -> Result<TorrentPreview, String> {
+    use torust::engine::PreviewSource;
+    let src = match source {
+        PickSource::Magnet(m) => PreviewSource::Text(m.magnet),
+        PickSource::Link(u) => PreviewSource::Link(u),
+        PickSource::File(p) => PreviewSource::Bytes(read_torrent_file(p).await?.bytes),
+        PickSource::Result(r) if !r.magnet.is_empty() => PreviewSource::Text(r.magnet),
+        PickSource::Result(r) => match r.link {
+            Some(l) => PreviewSource::Link(l),
+            None => return Err("This result has no magnet or .torrent link".into()),
+        },
+    };
+    let token = tokio_util::sync::CancellationToken::new();
+    q.preview(src, torust::engine::PREVIEW_TIMEOUT, token).await.map_err(preview_error)
+}
+
+/// Add every file of a torrent without a picker.
+async fn add_direct(q: Queue, source: PickSource, dir: PathBuf, seed_time_ms: Option<u64>) -> Message {
+    let label = source.label();
+    match source {
+        PickSource::Magnet(m) => {
+            let name = m.name.clone().filter(|n| *n != m.info_hash).unwrap_or_default();
+            let input = AddInput { id: m.info_hash, name, magnet: m.magnet, seed_time_ms, ..Default::default() };
+            outcome(label, q.add(input, dir).await)
+        }
+        PickSource::File(p) => match read_torrent_file(p).await {
+            Ok(info) => add_loaded(q, loaded(info), None, dir, seed_time_ms).await,
+            Err(e) => Message::Added { name: label, result: AddResult::Error(e) },
+        },
+        PickSource::Link(u) => match torust::sources::torrent_file::read_torrent_link(&u).await {
+            Ok(info) => add_loaded(q, loaded(info), None, dir, seed_time_ms).await,
+            Err(e) => Message::Added { name: label, result: AddResult::Error(format!("Link failed: {}", torust::sources::net::error_message(&e))) },
+        },
+        PickSource::Result(r) => {
+            let name = r.name.clone();
+            if r.magnet.is_empty() {
+                let Some(link) = r.link.clone() else {
+                    return Message::Added { name, result: AddResult::Invalid };
+                };
+                return match torust::sources::torrent_file::read_torrent_link(&link).await {
+                    Ok(info) => {
+                        let mut t = loaded(info);
+                        if t.name.is_empty() {
+                            t.name = name;
+                        }
+                        add_loaded(q, t, Some(r.source.clone()), dir, seed_time_ms).await
+                    }
+                    Err(e) => Message::Added { name, result: AddResult::Error(torust::sources::net::error_message(&e)) },
+                };
+            }
+            let input = AddInput {
+                id: if r.info_hash.starts_with(LINK_KEY) { String::new() } else { r.info_hash.clone() },
+                name: r.name.clone(),
+                magnet: r.magnet.clone(),
+                torrent_bytes: None,
+                source: Some(r.source.clone()),
+                size_bytes: (r.size_bytes > 0).then_some(r.size_bytes),
+                seed_time_ms,
+                private: None,
+            };
+            outcome(name, q.add(input, dir).await)
+        }
+    }
 }
 
 /// Bytes free / total on the volume holding `path` (nearest existing ancestor).
@@ -523,69 +623,72 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             None => Task::none(),
         },
         Effect::Search { generation, query } => search(generation, query, demo),
-        Effect::AddMagnet { magnet, source, size } => {
-            let Some(q) = queue else { return not_ready(demo, failed.as_deref()) };
-            let name = magnet.name.clone().filter(|n| *n != magnet.info_hash).unwrap_or_default();
-            let label = if name.is_empty() { magnet.info_hash.clone() } else { name.clone() };
-            let input = AddInput {
-                id: magnet.info_hash.clone(),
-                name,
-                magnet: magnet.magnet.clone(),
-                torrent_bytes: None,
-                source,
-                size_bytes: size,
-                seed_time_ms: prefs.seed_time_ms,
-                private: None,
+        Effect::Preview { gen, source } => {
+            if demo {
+                return Task::done(Message::PickerResolved(gen, Ok(Box::new(crate::demo::preview()))));
+            }
+            let Some(q) = queue else {
+                return Task::done(Message::PickerResolved(gen, Err(not_ready_text(false, failed.as_deref()))));
             };
-            Task::future(async move { outcome(label, q.add(input, prefs.download_dir).await) })
+            Task::future(async move { Message::PickerResolved(gen, preview(q, source).await.map(Box::new)) })
         }
-        Effect::AddResult(r) => {
-            let Some(q) = queue else { return not_ready(demo, failed.as_deref()) };
+        // The app shell aborts the running preview; nothing to do here.
+        Effect::CancelPreview => Task::none(),
+        Effect::PickerSlowLater(gen) => Task::future(async move {
+            tokio::time::sleep(PICKER_SLOW).await;
+            Message::PickerSlow(gen)
+        }),
+        Effect::PickDirFor { gen, start } => Task::future(async move {
+            let mut d = rfd::AsyncFileDialog::new().set_title("Save the download in");
+            if start.is_dir() {
+                d = d.set_directory(&start);
+            }
+            let f = d.pick_folder().await;
+            Message::PickerDirPicked(gen, f.map(|h| h.path().to_path_buf()))
+        }),
+        Effect::CheckDirFor { gen, dir } => {
+            if demo {
+                let free = crate::demo::DISK;
+                return Task::done(Message::PickerDirChecked(gen, dir.clone(), Ok(dir), Some(free)));
+            }
+            let asked = dir.clone();
             Task::future(async move {
-                let name = r.name.clone();
-                if r.magnet.is_empty() {
-                    let Some(link) = r.link.clone() else {
-                        return Message::Added { name, result: AddResult::Invalid };
-                    };
-                    return match torust::sources::torrent_file::read_torrent_link(&link).await {
-                        Ok(info) => {
-                            let mut t = loaded(info);
-                            if t.name.is_empty() {
-                                t.name = name;
-                            }
-                            add_loaded(q, t, prefs).await
-                        }
-                        Err(e) => Message::Added { name, result: AddResult::Error(torust::sources::net::error_message(&e)) },
-                    };
+                let r = tokio::task::spawn_blocking(move || {
+                    let r = torust::config::check_dir(&dir.to_string_lossy());
+                    let disk = r.as_ref().ok().and_then(|d| disk_free(d));
+                    (r, disk)
+                })
+                .await;
+                match r {
+                    Ok((r, disk)) => Message::PickerDirChecked(gen, asked, r, disk),
+                    Err(e) => Message::PickerDirChecked(gen, asked, Err(e.to_string()), None),
                 }
-                let input = AddInput {
-                    id: if r.info_hash.starts_with(LINK_KEY) { String::new() } else { r.info_hash.clone() },
-                    name: r.name.clone(),
-                    magnet: r.magnet.clone(),
-                    torrent_bytes: None,
-                    source: Some(r.source.clone()),
-                    size_bytes: (r.size_bytes > 0).then_some(r.size_bytes),
-                    seed_time_ms: prefs.seed_time_ms,
-                    private: None,
-                };
-                outcome(name, q.add(input, prefs.download_dir).await)
             })
         }
-        Effect::AddTorrent(t) => {
+        Effect::AddPicked { preview, source, dir, only_files } => {
             let Some(q) = queue else { return not_ready(demo, failed.as_deref()) };
-            Task::future(add_loaded(q, t.0, prefs))
+            let p = *preview;
+            let label = if p.name.is_empty() { p.info_hash.clone() } else { p.name.clone() };
+            let total: u64 = match &only_files {
+                Some(ids) => p.files.iter().filter(|f| ids.contains(&f.index)).map(|f| f.size).sum(),
+                None => p.total_bytes,
+            };
+            let input = AddInput {
+                id: p.info_hash,
+                name: p.name,
+                magnet: p.magnet,
+                torrent_bytes: (!p.torrent_bytes.is_empty()).then_some(p.torrent_bytes),
+                source,
+                size_bytes: (total > 0).then_some(total),
+                seed_time_ms: prefs.seed_time_ms,
+                private: Some(p.private),
+            };
+            Task::future(async move { outcome(label, q.add_selected(input, dir, only_files).await) })
         }
-        Effect::LoadTorrentFile(path) => Task::future(async move {
-            let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let res = tokio::task::spawn_blocking(move || torust::sources::torrent_file::magnet_from_torrent_file(&path)).await.ok().flatten();
-            Message::TorrentLoaded(res.map(loaded).ok_or_else(|| format!("Not a readable .torrent: {shown}")))
-        }),
-        Effect::LoadTorrentLink(url) => Task::future(async move {
-            match torust::sources::torrent_file::read_torrent_link(&url).await {
-                Ok(info) => Message::TorrentLoaded(Ok(loaded(info))),
-                Err(e) => Message::TorrentLoaded(Err(format!("Link failed: {}", torust::sources::net::error_message(&e)))),
-            }
-        }),
+        Effect::AddDirect { source, dir } => {
+            let Some(q) = queue else { return not_ready(demo, failed.as_deref()) };
+            Task::future(add_direct(q, source, dir, prefs.seed_time_ms))
+        }
         Effect::ReadClipboard => iced::clipboard::read().map(Message::Pasted),
         Effect::WriteClipboard(s) => iced::clipboard::write(s),
         Effect::OpenPath(p) => Task::future(async move {
@@ -599,10 +702,35 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
                 None => Message::Noop,
             }
         }),
-        Effect::PickDir => Task::future(async move {
-            let f = rfd::AsyncFileDialog::new().set_title("Download folder").pick_folder().await;
-            Message::DirPicked(f.map(|h| h.path().to_path_buf()))
-        }),
+        Effect::PickDir => {
+            let start = prefs.download_dir.clone();
+            Task::future(async move {
+                let mut d = rfd::AsyncFileDialog::new().set_title("Download folder");
+                if start.is_dir() {
+                    d = d.set_directory(&start);
+                }
+                let f = d.pick_folder().await;
+                Message::DirPicked(f.map(|h| h.path().to_path_buf()))
+            })
+        }
+        Effect::ApplyDir(p) => {
+            if demo {
+                return Task::done(Message::DirApplied(Ok(torust::config::normalize_dir(&p.to_string_lossy()))));
+            }
+            Task::future(async move {
+                let r = tokio::task::spawn_blocking(move || torust::config::check_dir(&p.to_string_lossy())).await;
+                Message::DirApplied(r.unwrap_or_else(|e| Err(e.to_string())))
+            })
+        }
+        Effect::CheckWritable(p) => {
+            if demo {
+                return Task::none();
+            }
+            Task::future(async move {
+                let r = tokio::task::spawn_blocking(move || torust::config::check_dir(&p.to_string_lossy())).await;
+                Message::DirWritable(r.unwrap_or_else(|e| Err(e.to_string())))
+            })
+        }
         Effect::SavePrefs(p) => {
             if demo {
                 return Task::none();
@@ -681,6 +809,10 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
                 let r = tokio::task::spawn_blocking(crate::links::register_handlers).await.unwrap_or_else(|e| Err(e.to_string()));
                 Message::HandlersDone(r)
             })
+        }
+        Effect::InboxDone(ack) => {
+            ack.done();
+            Task::none()
         }
         Effect::Raise => iced::window::latest().and_then(iced::window::gain_focus),
     }

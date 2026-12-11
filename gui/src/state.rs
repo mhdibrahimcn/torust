@@ -145,6 +145,154 @@ pub enum Notice {
     Failed { name: String, error: String },
 }
 
+/// Where a torrent shown in the picker comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PickSource {
+    Magnet(ParsedMagnet),
+    /// A local .torrent file.
+    File(PathBuf),
+    /// An http(s) link to a .torrent.
+    Link(String),
+    /// A search result (magnet, or a .torrent link when it has none).
+    Result(Box<TorrentResult>),
+}
+
+impl PickSource {
+    /// What the picker calls it before the metadata arrives.
+    pub fn label(&self) -> String {
+        let s = match self {
+            PickSource::Magnet(m) => m.name.clone().filter(|n| *n != m.info_hash).unwrap_or_else(|| m.info_hash.clone()),
+            PickSource::File(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            PickSource::Link(u) => crate::links::url_name(u),
+            PickSource::Result(r) => r.name.clone(),
+        };
+        crate::links::display_safe(&s)
+    }
+    /// Can be added before its file list is known (it has a magnet).
+    pub fn has_magnet(&self) -> bool {
+        match self {
+            PickSource::Magnet(_) => true,
+            PickSource::Result(r) => !r.magnet.is_empty(),
+            _ => false,
+        }
+    }
+    /// The search source the item is tagged with.
+    pub fn source_id(&self) -> Option<String> {
+        match self {
+            PickSource::Result(r) => Some(r.source.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PickStage {
+    /// Waiting for the file list (from peers for a magnet).
+    Loading,
+    Ready(Box<TorrentPreview>),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DirCheck {
+    Checking,
+    Ok,
+    Err(String),
+}
+
+/// A checkbox that can stand for a whole folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tri {
+    Off,
+    Partial,
+    On,
+}
+
+/// "Choose files" for a torrent before it starts (every torrent entry point
+/// goes through it, except batch adds).
+#[derive(Debug, Clone)]
+pub struct Picker {
+    /// Results for an older picker (or attempt) are dropped.
+    pub gen: u64,
+    pub source: PickSource,
+    pub label: String,
+    pub stage: PickStage,
+    /// The preview was sent to the engine (it waits while the engine starts).
+    pub sent: bool,
+    /// Loading for a while: offer to add without choosing.
+    pub slow: bool,
+    pub since: Instant,
+    /// Turn of the loading spinner, 0..1.
+    pub phase: f32,
+    pub dir: PathBuf,
+    pub dir_check: DirCheck,
+    /// Free / total bytes on `dir`'s volume.
+    pub disk: Option<(u64, u64)>,
+    /// One per `TorrentPreview::files` entry.
+    pub checked: Vec<bool>,
+    /// Folder prefixes ("a/b") folded shut.
+    pub collapsed: HashSet<String>,
+    /// Make `dir` the download folder for later downloads too.
+    pub make_default: bool,
+    /// Opened from a link from outside (the footer counts the rest waiting).
+    pub from_link: bool,
+}
+
+impl Picker {
+    pub fn preview(&self) -> Option<&TorrentPreview> {
+        match &self.stage {
+            PickStage::Ready(p) => Some(p),
+            _ => None,
+        }
+    }
+    pub fn loading(&self) -> bool {
+        self.stage == PickStage::Loading
+    }
+    pub fn selected_count(&self) -> usize {
+        self.checked.iter().filter(|c| **c).count()
+    }
+    pub fn selected_bytes(&self) -> u64 {
+        let Some(p) = self.preview() else { return 0 };
+        p.files.iter().zip(&self.checked).filter(|(_, c)| **c).map(|(f, _)| f.size).sum()
+    }
+    /// Positions of the files under folder `prefix` ("a/b"), at any depth.
+    pub fn folder_files(&self, prefix: &str) -> Vec<usize> {
+        let Some(p) = self.preview() else { return vec![] };
+        let pre = format!("{prefix}/");
+        p.files.iter().enumerate().filter(|(_, f)| f.path.starts_with(&pre)).map(|(i, _)| i).collect()
+    }
+    pub fn folder_state(&self, prefix: &str) -> Tri {
+        let v = self.folder_files(prefix);
+        let on = v.iter().filter(|i| self.checked.get(**i).copied().unwrap_or(false)).count();
+        match on {
+            0 => Tri::Off,
+            n if n == v.len() => Tri::On,
+            _ => Tri::Partial,
+        }
+    }
+    /// librqbit file ids to fetch; None = every file.
+    pub fn only_files(&self) -> Option<Vec<usize>> {
+        let p = self.preview()?;
+        if self.checked.iter().all(|c| *c) {
+            return None;
+        }
+        Some(p.files.iter().zip(&self.checked).filter(|(_, c)| **c).map(|(f, _)| f.index).collect())
+    }
+    /// The selection does not fit in the free space of `dir`.
+    pub fn short_of_space(&self) -> bool {
+        self.disk.is_some_and(|(free, _)| self.selected_bytes() > free)
+    }
+    /// A spinner shows: the file list or the folder check is pending.
+    pub fn busy(&self) -> bool {
+        self.loading() || self.dir_check == DirCheck::Checking
+    }
+    /// Only once the folder check passed (a folder still being checked may
+    /// turn out unusable, and "use from now on" would save it).
+    pub fn can_download(&self) -> bool {
+        self.preview().is_some() && self.selected_count() > 0 && self.dir_check == DirCheck::Ok
+    }
+}
+
 /// A .torrent read from disk / a link, ready for `Queue::add`.
 #[derive(Debug, Clone)]
 pub struct LoadedTorrent {
@@ -387,6 +535,9 @@ pub enum Message {
     HttpItems(Vec<HttpItem>, Instant),
     // links opened from outside
     LinksOpened(Vec<String>),
+    /// A magnet from the browser extension; its inbox file goes once the
+    /// link was taken (not when the rate limit dropped it).
+    InboxLink(String, crate::links::InboxAck),
     IncomingAdd,
     IncomingAddAll,
     IncomingSkip,
@@ -415,6 +566,25 @@ pub enum Message {
     ClearMarks,
     DownloadMarked,
     DownloadResult(String),
+    // the torrent picker
+    PickerResolved(u64, Result<Box<TorrentPreview>, String>),
+    PickerSlow(u64),
+    /// A file, by position in the preview's list.
+    PickerToggle(usize),
+    PickerToggleFolder(String),
+    PickerAll(bool),
+    PickerCollapse(String),
+    PickerChangeDir,
+    PickerDirPicked(u64, Option<PathBuf>),
+    /// The folder check of the folder asked about: the folder (made
+    /// absolute) or why it can't be used, and the free / total space there.
+    PickerDirChecked(u64, PathBuf, Result<PathBuf, String>, Option<(u64, u64)>),
+    PickerMakeDefault(bool),
+    PickerConfirm,
+    /// Add every file without waiting for the list (magnets only).
+    PickerAddAll,
+    PickerRetry,
+    PickerCancel,
     // adding
     OpenAdd,
     CloseAdd,
@@ -426,7 +596,6 @@ pub enum Message {
     FileHover(bool),
     WindowFocus(bool),
     FileDropped(PathBuf),
-    TorrentLoaded(Result<LoadedTorrent, String>),
     Added { name: String, result: AddResult },
     // settings
     FormDir(String),
@@ -438,6 +607,10 @@ pub enum Message {
     FormHttpLimit(String),
     PickDir,
     DirPicked(Option<PathBuf>),
+    /// The new download folder passed the write check (or why it failed).
+    DirApplied(Result<PathBuf, String>),
+    /// Start-up check of the saved download folder.
+    DirWritable(Result<PathBuf, String>),
     SaveSettings,
     Saved(Result<(), String>),
     NetApplied(Result<NetworkStatus, String>),
@@ -463,16 +636,31 @@ pub enum Effect {
     RemoveHistory(String),
     ClearHistory,
     Search { generation: u64, query: String },
-    AddMagnet { magnet: ParsedMagnet, source: Option<String>, size: Option<u64> },
-    AddResult(TorrentResult),
-    AddTorrent(LoadedTorrentEq),
-    LoadTorrentFile(PathBuf),
-    LoadTorrentLink(String),
+    /// Delete the inbox file of a browser-extension link the app took.
+    InboxDone(crate::links::InboxAck),
+    /// Read a torrent's file list for the picker (abortable).
+    Preview { gen: u64, source: PickSource },
+    /// Stop a running preview (the picker closed).
+    CancelPreview,
+    /// After a while, `PickerSlow(gen)`.
+    PickerSlowLater(u64),
+    /// Folder dialog for the picker, opened at `start`.
+    PickDirFor { gen: u64, start: PathBuf },
+    /// Create + write-test a folder and read its free space.
+    CheckDirFor { gen: u64, dir: PathBuf },
+    /// Add with the picker's choice: `only_files` None = all files.
+    AddPicked { preview: Box<TorrentPreview>, source: Option<String>, dir: PathBuf, only_files: Option<Vec<usize>> },
+    /// Add every file without a picker (batch adds, "Add all", "Add without choosing").
+    AddDirect { source: PickSource, dir: PathBuf },
     ReadClipboard,
     WriteClipboard(String),
     OpenPath(PathBuf),
     PickTorrent,
     PickDir,
+    /// Write-check a new download folder -> `DirApplied`.
+    ApplyDir(PathBuf),
+    /// Write-check the saved download folder -> `DirWritable`.
+    CheckWritable(PathBuf),
     SavePrefs(Prefs),
     SetTrackers(Vec<String>),
     ApplyNetwork(Option<String>),
@@ -486,15 +674,6 @@ pub enum Effect {
     RegisterHandlers,
     /// Bring the window to the front (a link was opened from outside).
     Raise,
-}
-
-/// `LoadedTorrent` compared by info hash (Effect derives PartialEq for tests).
-#[derive(Debug, Clone)]
-pub struct LoadedTorrentEq(pub LoadedTorrent);
-impl PartialEq for LoadedTorrentEq {
-    fn eq(&self, o: &Self) -> bool {
-        self.0.info_hash == o.0.info_hash
-    }
 }
 
 pub struct State {
@@ -569,6 +748,9 @@ pub struct State {
     pub incoming: VecDeque<Incoming>,
     /// When recent outside links arrived (rate limit).
     pub link_times: VecDeque<Instant>,
+    /// "Choose files" for the torrent being added.
+    pub picker: Option<Picker>,
+    pub picker_gen: u64,
 }
 
 impl State {
@@ -624,6 +806,8 @@ impl State {
             integration_busy: false,
             incoming: VecDeque::new(),
             link_times: VecDeque::new(),
+            picker: None,
+            picker_gen: 0,
         }
     }
 
@@ -697,11 +881,17 @@ impl State {
         self.shown.get(&item.id).copied().unwrap_or(item.progress as f32)
     }
 
-    /// Only the Downloads view draws eased bars; elsewhere nothing needs frames.
+    /// Frames only for what moves on screen: eased bars on Downloads and the
+    /// picker's spinner, and none while the window is in the background.
     pub fn animating(&self) -> bool {
         self.window_focused
-            && self.view == View::Downloads
-            && self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))
+            && (self.picker.as_ref().is_some_and(|p| p.busy())
+                || (self.view == View::Downloads && self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))))
+    }
+
+    /// The Settings form differs from the saved settings.
+    pub fn settings_dirty(&self) -> bool {
+        self.form != Form::from_prefs(&self.prefs)
     }
 
     pub fn groups_of(&self, source: &str) -> &[SourceGroup] {
@@ -778,6 +968,13 @@ impl State {
         self.engine = EngineState::Ready;
         let mut out = vec![Effect::CheckDisk(self.prefs.download_dir.clone())];
         self.sync_engine(&mut out);
+        // A picker opened while the engine started gets its file list now.
+        if let Some(p) = self.picker.as_mut().filter(|p| p.loading() && !p.sent) {
+            p.sent = true;
+            p.since = Instant::now();
+            out.push(Effect::Preview { gen: p.gen, source: p.source.clone() });
+            out.push(Effect::PickerSlowLater(p.gen));
+        }
         out
     }
 
@@ -911,18 +1108,150 @@ impl State {
         self.http = items;
     }
 
+    /// A link from outside: torrents open the picker, web links download.
     fn route_link(&mut self, link: Link, out: &mut Vec<Effect>) {
         match link {
-            Link::Magnet(m) => out.push(Effect::AddMagnet { magnet: m, source: None, size: None }),
-            Link::TorrentFile(p) => out.push(Effect::LoadTorrentFile(p)),
-            Link::TorrentUrl(u) => out.push(Effect::LoadTorrentLink(u)),
+            Link::Magnet(m) => self.open_picker(PickSource::Magnet(m), true, out),
+            Link::TorrentFile(p) => self.open_picker(PickSource::File(p), true, out),
+            Link::TorrentUrl(u) => self.open_picker(PickSource::Link(u), true, out),
             Link::Http(u) => out.push(Effect::Http(HttpOp::Add(DownloadRequest { source: Some("link".into()), ..DownloadRequest::new(u) }))),
         }
     }
 
+    /// "Add all": every link at once, torrents with all their files.
+    fn add_link_directly(&mut self, link: Link, out: &mut Vec<Effect>) {
+        let dir = self.prefs.download_dir.clone();
+        match link {
+            Link::Magnet(m) => out.push(Effect::AddDirect { source: PickSource::Magnet(m), dir }),
+            Link::TorrentFile(p) => out.push(Effect::AddDirect { source: PickSource::File(p), dir }),
+            Link::TorrentUrl(u) => out.push(Effect::AddDirect { source: PickSource::Link(u), dir }),
+            Link::Http(u) => out.push(Effect::Http(HttpOp::Add(DownloadRequest { source: Some("link".into()), ..DownloadRequest::new(u) }))),
+        }
+    }
+
+    /// The picker is the confirmation for a torrent link from outside: the
+    /// front torrent link opens it as soon as no picker is showing. Web
+    /// links wait in the "Add download?" sheet.
+    fn pump_incoming(&mut self, out: &mut Vec<Effect>) {
+        if self.picker.is_some() {
+            return;
+        }
+        if self.incoming.front().is_some_and(|i| !matches!(i.link, Link::Http(_))) {
+            if let Some(i) = self.incoming.pop_front() {
+                self.route_link(i.link, out);
+            }
+        }
+    }
+
+    /// Show "Choose files" for a torrent (replacing a picker already open).
+    fn open_picker(&mut self, source: PickSource, from_link: bool, out: &mut Vec<Effect>) {
+        if self.picker.take().is_some() {
+            out.push(Effect::CancelPreview);
+        }
+        self.picker_gen += 1;
+        let gen = self.picker_gen;
+        let dir = self.prefs.download_dir.clone();
+        let mut p = Picker {
+            gen,
+            label: source.label(),
+            source,
+            stage: PickStage::Loading,
+            sent: false,
+            slow: false,
+            since: Instant::now(),
+            phase: 0.0,
+            dir: dir.clone(),
+            dir_check: DirCheck::Checking,
+            disk: None,
+            checked: vec![],
+            collapsed: HashSet::new(),
+            make_default: false,
+            from_link,
+        };
+        match &self.engine {
+            EngineState::Ready | EngineState::Demo => {
+                p.sent = true;
+                out.push(Effect::Preview { gen, source: p.source.clone() });
+                out.push(Effect::PickerSlowLater(gen));
+            }
+            // sent by engine_ready
+            EngineState::Starting => {}
+            EngineState::Failed(e) => p.stage = PickStage::Failed(crate::engine::not_ready_text(false, Some(e))),
+        }
+        out.push(Effect::CheckDirFor { gen, dir });
+        self.picker = Some(p);
+    }
+
+    fn close_picker(&mut self, out: &mut Vec<Effect>) {
+        if let Some(p) = self.picker.take() {
+            if p.loading() && p.sent {
+                out.push(Effect::CancelPreview);
+            }
+        }
+        self.pump_incoming(out);
+    }
+
+    /// The open picker, when `gen` is its generation.
+    fn picker_at(&mut self, gen: u64) -> Option<&mut Picker> {
+        self.picker.as_mut().filter(|p| p.gen == gen)
+    }
+
+    /// Make `dir` (already write-checked) the download folder: saved, sent
+    /// to the direct-download queue, shown in the sidebar.
+    fn set_download_dir(&mut self, dir: PathBuf, out: &mut Vec<Effect>) {
+        self.form.download_dir = dir.to_string_lossy().into_owned();
+        if self.prefs.download_dir == dir {
+            return;
+        }
+        self.prefs.download_dir = dir.clone();
+        out.push(Effect::SavePrefs(self.prefs.clone()));
+        out.push(Effect::CheckDisk(dir.clone()));
+        out.push(Effect::Http(HttpOp::Configure {
+            connections: self.prefs.http_connections,
+            speed_limit: self.prefs.http_speed_limit,
+            dir: dir.clone(),
+        }));
+        let shown = crate::view::short_dir(&dir.to_string_lossy());
+        out.push(self.toast(format!("New downloads go to {shown}"), false));
+    }
+
+    /// Validate and apply the Settings form. A changed download folder is
+    /// write-checked first and applied by `DirApplied`.
+    fn save_settings(&mut self, out: &mut Vec<Effect>) -> Result<(), String> {
+        let mut p = self.form.to_prefs(&self.prefs)?;
+        self.form_error = None;
+        let new_dir = p.download_dir.clone();
+        let dir_changed = new_dir != self.prefs.download_dir;
+        p.download_dir = self.prefs.download_dir.clone();
+        let old = std::mem::replace(&mut self.prefs, p.clone());
+        self.form = Form::from_prefs(&p);
+        if old != p {
+            out.push(Effect::SavePrefs(p.clone()));
+        }
+        // While the engine starts this waits for EngineReady.
+        if self.engine_ok() {
+            self.sync_engine(out);
+        }
+        if (old.http_connections, old.http_speed_limit) != (p.http_connections, p.http_speed_limit) {
+            out.push(Effect::Http(HttpOp::Configure { connections: p.http_connections, speed_limit: p.http_speed_limit, dir: p.download_dir.clone() }));
+        }
+        if dir_changed {
+            self.form.download_dir = new_dir.to_string_lossy().into_owned();
+            out.push(Effect::ApplyDir(new_dir));
+        }
+        let note = if old.max_downloads != p.max_downloads {
+            "Settings saved. Max downloads applies after a restart"
+        } else {
+            "Settings saved"
+        };
+        out.push(self.toast(note, false));
+        Ok(())
+    }
+
     /// Links from argv, a second launch or the OS: each valid one waits for
     /// "Add download?"; bad ones and a flood past the rate limit are dropped.
-    fn links_opened(&mut self, batch: Vec<String>, now: Instant, out: &mut Vec<Effect>) {
+    /// Returns how many the rate limit dropped.
+    fn links_opened(&mut self, batch: Vec<String>, now: Instant, out: &mut Vec<Effect>) -> usize {
         out.push(Effect::Raise);
         while self.link_times.front().is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(60)) {
             self.link_times.pop_front();
@@ -949,6 +1278,7 @@ impl State {
         if dropped > 0 {
             out.push(self.toast(format!("Too many links at once: {dropped} ignored"), true));
         }
+        dropped
     }
 
     /// Ease the drawn progress toward the real one (~150ms time constant).
@@ -956,6 +1286,9 @@ impl State {
         let dt = self.last_frame.map(|t| now.saturating_duration_since(t).as_secs_f32()).unwrap_or(1.0 / 60.0).min(0.25);
         self.last_frame = Some(now);
         let k = 1.0 - (-dt / 0.15).exp();
+        if let Some(p) = self.picker.as_mut().filter(|p| p.busy()) {
+            p.phase = (now.saturating_duration_since(p.since).as_secs_f32() / 0.8).fract();
+        }
         for it in &self.items {
             let target = it.progress as f32;
             let Some(v) = self.shown.get_mut(&it.id) else { continue };
@@ -1002,9 +1335,9 @@ impl State {
 
     fn add_request(&mut self, req: AddRequest, out: &mut Vec<Effect>) {
         match req {
-            AddRequest::Magnet(m) => out.push(Effect::AddMagnet { magnet: m, source: None, size: None }),
-            AddRequest::TorrentFile(p) => out.push(Effect::LoadTorrentFile(p)),
-            AddRequest::TorrentLink(u) => out.push(Effect::LoadTorrentLink(u)),
+            AddRequest::Magnet(m) => self.open_picker(PickSource::Magnet(m), false, out),
+            AddRequest::TorrentFile(p) => self.open_picker(PickSource::File(p), false, out),
+            AddRequest::TorrentLink(u) => self.open_picker(PickSource::Link(u), false, out),
             AddRequest::Http(u) => out.push(Effect::Http(HttpOp::Add(DownloadRequest::new(u)))),
         }
     }
@@ -1013,8 +1346,15 @@ impl State {
         let mut out = Vec::new();
         match msg {
             Message::Nav(v) => {
+                // Leaving Settings saves what was changed there (never lost quietly).
+                if self.view == View::Settings && v != View::Settings && self.settings_dirty() {
+                    if let Err(e) = self.save_settings(&mut out) {
+                        out.push(self.toast(format!("Settings not saved: {e}"), true));
+                    }
+                }
+                let entering = self.view != v;
                 self.view = v;
-                if v == View::Settings {
+                if v == View::Settings && entering {
                     self.form = Form::from_prefs(&self.prefs);
                     self.form_error = None;
                 }
@@ -1032,6 +1372,9 @@ impl State {
             Message::CloseRequested => {}
             Message::EngineFailed(e) => {
                 self.engine = EngineState::Failed(e.clone());
+                if let Some(p) = self.picker.as_mut().filter(|p| p.loading()) {
+                    p.stage = PickStage::Failed(crate::engine::not_ready_text(false, Some(&e)));
+                }
                 out.push(self.toast(format!("Engine failed to start: {e}"), true));
             }
             Message::Snapshot(s) => self.apply_snapshot(*s),
@@ -1183,19 +1526,35 @@ impl State {
             }
             Message::HttpReady(_) => self.http_ready = true,
             Message::HttpItems(items, at) => self.apply_http(items, at),
-            Message::LinksOpened(batch) => self.links_opened(batch, Instant::now(), &mut out),
+            Message::LinksOpened(batch) => {
+                self.links_opened(batch, Instant::now(), &mut out);
+                self.pump_incoming(&mut out);
+            }
+            Message::InboxLink(url, ack) => {
+                if self.links_opened(vec![url], Instant::now(), &mut out) == 0 {
+                    out.push(Effect::InboxDone(ack));
+                }
+                self.pump_incoming(&mut out);
+            }
             Message::IncomingAdd => {
                 if let Some(i) = self.incoming.pop_front() {
                     self.route_link(i.link, &mut out);
                 }
+                self.pump_incoming(&mut out);
             }
             Message::IncomingAddAll => {
-                for i in std::mem::take(&mut self.incoming) {
-                    self.route_link(i.link, &mut out);
+                let all = std::mem::take(&mut self.incoming);
+                let n = all.len();
+                for i in all {
+                    self.add_link_directly(i.link, &mut out);
+                }
+                if n > 1 {
+                    out.push(self.toast(format!("Adding {n} downloads"), false));
                 }
             }
             Message::IncomingSkip => {
                 self.incoming.pop_front();
+                self.pump_incoming(&mut out);
             }
             Message::IntegrationLoaded(i) => self.integration = i,
             Message::InstallBrowser(b) => {
@@ -1254,7 +1613,7 @@ impl State {
                 // A pasted magnet in the search box downloads instead.
                 if let Some(AddRequest::Magnet(m)) = classify_input(&self.query) {
                     self.query.clear();
-                    out.push(Effect::AddMagnet { magnet: m, source: None, size: None });
+                    self.open_picker(PickSource::Magnet(m), false, &mut out);
                 } else {
                     self.start_search(&mut out);
                 }
@@ -1311,14 +1670,15 @@ impl State {
                     return out;
                 }
                 let n = self.marked.len();
+                let dir = self.prefs.download_dir.clone();
                 for r in std::mem::take(&mut self.marked) {
-                    out.push(Effect::AddResult(r));
+                    out.push(Effect::AddDirect { source: PickSource::Result(Box::new(r)), dir: dir.clone() });
                 }
                 out.push(self.toast(format!("Adding {n} torrent{}", if n == 1 { "" } else { "s" }), false));
             }
             Message::DownloadResult(key) => {
                 if let Some(r) = self.results.iter().find(|r| r.info_hash == key).cloned() {
-                    out.push(Effect::AddResult(r));
+                    self.open_picker(PickSource::Result(Box::new(r)), false, &mut out);
                 }
             }
 
@@ -1335,7 +1695,8 @@ impl State {
             },
             Message::BrowseTorrent => out.push(Effect::PickTorrent),
             Message::PasteShortcut => {
-                if self.confirm.is_none() {
+                // not over an open picker (a stray paste would replace it)
+                if self.confirm.is_none() && self.picker.is_none() {
                     out.push(Effect::ReadClipboard);
                 }
             }
@@ -1363,13 +1724,135 @@ impl State {
                 self.file_hover = false;
                 let is_torrent = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
                 if is_torrent {
-                    out.push(Effect::LoadTorrentFile(p));
+                    self.add_open = false;
+                    self.open_picker(PickSource::File(p), false, &mut out);
                 } else {
                     out.push(self.toast("Only .torrent files can be dropped here", true));
                 }
             }
-            Message::TorrentLoaded(Ok(t)) => out.push(Effect::AddTorrent(LoadedTorrentEq(t))),
-            Message::TorrentLoaded(Err(e)) => out.push(self.toast(e, true)),
+            Message::PickerResolved(gen, r) => {
+                if let Some(p) = self.picker_at(gen).filter(|p| p.loading()) {
+                    match r {
+                        Ok(pv) => {
+                            p.checked = vec![true; pv.files.len()];
+                            p.label = pv.name.clone();
+                            p.stage = PickStage::Ready(pv);
+                        }
+                        Err(e) => p.stage = PickStage::Failed(e),
+                    }
+                }
+            }
+            Message::PickerSlow(gen) => {
+                if let Some(p) = self.picker_at(gen).filter(|p| p.loading()) {
+                    p.slow = true;
+                }
+            }
+            Message::PickerToggle(i) => {
+                if let Some(c) = self.picker.as_mut().and_then(|p| p.checked.get_mut(i)) {
+                    *c = !*c;
+                }
+            }
+            Message::PickerToggleFolder(prefix) => {
+                if let Some(p) = self.picker.as_mut() {
+                    let on = p.folder_state(&prefix) != Tri::On;
+                    for i in p.folder_files(&prefix) {
+                        p.checked[i] = on;
+                    }
+                }
+            }
+            Message::PickerAll(on) => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.checked.iter_mut().for_each(|c| *c = on);
+                }
+            }
+            Message::PickerCollapse(prefix) => {
+                if let Some(p) = self.picker.as_mut() {
+                    if !p.collapsed.remove(&prefix) {
+                        p.collapsed.insert(prefix);
+                    }
+                }
+            }
+            Message::PickerChangeDir => {
+                if let Some(p) = &self.picker {
+                    out.push(Effect::PickDirFor { gen: p.gen, start: p.dir.clone() });
+                }
+            }
+            Message::PickerDirPicked(gen, Some(dir)) => {
+                if let Some(p) = self.picker_at(gen) {
+                    p.dir = dir.clone();
+                    p.dir_check = DirCheck::Checking;
+                    p.disk = None;
+                    out.push(Effect::CheckDirFor { gen, dir });
+                }
+            }
+            Message::PickerDirPicked(_, None) => {}
+            Message::PickerDirChecked(gen, asked, r, disk) => {
+                // a late check of a folder the user has since changed away from
+                if let Some(p) = self.picker_at(gen).filter(|p| p.dir == asked && p.dir_check == DirCheck::Checking) {
+                    p.disk = disk;
+                    match r {
+                        Ok(d) => {
+                            p.dir = d;
+                            p.dir_check = DirCheck::Ok;
+                        }
+                        Err(e) => p.dir_check = DirCheck::Err(e),
+                    }
+                }
+            }
+            Message::PickerMakeDefault(v) => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.make_default = v;
+                }
+            }
+            Message::PickerConfirm => {
+                let Some(p) = self.picker.as_ref().filter(|p| p.can_download()) else { return out };
+                let (Some(pv), only_files) = (p.preview().cloned(), p.only_files()) else { return out };
+                let (dir, make_default, source) = (p.dir.clone(), p.make_default, p.source.source_id());
+                if make_default {
+                    self.set_download_dir(dir.clone(), &mut out);
+                }
+                out.push(Effect::AddPicked { preview: Box::new(pv), source, dir, only_files });
+                self.picker = None;
+                self.pump_incoming(&mut out);
+            }
+            Message::PickerAddAll => {
+                let Some(p) = self
+                    .picker
+                    .as_ref()
+                    .filter(|p| p.source.has_magnet() && p.preview().is_none() && p.dir_check == DirCheck::Ok)
+                else {
+                    return out;
+                };
+                out.push(Effect::AddDirect { source: p.source.clone(), dir: p.dir.clone() });
+                self.close_picker(&mut out);
+            }
+            Message::PickerRetry => {
+                if self.picker.as_ref().is_some_and(|p| matches!(p.stage, PickStage::Failed(_))) {
+                    self.picker_gen += 1;
+                    let gen = self.picker_gen;
+                    let ready = matches!(self.engine, EngineState::Ready | EngineState::Demo);
+                    if let Some(p) = self.picker.as_mut() {
+                        p.gen = gen;
+                        p.stage = PickStage::Loading;
+                        p.slow = false;
+                        p.since = Instant::now();
+                        p.sent = ready;
+                        p.dir_check = DirCheck::Checking;
+                        out.push(Effect::CheckDirFor { gen, dir: p.dir.clone() });
+                        if ready {
+                            out.push(Effect::Preview { gen, source: p.source.clone() });
+                            out.push(Effect::PickerSlowLater(gen));
+                        }
+                    }
+                    if let EngineState::Failed(e) = &self.engine {
+                        let text = crate::engine::not_ready_text(false, Some(e));
+                        if let Some(p) = self.picker.as_mut() {
+                            p.stage = PickStage::Failed(text);
+                        }
+                    }
+                }
+            }
+            Message::PickerCancel => self.close_picker(&mut out),
             Message::Added { name, result } => {
                 let (text, err) = match result {
                     AddResult::Added => (format!("Added: {name}"), false),
@@ -1388,37 +1871,30 @@ impl State {
             Message::FormHttpConnections(s) => self.form.http_connections = s,
             Message::FormHttpLimit(s) => self.form.http_speed_limit = s,
             Message::PickDir => out.push(Effect::PickDir),
-            Message::DirPicked(Some(p)) => self.form.download_dir = p.to_string_lossy().into_owned(),
+            // Browse… applies the folder at once (after a write check).
+            Message::DirPicked(Some(p)) => {
+                self.form.download_dir = p.to_string_lossy().into_owned();
+                self.form_error = None;
+                out.push(Effect::ApplyDir(p));
+            }
             Message::DirPicked(None) => {}
-            Message::SaveSettings => match self.form.to_prefs(&self.prefs) {
-                Ok(p) => {
-                    self.form_error = None;
-                    let old = std::mem::replace(&mut self.prefs, p.clone());
-                    self.form = Form::from_prefs(&p);
-                    out.push(Effect::SavePrefs(p.clone()));
-                    // While the engine starts this waits for EngineReady.
-                    if self.engine_ok() {
-                        self.sync_engine(&mut out);
-                    }
-                    if old.download_dir != p.download_dir {
-                        out.push(Effect::CheckDisk(p.download_dir.clone()));
-                    }
-                    if (old.http_connections, old.http_speed_limit, &old.download_dir) != (p.http_connections, p.http_speed_limit, &p.download_dir) {
-                        out.push(Effect::Http(HttpOp::Configure {
-                            connections: p.http_connections,
-                            speed_limit: p.http_speed_limit,
-                            dir: p.download_dir.clone(),
-                        }));
-                    }
-                    let note = if old.max_downloads != p.max_downloads {
-                        "Settings saved. Max downloads applies after a restart"
-                    } else {
-                        "Settings saved"
-                    };
-                    out.push(self.toast(note, false));
+            Message::DirApplied(Ok(dir)) => {
+                self.form_error = None;
+                self.set_download_dir(dir, &mut out);
+            }
+            Message::DirApplied(Err(e)) => {
+                if self.view != View::Settings {
+                    out.push(self.toast(format!("Download folder not changed: {e}"), true));
                 }
-                Err(e) => self.form_error = Some(e),
-            },
+                self.form_error = Some(e);
+            }
+            Message::DirWritable(Ok(_)) => {}
+            Message::DirWritable(Err(e)) => out.push(self.toast(format!("{e}. Pick another download folder in Settings"), true)),
+            Message::SaveSettings => {
+                if let Err(e) = self.save_settings(&mut out) {
+                    self.form_error = Some(e);
+                }
+            }
             Message::Saved(Ok(())) => {}
             Message::Saved(Err(e)) => out.push(self.toast(format!("Could not save settings: {e}"), true)),
             Message::NetApplied(Ok(st)) => {
@@ -1446,6 +1922,8 @@ impl State {
             Message::Escape => {
                 if self.confirm.is_some() {
                     self.confirm = None;
+                } else if self.picker.is_some() {
+                    self.close_picker(&mut out);
                 } else if !self.incoming.is_empty() {
                     self.incoming.pop_front();
                 } else if self.add_open {
@@ -1731,7 +2209,7 @@ mod tests {
         s.update(Message::SubmitSearch);
         assert_eq!(s.marked.len(), 2);
         let fx = s.update(Message::DownloadMarked);
-        assert_eq!(fx.iter().filter(|e| matches!(e, Effect::AddResult(_))).count(), 2);
+        assert_eq!(fx.iter().filter(|e| matches!(e, Effect::AddDirect { source: PickSource::Result(_), .. })).count(), 2);
         assert!(s.marked.is_empty());
         assert_eq!(s.toasts.last().unwrap().text, "Adding 2 torrents");
         assert!(s.update(Message::DownloadMarked).is_empty());
@@ -1742,7 +2220,8 @@ mod tests {
         let mut s = st();
         s.update(Message::QueryChanged(format!("magnet:?xt=urn:btih:{HASH}")));
         let fx = s.update(Message::SubmitSearch);
-        assert!(matches!(&fx[0], Effect::AddMagnet { magnet, .. } if magnet.info_hash == HASH));
+        assert!(matches!(&fx[0], Effect::Preview { source: PickSource::Magnet(m), .. } if m.info_hash == HASH));
+        assert!(s.picker.is_some());
         assert!(s.query.is_empty());
         assert_eq!(s.generation, 0);
     }
@@ -1752,20 +2231,33 @@ mod tests {
         let mut s = st();
         assert_eq!(s.update(Message::PasteShortcut), vec![Effect::ReadClipboard]);
         let fx = s.update(Message::Pasted(Some(HASH.into())));
-        assert!(matches!(&fx[0], Effect::AddMagnet { magnet, .. } if magnet.info_hash == HASH));
+        assert!(matches!(&fx[0], Effect::Preview { source: PickSource::Magnet(m), .. } if m.info_hash == HASH));
+        // a paste over an open picker does nothing (it would replace it)
+        assert!(s.update(Message::PasteShortcut).is_empty());
+        s.update(Message::PickerCancel);
         let fx = s.update(Message::Pasted(Some("hello".into())));
         assert!(matches!(fx[0], Effect::DismissLater(_)));
         assert!(s.toasts.last().unwrap().error);
         s.update(Message::FileHover(true));
         let fx = s.update(Message::FileDropped("/x/a.TORRENT".into()));
-        assert_eq!(fx, vec![Effect::LoadTorrentFile("/x/a.TORRENT".into())]);
+        let gen = s.picker_gen;
+        assert_eq!(
+            fx,
+            vec![
+                Effect::Preview { gen, source: PickSource::File("/x/a.TORRENT".into()) },
+                Effect::PickerSlowLater(gen),
+                Effect::CheckDirFor { gen, dir: "/tmp/dl".into() },
+            ]
+        );
         assert!(!s.file_hover);
         let fx = s.update(Message::FileDropped("/x/a.mp4".into()));
         assert!(matches!(fx[0], Effect::DismissLater(_)));
-        // magnet field
+        // magnet field: a new picker replaces the open one
         s.update(Message::OpenAdd);
         s.update(Message::MagnetInput("https://h/x.torrent".into()));
-        assert_eq!(s.update(Message::SubmitMagnet), vec![Effect::LoadTorrentLink("https://h/x.torrent".into())]);
+        let fx = s.update(Message::SubmitMagnet);
+        assert_eq!(fx[0], Effect::CancelPreview);
+        assert!(matches!(&fx[1], Effect::Preview { source: PickSource::Link(u), .. } if u == "https://h/x.torrent"));
         assert!(!s.add_open && s.magnet_input.is_empty());
     }
 
@@ -1976,7 +2468,7 @@ mod tests {
         let fx = s.update(Message::SubmitMagnet);
         assert_eq!(fx, vec![Effect::Http(HttpOp::Add(DownloadRequest::new("https://cdn.example.org/a.iso")))]);
         s.update(Message::MagnetInput(format!("magnet:?xt=urn:btih:{HASH}")));
-        assert!(matches!(&s.update(Message::SubmitMagnet)[0], Effect::AddMagnet { .. }));
+        assert!(matches!(&s.update(Message::SubmitMagnet)[0], Effect::Preview { source: PickSource::Magnet(_), .. }));
     }
 
     #[test]
@@ -2050,22 +2542,269 @@ mod tests {
             "/x/b.torrent".into(),
             "javascript:alert(1)".into(),
         ]));
-        // nothing starts: the window comes up and a bad link is reported
+        // nothing starts: the window comes up, a bad link is reported, and
+        // the magnet opens the picker (its file list is only read)
         assert_eq!(fx[0], Effect::Raise);
-        assert!(!fx.iter().any(|e| matches!(e, Effect::AddMagnet { .. } | Effect::Http(_) | Effect::LoadTorrentFile(_))));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::AddDirect { .. } | Effect::AddPicked { .. } | Effect::Http(_))));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Preview { source: PickSource::Magnet(_), .. })));
         assert!(s.toasts.last().unwrap().error);
-        assert_eq!(s.incoming.len(), 3, "the duplicate magnet is merged");
-        assert!(matches!(&s.update(Message::IncomingAdd)[0], Effect::AddMagnet { .. }));
-        assert!(s.update(Message::IncomingSkip).is_empty());
-        assert_eq!(s.update(Message::IncomingAddAll), vec![Effect::LoadTorrentFile("/x/b.torrent".into())]);
+        assert!(s.picker.as_ref().unwrap().from_link);
+        assert_eq!(s.incoming.len(), 2, "the duplicate magnet is merged; the picker took the first");
+        // cancelling the picker leaves the web link in the sheet
+        let fx = s.update(Message::PickerCancel);
+        assert_eq!(fx, vec![Effect::CancelPreview]);
+        assert!(s.picker.is_none());
+        assert!(matches!(s.incoming.front().unwrap().link, Link::Http(_)));
+        // adding it: the .torrent behind it opens the picker
+        let fx = s.update(Message::IncomingAdd);
+        assert!(matches!(&fx[0], Effect::Http(HttpOp::Add(r)) if r.source.as_deref() == Some("link")));
+        assert!(matches!(&fx[1], Effect::Preview { source: PickSource::File(p), .. } if p == std::path::Path::new("/x/b.torrent")));
         assert!(s.incoming.is_empty());
+        s.update(Message::Escape);
+        assert!(s.picker.is_none(), "Escape closes the picker");
+        // "Add all" adds torrents with every file, no picker
+        s.update(Message::LinksOpened(vec!["https://a.example/x.zip".into(), format!("magnet:?xt=urn:btih:{HASH}")]));
+        assert!(s.picker.is_none(), "a web link in front keeps the sheet");
+        let fx = s.update(Message::IncomingAddAll);
+        assert!(matches!(&fx[0], Effect::Http(_)));
+        assert!(matches!(&fx[1], Effect::AddDirect { source: PickSource::Magnet(_), dir } if dir == std::path::Path::new("/tmp/dl")));
+        assert!(s.incoming.is_empty() && s.picker.is_none());
         // Escape skips one
-        s.update(Message::LinksOpened(vec!["https://a.example/x.zip".into()]));
+        s.update(Message::LinksOpened(vec!["https://a.example/y.zip".into()]));
         s.update(Message::Escape);
         assert!(s.incoming.is_empty());
-        // a direct link from outside is tagged so the card says where it came from
-        s.update(Message::LinksOpened(vec!["torust://add?url=https://a.example/y.zip".into()]));
-        assert!(matches!(&s.update(Message::IncomingAdd)[0], Effect::Http(HttpOp::Add(r)) if r.source.as_deref() == Some("link")));
+    }
+
+    fn preview(files: &[(usize, &str, u64)]) -> Box<TorrentPreview> {
+        Box::new(TorrentPreview {
+            info_hash: HASH.into(),
+            name: "Pack".into(),
+            magnet: format!("magnet:?xt=urn:btih:{HASH}"),
+            total_bytes: files.iter().map(|f| f.2).sum(),
+            private: false,
+            multi_file: true,
+            folder: "Pack".into(),
+            files: files.iter().map(|(i, p, n)| PreviewFile { index: *i, path: (*p).into(), size: *n }).collect(),
+            torrent_bytes: vec![1, 2, 3],
+            existing: None,
+        })
+    }
+
+    fn open_magnet(s: &mut State) -> u64 {
+        s.update(Message::Pasted(Some(format!("magnet:?xt=urn:btih:{HASH}&dn=Pack"))));
+        s.picker_gen
+    }
+
+    #[test]
+    fn picker_selects_files_and_adds_the_choice() {
+        let mut s = st();
+        let gen = open_magnet(&mut s);
+        let p = s.picker.as_ref().unwrap();
+        assert!(p.loading() && p.label == "Pack");
+        assert!(s.animating(), "the loading bar runs");
+        // a stale answer is ignored
+        s.update(Message::PickerResolved(gen - 1, Err("old".into())));
+        assert!(s.picker.as_ref().unwrap().loading());
+        s.update(Message::PickerDirChecked(gen, "/tmp/dl".into(), Ok("/tmp/dl".into()), Some((100, 1000))));
+        s.update(Message::PickerResolved(gen, Ok(preview(&[(0, "S1/e1.mkv", 40), (2, "S1/e2.mkv", 40), (4, "S1/Subs/en.srt", 1), (5, "x.nfo", 1)]))));
+        let p = s.picker.as_ref().unwrap();
+        assert!(!s.animating());
+        assert_eq!((p.selected_count(), p.selected_bytes(), p.only_files()), (4, 82, None));
+        assert!(!p.short_of_space() && p.can_download());
+        // folders: partial, then all off / on
+        s.update(Message::PickerToggle(3));
+        s.update(Message::PickerToggle(2));
+        let p = s.picker.as_ref().unwrap();
+        assert_eq!(p.folder_state("S1"), Tri::Partial);
+        assert_eq!(p.folder_state("S1/Subs"), Tri::Off);
+        s.update(Message::PickerToggleFolder("S1".into()));
+        assert_eq!(s.picker.as_ref().unwrap().folder_state("S1"), Tri::On);
+        s.update(Message::PickerToggleFolder("S1".into()));
+        assert_eq!(s.picker.as_ref().unwrap().folder_state("S1"), Tri::Off);
+        s.update(Message::PickerAll(false));
+        assert!(!s.picker.as_ref().unwrap().can_download());
+        assert!(s.update(Message::PickerConfirm).is_empty(), "nothing selected: no add");
+        s.update(Message::PickerToggle(0));
+        s.update(Message::PickerToggle(2));
+        // a folder chosen in the picker; first a stale check, then the real one
+        assert_eq!(s.update(Message::PickerChangeDir), vec![Effect::PickDirFor { gen, start: "/tmp/dl".into() }]);
+        assert_eq!(s.update(Message::PickerDirPicked(gen, Some("/media/big".into()))), vec![Effect::CheckDirFor { gen, dir: "/media/big".into() }]);
+        s.update(Message::PickerDirChecked(gen, "/media/big".into(), Ok("/media/big".into()), Some((10, 1000))));
+        assert!(s.picker.as_ref().unwrap().short_of_space(), "41 bytes picked, 10 free");
+        s.update(Message::PickerCollapse("S1".into()));
+        assert!(s.picker.as_ref().unwrap().collapsed.contains("S1"));
+        let fx = s.update(Message::PickerConfirm);
+        assert_eq!(fx.len(), 1);
+        match &fx[0] {
+            Effect::AddPicked { preview, dir, only_files, source } => {
+                assert_eq!(preview.torrent_bytes, vec![1, 2, 3]);
+                assert_eq!(dir, std::path::Path::new("/media/big"));
+                assert_eq!(only_files.as_deref(), Some(&[0usize, 4][..]), "librqbit ids, not positions");
+                assert_eq!(*source, None);
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(s.picker.is_none());
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/tmp/dl"), "the default folder stays");
+    }
+
+    #[test]
+    fn picker_cancel_failure_and_folder_errors() {
+        let mut s = st();
+        let gen = open_magnet(&mut s);
+        assert_eq!(s.update(Message::PickerCancel), vec![Effect::CancelPreview]);
+        assert!(s.picker.is_none());
+        // late answers for a closed picker do nothing
+        s.update(Message::PickerResolved(gen, Ok(preview(&[(0, "a", 1)]))));
+        assert!(s.picker.is_none());
+        let gen = open_magnet(&mut s);
+        s.update(Message::PickerSlow(gen));
+        assert!(s.picker.as_ref().unwrap().slow);
+        // an unusable folder blocks adding
+        s.update(Message::PickerDirChecked(gen, "/tmp/dl".into(), Err("Can't write to /ro: Permission denied".into()), None));
+        assert!(s.update(Message::PickerAddAll).is_empty());
+        s.update(Message::PickerDirPicked(gen, Some("/ok".into())));
+        s.update(Message::PickerDirChecked(gen, "/ok".into(), Ok("/ok".into()), None));
+        // add without choosing (the magnet, every file, into the picked folder)
+        let fx = s.update(Message::PickerAddAll);
+        assert!(matches!(&fx[0], Effect::AddDirect { source: PickSource::Magnet(_), dir } if dir == std::path::Path::new("/ok")));
+        assert!(fx.contains(&Effect::CancelPreview));
+        assert!(s.picker.is_none());
+        // failure, then retry under a new generation
+        let gen = open_magnet(&mut s);
+        s.update(Message::PickerResolved(gen, Err("No peer sent the file list".into())));
+        assert!(matches!(s.picker.as_ref().unwrap().stage, PickStage::Failed(_)));
+        let fx = s.update(Message::PickerRetry);
+        let g2 = s.picker.as_ref().unwrap().gen;
+        assert!(g2 > gen && fx.contains(&Effect::Preview { gen: g2, source: s.picker.as_ref().unwrap().source.clone() }));
+        s.update(Message::PickerResolved(gen, Err("stale".into())));
+        assert!(s.picker.as_ref().unwrap().loading());
+    }
+
+    #[test]
+    fn picker_drops_late_folder_checks_and_waits_for_the_check() {
+        let mut s = st();
+        let gen = open_magnet(&mut s);
+        s.update(Message::PickerResolved(gen, Ok(preview(&[(0, "a.iso", 5)]))));
+        // the first folder's check is still out: no Download, no add-all
+        let p = s.picker.as_ref().unwrap();
+        assert!(p.dir_check == DirCheck::Checking && !p.can_download() && p.busy());
+        assert!(s.animating(), "the button's spinner runs");
+        assert!(s.update(Message::PickerConfirm).is_empty());
+        // the user picks /b, then /c; checks come back out of order
+        s.update(Message::PickerDirPicked(gen, Some("/b".into())));
+        s.update(Message::PickerDirPicked(gen, Some("/c".into())));
+        s.update(Message::PickerDirChecked(gen, "/b".into(), Ok("/b".into()), Some((1, 2))));
+        s.update(Message::PickerDirChecked(gen, "/tmp/dl".into(), Err("gone".into()), None));
+        let p = s.picker.as_ref().unwrap();
+        assert_eq!(p.dir, std::path::Path::new("/c"), "a late check does not replace the folder just picked");
+        assert_eq!((&p.dir_check, p.disk), (&DirCheck::Checking, None), "nor block it");
+        s.update(Message::PickerMakeDefault(true));
+        assert!(s.update(Message::PickerConfirm).is_empty(), "an unchecked folder is never saved as the default");
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/tmp/dl"));
+        s.update(Message::PickerDirChecked(gen, "/c".into(), Ok("/abs/c".into()), Some((9, 10))));
+        let p = s.picker.as_ref().unwrap();
+        assert!(p.dir == std::path::Path::new("/abs/c") && p.dir_check == DirCheck::Ok && p.can_download());
+        // a repeated old answer after it passed changes nothing
+        s.update(Message::PickerDirChecked(gen, "/b".into(), Err("late".into()), None));
+        assert_eq!(s.picker.as_ref().unwrap().dir_check, DirCheck::Ok);
+        let fx = s.update(Message::PickerConfirm);
+        assert!(fx.iter().any(|e| matches!(e, Effect::AddPicked { dir, .. } if dir == std::path::Path::new("/abs/c"))));
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/abs/c"));
+        // add without choosing also waits for the check
+        let gen = open_magnet(&mut s);
+        s.update(Message::PickerSlow(gen));
+        assert!(s.update(Message::PickerAddAll).is_empty(), "folder still being checked");
+        s.update(Message::PickerDirChecked(gen, "/abs/c".into(), Ok("/abs/c".into()), None));
+        assert!(s.update(Message::PickerAddAll).iter().any(|e| matches!(e, Effect::AddDirect { .. })));
+    }
+
+    #[test]
+    fn picker_waits_for_the_engine_and_can_set_the_default_folder() {
+        let mut s = st();
+        s.engine = EngineState::Starting;
+        open_magnet(&mut s);
+        assert!(!s.picker.as_ref().unwrap().sent, "no preview before the engine runs");
+        let fx = s.engine_ready();
+        let gen = s.picker_gen;
+        assert!(fx.iter().any(|e| matches!(e, Effect::Preview { gen: g, .. } if *g == gen)));
+        s.update(Message::PickerResolved(gen, Ok(preview(&[(0, "a.iso", 5)]))));
+        s.update(Message::PickerDirPicked(gen, Some("/new".into())));
+        s.update(Message::PickerDirChecked(gen, "/new".into(), Ok("/new".into()), Some((99, 100))));
+        s.update(Message::PickerMakeDefault(true));
+        let fx = s.update(Message::PickerConfirm);
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/new"));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(p) if p.download_dir == std::path::Path::new("/new"))));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Http(HttpOp::Configure { dir, .. }) if dir == std::path::Path::new("/new"))));
+        assert!(fx.iter().any(|e| matches!(e, Effect::AddPicked { only_files: None, .. })));
+        // engine failed: the picker says so instead of spinning
+        let mut s = st();
+        s.engine = EngineState::Starting;
+        open_magnet(&mut s);
+        s.update(Message::EngineFailed("port in use".into()));
+        assert!(matches!(&s.picker.as_ref().unwrap().stage, PickStage::Failed(e) if e.contains("port in use")));
+    }
+
+    #[test]
+    fn search_result_opens_the_picker_and_batches_add_directly() {
+        let mut s = st();
+        s.update(Message::SubmitSearch);
+        s.update(Message::Search(1, SearchUpdate::Results(vec![res("a", "nyaa", 5, 300), res("b", "nyaa", 9, 100)])));
+        let fx = s.update(Message::DownloadResult("a".into()));
+        assert!(matches!(&fx[0], Effect::Preview { source: PickSource::Result(r), .. } if r.info_hash == "a"));
+        assert_eq!(s.picker.as_ref().unwrap().source.source_id().as_deref(), Some("nyaa"));
+        s.update(Message::PickerCancel);
+        s.update(Message::ToggleMark("a".into()));
+        s.update(Message::ToggleMark("b".into()));
+        let fx = s.update(Message::DownloadMarked);
+        assert_eq!(fx.iter().filter(|e| matches!(e, Effect::AddDirect { .. })).count(), 2);
+        assert!(s.picker.is_none());
+    }
+
+    #[test]
+    fn browsing_a_download_folder_applies_it_at_once() {
+        let mut s = st();
+        s.update(Message::Nav(View::Settings));
+        assert_eq!(s.update(Message::DirPicked(Some("/media/dl".into()))), vec![Effect::ApplyDir("/media/dl".into())]);
+        assert!(s.settings_dirty());
+        // the write check failed: nothing changes, the error shows
+        s.update(Message::DirApplied(Err("Can't write to /media/dl: Read-only file system".into())));
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/tmp/dl"));
+        assert!(s.form_error.as_deref().unwrap().contains("Read-only"));
+        // it passed: saved, sent to the direct-download queue, disk re-read
+        let fx = s.update(Message::DirApplied(Ok("/media/dl".into())));
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/media/dl"));
+        assert!(fx.contains(&Effect::SavePrefs(s.prefs.clone())));
+        assert!(fx.contains(&Effect::CheckDisk("/media/dl".into())));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Http(HttpOp::Configure { dir, .. }) if dir == std::path::Path::new("/media/dl"))));
+        assert!(s.toasts.last().unwrap().text.starts_with("New downloads go to"));
+        assert!(!s.settings_dirty() && s.form_error.is_none());
+        // a typed folder goes through the same check on Save
+        s.update(Message::FormDir("/srv/t".into()));
+        let fx = s.update(Message::SaveSettings);
+        assert!(fx.contains(&Effect::ApplyDir("/srv/t".into())));
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/media/dl"), "not before the check");
+        assert_eq!(s.form.download_dir, "/srv/t");
+    }
+
+    #[test]
+    fn leaving_settings_saves_changes() {
+        let mut s = st();
+        s.update(Message::Nav(View::Settings));
+        s.update(Message::FormSeedTime("2h".into()));
+        assert!(s.settings_dirty());
+        // re-selecting Settings does not reset the form
+        s.update(Message::Nav(View::Settings));
+        assert_eq!(s.form.seed_time, "2h");
+        let fx = s.update(Message::Nav(View::Downloads));
+        assert_eq!(s.prefs.seed_time_ms, Some(7_200_000));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(_))));
+        // an invalid form is not saved, and the user is told
+        s.update(Message::Nav(View::Settings));
+        s.update(Message::FormMax("lots".into()));
+        s.update(Message::Nav(View::Search));
+        assert!(s.toasts.last().unwrap().text.starts_with("Settings not saved"));
+        assert_eq!(s.prefs.max_downloads, Prefs::default().max_downloads);
     }
 
     #[test]
@@ -2075,6 +2814,36 @@ mod tests {
         s.update(Message::LinksOpened(batch));
         assert_eq!(s.incoming.len(), LINKS_PER_MINUTE);
         assert!(s.toasts.last().unwrap().text.contains("10 ignored"));
+    }
+
+    #[test]
+    fn extension_magnets_leave_the_inbox_only_once_taken() {
+        use torust::http::{inbox, DownloadRequest};
+        let dir = std::env::temp_dir().join(format!("torust-gui-inbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let magnet = format!("magnet:?xt=urn:btih:{HASH}&dn=Pack");
+        let claim = || {
+            inbox::push_in(&dir, &DownloadRequest::new(magnet.clone())).unwrap();
+            crate::links::InboxAck::new(inbox::drain_claims_in(&dir).pop().unwrap())
+        };
+        let claims = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".claim-")).count();
+        let mut s = st();
+        // taken: it opens the picker and its inbox file goes
+        let ack = claim();
+        let fx = s.update(Message::InboxLink(magnet.clone(), ack.clone()));
+        assert!(fx.contains(&Effect::InboxDone(ack.clone())));
+        assert!(s.picker.is_some());
+        ack.done();
+        assert_eq!(claims(), 0);
+        // past the rate limit: the user is told and the file stays for later
+        s.update(Message::LinksOpened((0..LINKS_PER_MINUTE).map(|i| format!("https://a.example/{i}.zip")).collect()));
+        let ack = claim();
+        let fx = s.update(Message::InboxLink(magnet.clone(), ack.clone()));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::InboxDone(_))));
+        assert!(s.toasts.last().unwrap().text.contains("1 ignored"));
+        drop(ack);
+        assert_eq!(claims(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

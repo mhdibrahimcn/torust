@@ -26,6 +26,8 @@ pub enum Icon {
     Hdd,
     Refresh,
     Caret,
+    /// Points right (a folded tree folder).
+    CaretRight,
     File,
     Copy,
     Trash,
@@ -59,6 +61,7 @@ fn body(i: Icon) -> &'static str {
         Icon::Hdd => r#"<rect x="3.5" y="13" width="17" height="6.5" rx="2"/><path d="M5 13 7.5 5h9L19 13"/><path d="M16.5 16.2h.1"/>"#,
         Icon::Refresh => r#"<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/>"#,
         Icon::Caret => r#"<path d="m7 10 5 5 5-5"/>"#,
+        Icon::CaretRight => r#"<path d="m10 7 5 5-5 5"/>"#,
         Icon::File => r#"<path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-10z"/><path d="M14 3.5v5h5"/>"#,
         Icon::Copy => r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>"#,
         Icon::Trash => r#"<path d="M4.5 7h15"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l1 12.5h9l1-12.5"/><path d="M10.5 11v5M13.5 11v5"/>"#,
@@ -77,7 +80,7 @@ fn handles() -> &'static HashMap<(Icon, u8), svg::Handle> {
         use Icon::*;
         let all = [
             Search, Down, Up, History, Gear, Plus, Magnet, Pause, Play, Folder, X, Alert, Check, Disc, Film, Shield,
-            Peers, Hdd, Refresh, Caret, File, Copy, Trash, Archive, Game, Link, Globe, Plug, Bolt,
+            Peers, Hdd, Refresh, Caret, CaretRight, File, Copy, Trash, Archive, Game, Link, Globe, Plug, Bolt,
         ];
         let mut m = HashMap::new();
         for i in all {

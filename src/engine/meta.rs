@@ -17,7 +17,19 @@ pub struct TorrentInfo {
     /// Paths relative to the download dir (incl. the torrent folder for
     /// multi-file torrents), "/"-separated, padding files skipped.
     pub files: Vec<String>,
+    /// Every non-padding file with its librqbit file id (padding counted, so
+    /// ids can skip numbers). Same order as `files`.
+    pub entries: Vec<FileEntry>,
     pub trackers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    /// librqbit file id (`AddTorrentOptions::only_files`), padding files counted.
+    pub index: usize,
+    /// Path inside the torrent, "/"-separated, without the torrent's own folder.
+    pub path: String,
+    pub size: u64,
 }
 
 pub fn parse_torrent(bytes: &[u8]) -> Option<TorrentInfo> {
@@ -38,7 +50,8 @@ pub fn parse_torrent(bytes: &[u8]) -> Option<TorrentInfo> {
     let total_bytes = v.lengths().total_length();
     let top = folder_name(name.as_deref(), &info_hash);
     let mut files = Vec::new();
-    for fd in v.iter_file_details() {
+    let mut entries = Vec::new();
+    for (index, fd) in v.iter_file_details().enumerate() {
         if fd.attrs().padding {
             continue;
         }
@@ -46,10 +59,78 @@ pub fn parse_torrent(bytes: &[u8]) -> Option<TorrentInfo> {
         if multi_file {
             files.push(format!("{top}/{rel}"));
         } else {
-            files.push(rel);
+            files.push(rel.clone());
+        }
+        entries.push(FileEntry { index, path: rel, size: fd.len });
+    }
+    Some(TorrentInfo { info_hash, name, private, total_bytes, multi_file, files, entries, trackers })
+}
+
+/// Validate a file selection against a torrent: sorted, deduped, only real
+/// (non-padding) file ids, not empty. Selecting every file maps to None (= all).
+pub fn normalize_selection(info: &TorrentInfo, sel: Option<&[usize]>) -> Result<Option<Vec<usize>>, String> {
+    let Some(sel) = sel else { return Ok(None) };
+    let mut v = sel.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    if v.is_empty() {
+        return Err("no files selected".into());
+    }
+    if let Some(bad) = v.iter().find(|i| !info.entries.iter().any(|e| e.index == **i)) {
+        return Err(format!("file {bad} is not in this torrent"));
+    }
+    if v.len() == info.entries.len() {
+        return Ok(None);
+    }
+    Ok(Some(v))
+}
+
+fn picked(sel: Option<&[usize]>, index: usize) -> bool {
+    sel.is_none_or(|s| s.contains(&index))
+}
+
+/// Bytes of the selected files (None = whole torrent).
+pub fn selected_bytes(info: &TorrentInfo, sel: Option<&[usize]>) -> u64 {
+    match sel {
+        None => info.total_bytes,
+        Some(_) => info.entries.iter().filter(|e| picked(sel, e.index)).map(|e| e.size).sum(),
+    }
+}
+
+/// `files` entries (download-dir relative) of the selected files.
+pub fn selected_paths(info: &TorrentInfo, sel: Option<&[usize]>) -> Vec<String> {
+    info.entries.iter().zip(&info.files).filter(|(e, _)| picked(sel, e.index)).map(|(_, f)| f.clone()).collect()
+}
+
+pub fn selected_count(info: &TorrentInfo, sel: Option<&[usize]>) -> usize {
+    info.entries.iter().filter(|e| picked(sel, e.index)).count()
+}
+
+/// librqbit creates every file of a torrent, picked or not. Once the picked
+/// files are done, delete the unpicked ones that stayed empty (and folders
+/// left empty by that) under `dir`, the download folder. Files holding data
+/// (a piece shared with a picked file) stay. Returns how many were deleted.
+pub fn prune_unselected(dir: &Path, info: &TorrentInfo, sel: Option<&[usize]>) -> usize {
+    let mut n = 0;
+    for (e, rel) in info.entries.iter().zip(&info.files) {
+        if picked(sel, e.index) || !rel.split('/').all(is_safe_component) {
+            continue;
+        }
+        let path = dir.join(rel);
+        let empty = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0);
+        if !empty || std::fs::remove_file(&path).is_err() {
+            continue;
+        }
+        n += 1;
+        let mut d = path.parent();
+        while let Some(p) = d.filter(|p| *p != dir && p.starts_with(dir)) {
+            if std::fs::remove_dir(p).is_err() {
+                break;
+            }
+            d = p.parent();
         }
     }
-    Some(TorrentInfo { info_hash, name, private, total_bytes, multi_file, files, trackers })
+    n
 }
 
 /// The folder a multi-file torrent is written into: its own name when that is
@@ -148,5 +229,62 @@ mod tests {
         assert_eq!(output_folder(Path::new("/d"), Some("Show"), true, "id"), PathBuf::from("/d/Show"));
         assert_eq!(output_folder(Path::new("/d"), Some("../x"), true, "id"), PathBuf::from("/d/id"));
         assert_eq!(output_folder(Path::new("/d"), Some("f.mkv"), false, "id"), PathBuf::from("/d"));
+    }
+
+    #[test]
+    fn selections_use_librqbit_ids() {
+        // id 1 is a padding file: not listed, not selectable.
+        let e = |index, path: &str, size| FileEntry { index, path: path.into(), size };
+        let info = TorrentInfo {
+            info_hash: "a".repeat(40),
+            name: Some("T".into()),
+            private: false,
+            total_bytes: 60,
+            multi_file: true,
+            files: vec!["T/a".into(), "T/b".into(), "T/c".into()],
+            entries: vec![e(0, "a", 10), e(2, "b", 20), e(3, "c", 30)],
+            trackers: vec![],
+        };
+        assert_eq!(normalize_selection(&info, None), Ok(None));
+        assert_eq!(normalize_selection(&info, Some(&[3, 0, 3])), Ok(Some(vec![0, 3])));
+        assert_eq!(normalize_selection(&info, Some(&[0, 2, 3])), Ok(None));
+        assert!(normalize_selection(&info, Some(&[])).is_err());
+        assert!(normalize_selection(&info, Some(&[1])).is_err());
+        assert!(normalize_selection(&info, Some(&[9])).is_err());
+        assert_eq!(selected_bytes(&info, Some(&[0, 3])), 40);
+        assert_eq!(selected_bytes(&info, None), 60);
+        assert_eq!(selected_paths(&info, Some(&[2])), vec!["T/b".to_string()]);
+        assert_eq!(selected_count(&info, Some(&[2, 3])), 2);
+    }
+
+    #[test]
+    fn unpicked_empty_files_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("torust-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = |index, path: &str| FileEntry { index, path: path.into(), size: 10 };
+        let info = TorrentInfo {
+            info_hash: "a".repeat(40),
+            name: Some("T".into()),
+            private: false,
+            total_bytes: 50,
+            multi_file: true,
+            files: vec!["T/a".into(), "T/b".into(), "T/x/c".into(), "T/y/d".into(), "T/../e".into()],
+            entries: vec![e(0, "a"), e(1, "b"), e(2, "x/c"), e(3, "y/d"), e(4, "../e")],
+            trackers: vec![],
+        };
+        std::fs::create_dir_all(dir.join("T/x")).unwrap();
+        std::fs::create_dir_all(dir.join("T/y")).unwrap();
+        std::fs::write(dir.join("T/a"), b"picked").unwrap();
+        std::fs::write(dir.join("T/b"), b"").unwrap(); // unpicked, empty
+        std::fs::write(dir.join("T/x/c"), b"").unwrap(); // unpicked, empty, alone in x
+        std::fs::write(dir.join("T/y/d"), b"edge").unwrap(); // unpicked, shares a piece
+        std::fs::write(dir.join("e"), b"").unwrap(); // outside the torrent folder
+        // every file picked: nothing to do
+        assert_eq!(prune_unselected(&dir, &info, None), 0);
+        assert_eq!(prune_unselected(&dir, &info, Some(&[0])), 2);
+        assert!(dir.join("T/a").exists() && dir.join("T/y/d").exists() && dir.join("e").exists());
+        assert!(!dir.join("T/b").exists() && !dir.join("T/x").exists(), "empty folder left by it goes too");
+        assert!(dir.join("T").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

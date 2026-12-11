@@ -32,13 +32,15 @@ struct App {
     /// Kept for the subscription: it carries the receiver taken at start.
     handle: Option<engine::QueueHandle>,
     search: Option<iced::task::Handle>,
+    /// The picker's running file-list fetch (aborted when it closes).
+    preview: Option<iced::task::Handle>,
 }
 
 impl App {
     fn boot(demo: bool) -> (Self, Task<Message>) {
         if demo {
             let state = demo::state();
-            return (Self { state, queue: None, http: None, http_handle: None, handle: None, search: None }, Task::none());
+            return (Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None }, Task::none());
         }
         let prefs = prefs::load();
         let sources = torust::sources::registry()
@@ -47,9 +49,12 @@ impl App {
             .collect();
         let start = engine::start(&prefs);
         let disk = engine::run(state::Effect::CheckDisk(prefs.download_dir.clone()), None, None, &prefs, &EngineState::Starting);
+        // Say so now when the saved folder can't take downloads (missing
+        // drive, no permission), not later as a failed torrent.
+        let writable = engine::run(state::Effect::CheckWritable(prefs.download_dir.clone()), None, None, &prefs, &EngineState::Starting);
         let state = State::new(prefs, sources, EngineState::Starting);
-        let app = Self { state, queue: None, http: None, http_handle: None, handle: None, search: None };
-        (app, Task::batch([start, engine::start_http(), disk]))
+        let app = Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None };
+        (app, Task::batch([start, engine::start_http(), disk, writable]))
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
@@ -63,7 +68,7 @@ impl App {
                 self.http_handle = Some(h.clone());
             }
             Message::CloseRequested => {
-                if let Some(h) = self.search.take() {
+                for h in [self.search.take(), self.preview.take()].into_iter().flatten() {
                     h.abort();
                 }
                 self.handle = None;
@@ -102,6 +107,23 @@ impl App {
             let (task, handle) = engine::run(effect, self.queue.clone(), None, &self.state.prefs, &self.state.engine).abortable();
             self.search = Some(handle);
             return task;
+        }
+        match effect {
+            state::Effect::Preview { .. } => {
+                if let Some(h) = self.preview.take() {
+                    h.abort();
+                }
+                let (task, handle) = engine::run(effect, self.queue.clone(), None, &self.state.prefs, &self.state.engine).abortable();
+                self.preview = Some(handle);
+                return task;
+            }
+            state::Effect::CancelPreview => {
+                if let Some(h) = self.preview.take() {
+                    h.abort();
+                }
+                return Task::none();
+            }
+            _ => {}
         }
         engine::run(effect, self.queue.clone(), self.http.clone(), &self.state.prefs, &self.state.engine)
     }

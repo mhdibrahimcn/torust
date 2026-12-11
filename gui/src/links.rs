@@ -160,17 +160,60 @@ pub fn links_in_args(args: &[String]) -> Vec<String> {
 /// it. An empty batch means "a second launch with nothing to open": the
 /// window comes to the front. Sent before the subscription starts, batches
 /// wait in the channel, so cold-launch links are not lost.
-type Bus = (UnboundedSender<Vec<String>>, Mutex<Option<UnboundedReceiver<Vec<String>>>>);
+type Bus = (UnboundedSender<Posted>, Mutex<Option<UnboundedReceiver<Posted>>>);
+
+/// What reaches the bus.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Posted {
+    Links(Vec<String>),
+    /// A magnet from the browser extension (via the inbox); its inbox file
+    /// is deleted only once the app has taken it.
+    Inbox(String, InboxAck),
+}
+
+/// An inbox claim, finished (`done`) once the app took the link. Dropped
+/// unfinished, the request stays in the inbox and is read again later.
+#[derive(Clone)]
+pub struct InboxAck(std::sync::Arc<Mutex<Option<torust::http::inbox::Claim>>>);
+
+impl InboxAck {
+    pub fn new(c: torust::http::inbox::Claim) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(Some(c))))
+    }
+    pub fn done(&self) {
+        if let Some(c) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            c.done();
+        }
+    }
+}
+
+impl std::fmt::Debug for InboxAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InboxAck")
+    }
+}
+
+impl PartialEq for InboxAck {
+    fn eq(&self, o: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
+}
 static BUS: LazyLock<Bus> = LazyLock::new(|| {
     let (tx, rx) = unbounded_channel();
     (tx, Mutex::new(Some(rx)))
 });
 
 pub fn post(links: Vec<String>) {
-    let _ = BUS.0.send(links);
+    let _ = BUS.0.send(Posted::Links(links));
 }
 
-pub fn take_receiver() -> Option<UnboundedReceiver<Vec<String>>> {
+/// A browser-extension magnet; see `InboxAck`.
+pub fn post_claim(c: torust::http::inbox::Claim) {
+    let url = c.request.url.trim().to_string();
+    let _ = BUS.0.send(Posted::Inbox(url, InboxAck::new(c)));
+}
+
+pub fn take_receiver() -> Option<UnboundedReceiver<Posted>> {
     BUS.1.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
@@ -606,7 +649,7 @@ mod tests {
         }
         assert!(sent, "first app never listened");
         let got = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
-        assert_eq!(got, vec!["magnet:?xt=urn:btih:abc".to_string()]);
+        assert_eq!(got, Posted::Links(vec!["magnet:?xt=urn:btih:abc".to_string()]));
         // a second server sees the live one and steps aside
         tokio::time::timeout(Duration::from_secs(2), serve_at(ep.clone())).await.expect("returns at once");
         server.abort();

@@ -546,6 +546,17 @@ fn native_host_messages() {
     // Already claimed by the app: not withdrawn.
     assert_eq!(h(r#"{"v":1,"type":"withdraw","id":"rq-2"}"#)["withdrawn"], false);
     assert_eq!(h(r#"{"v":1,"type":"download","url":"https://e.com/x","private":"yes"}"#)["ok"], false);
+
+    // Extension magnets are queued for the app's torrent side (cookies and
+    // file names are dropped); a magnet without a valid hash is refused.
+    let m = r#"{"v":1,"type":"download","id":"mg-1","url":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=x","cookies":"k=v","filename":"evil","source":"chrome"}"#;
+    assert_eq!(h(m)["ok"], true);
+    let got = inbox::drain_in(&dir);
+    assert_eq!(got.len(), 1);
+    assert!(native::is_magnet(&got[0].url));
+    assert_eq!((got[0].cookies.as_deref(), got[0].filename.as_deref(), got[0].source.as_deref()), (None, None, Some("chrome")));
+    assert_eq!(h(r#"{"v":1,"type":"download","url":"magnet:?xt=urn:btih:nothex"}"#)["ok"], false);
+    assert!(!native::is_magnet("https://e.com/magnet:"));
 }
 
 #[test]
@@ -688,6 +699,34 @@ async fn inbox_watch_takes_a_burst_once_each() {
     got.sort();
     got.dedup();
     assert_eq!(got.len(), 50, "every request exactly once");
+}
+
+#[tokio::test]
+async fn inbox_magnets_stay_until_the_app_takes_them() {
+    let root = temp_dir("inbox-magnet");
+    let dir = root.join("inbox");
+    let m = HttpManager::start(HttpConfig::under(&root));
+    let (tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    m.feed_from(inbox::watch_in(dir.clone()), move |c| {
+        let _ = tx.send(c);
+    });
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    inbox::push_in(&dir, &DownloadRequest::new(magnet)).unwrap();
+    let c = tokio::time::timeout(Duration::from_secs(5), got.recv()).await.unwrap().unwrap();
+    assert_eq!(c.request.url, magnet);
+    assert!(m.items().is_empty(), "a magnet is not an HTTP download");
+    let files = || std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".claim-")).count();
+    // not taken yet (the app dropped it or quit): the claim file stays and
+    // is read again once stale
+    assert_eq!(files(), 1);
+    drop(c);
+    assert_eq!(files(), 1);
+    inbox::push_in(&dir, &DownloadRequest::new(magnet)).unwrap();
+    let c = tokio::time::timeout(Duration::from_secs(5), got.recv()).await.unwrap().unwrap();
+    assert_eq!(files(), 2);
+    c.done();
+    assert_eq!(files(), 1, "only the taken one is gone");
+    m.shutdown().await;
 }
 
 #[test]

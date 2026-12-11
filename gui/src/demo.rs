@@ -279,6 +279,52 @@ pub fn state() -> State {
     s
 }
 
+/// Free / total space the demo reports for any folder.
+pub const DISK: (u64, u64) = (218 * 1024 * MB, 500 * 1024 * MB);
+
+/// A season pack for the picker: nested folders, a sample, an .nfo, a long
+/// name, padding ids skipped (librqbit counts padding files).
+pub fn preview() -> TorrentPreview {
+    let name = "Pioneer One (2010) Season 1 1080p WEB-DL";
+    let mut files = Vec::new();
+    let mut idx = 0;
+    let mut add = |path: String, size: u64| {
+        files.push(PreviewFile { index: idx, path, size });
+        idx += 2; // a padding file after each
+    };
+    for (e, title, mb) in [
+        (1, "Earthfall", 1460),
+        (2, "Alone in the Dark", 1390),
+        (3, "Sea of Tranquility", 1412),
+        (4, "The Man Who Fell to Earth", 1505),
+        (5, "Triangulation", 1388),
+        (6, "The Very Long Episode Title That Keeps On Going Into the Director's Extended Cut", 1622),
+    ] {
+        add(format!("Pioneer.One.S01E0{e}.{}.1080p.WEB-DL.DD5.1.H.264.mkv", title.replace(' ', ".")), mb * MB);
+    }
+    add("Featurettes/Making.Of.Pioneer.One.1080p.mkv".into(), 612 * MB);
+    add("Featurettes/Cast.Interviews.720p.mkv".into(), 288 * MB);
+    add("Subs/English.srt".into(), 84 * 1024);
+    add("Subs/Spanish.srt".into(), 88 * 1024);
+    add("Subs/Commentary/Director.Commentary.English.srt".into(), 120 * 1024);
+    add("Sample/pioneer.one.s01e01.sample.mkv".into(), 42 * MB);
+    add("Pioneer.One.S01.nfo".into(), 6 * 1024);
+    let total = files.iter().map(|f| f.size).sum();
+    let h = hash(300);
+    TorrentPreview {
+        magnet: magnet(&h, name),
+        info_hash: h,
+        name: name.into(),
+        total_bytes: total,
+        private: false,
+        multi_file: true,
+        folder: name.into(),
+        files,
+        torrent_bytes: vec![],
+        existing: None,
+    }
+}
+
 /// The demo's answer to a search: rows whose name contains every word.
 pub fn search(query: &str) -> Vec<TorrentResult> {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
