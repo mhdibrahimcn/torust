@@ -16,6 +16,9 @@ use torust::types::*;
 pub const SAMPLE_CAP: usize = 3600;
 pub const TOAST_MS: u64 = 4000;
 pub const RECENT_CAP: usize = 8;
+/// Eased progress closer than this to the real value snaps to it (and stops
+/// the frame ticks).
+const EASE_SNAP: f32 = 0.002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -686,8 +689,9 @@ impl State {
         self.shown.get(&item.id).copied().unwrap_or(item.progress as f32)
     }
 
+    /// Only the Downloads view draws eased bars; elsewhere nothing needs frames.
     pub fn animating(&self) -> bool {
-        self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > 0.0005))
+        self.view == View::Downloads && self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))
     }
 
     pub fn groups_of(&self, source: &str) -> &[SourceGroup] {
@@ -844,8 +848,13 @@ impl State {
         let live: HashSet<&str> = s.items.iter().map(|i| i.id.as_str()).chain(self.http.iter().map(|h| h.id.as_str())).collect();
         self.shown.retain(|k, _| live.contains(k.as_str()));
         self.samples.retain(|k, _| live.contains(k.as_str()));
+        let easing = self.view == View::Downloads;
         for it in &s.items {
-            self.shown.entry(it.id.clone()).or_insert(it.progress as f32);
+            let v = self.shown.entry(it.id.clone()).or_insert(it.progress as f32);
+            if !easing {
+                // Not drawn: keep it current so Downloads opens on the real value.
+                *v = it.progress as f32;
+            }
             if sample {
                 let q = self.samples.entry(it.id.clone()).or_default();
                 q.push_back(if it.status == DownloadStatus::Downloading { it.speed as f32 } else { 0.0 });
@@ -938,9 +947,9 @@ impl State {
         let k = 1.0 - (-dt / 0.15).exp();
         for it in &self.items {
             let target = it.progress as f32;
-            let v = self.shown.entry(it.id.clone()).or_insert(target);
+            let Some(v) = self.shown.get_mut(&it.id) else { continue };
             *v += (target - *v) * k;
-            if (target - *v).abs() < 0.0005 {
+            if (target - *v).abs() < EASE_SNAP {
                 *v = target;
             }
         }
@@ -1559,6 +1568,23 @@ mod tests {
             s.update(Message::Frame(t));
         }
         assert_eq!(s.shown["a"], 0.5);
+        assert!(!s.animating());
+    }
+
+    #[test]
+    fn easing_only_runs_on_downloads() {
+        let mut s = st();
+        let t0 = Instant::now();
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.1, 1)], t0));
+        s.update(Message::Nav(View::History));
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 1)], t0 + Duration::from_secs(1)));
+        assert!(!s.animating(), "no frames while the bars are not drawn");
+        assert_eq!(s.shown["a"], 0.5, "kept current off-screen");
+        s.update(Message::Nav(View::Downloads));
+        assert!(!s.animating(), "Downloads opens on the real value");
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.9, 1)], t0 + Duration::from_secs(2)));
+        assert!(s.animating());
+        s.update(Message::Nav(View::Search));
         assert!(!s.animating());
     }
 

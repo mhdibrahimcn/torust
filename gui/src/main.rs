@@ -121,7 +121,8 @@ impl App {
             subs.push(engine::links_subscription());
         }
         if self.state.animating() {
-            subs.push(window::frames().map(Message::Frame));
+            // ~30 Hz is smooth for a 150 ms ease and half the vsync rebuilds.
+            subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
         }
         Subscription::batch(subs)
     }
