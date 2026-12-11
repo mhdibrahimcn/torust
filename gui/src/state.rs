@@ -2,7 +2,9 @@
 //! state and returns `Effect`s that `main.rs` turns into engine calls. That
 //! keeps everything below unit-testable without a running Queue.
 use crate::links::Link;
-use crate::prefs::{Form, Prefs};
+use crate::prefs::{FinishAction, Form, Prefs};
+use torust::config::transfer::Transfer;
+use torust::engine::bandwidth::{BandwidthStatus, SpeedLimits};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -140,7 +142,47 @@ pub struct Snapshot {
     pub seeds: Vec<SeedItem>,
     pub history: Vec<HistoryItem>,
     pub net: NetworkStatus,
+    /// Speed limits in force (None: saved lists, read without an engine).
+    pub bw: Option<SpeedState>,
     pub at: Instant,
+}
+
+/// The engine's speed limits: global ones in force, and per-torrent caps.
+#[derive(Debug, Clone, Default)]
+pub struct SpeedState {
+    pub status: BandwidthStatus,
+    pub torrents: HashMap<String, SpeedLimits>,
+}
+
+/// Editing one torrent's own speed caps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentLimitEdit {
+    pub id: String,
+    pub name: String,
+    pub down: String,
+    pub up: String,
+    pub error: Option<String>,
+}
+
+/// How long "All downloads finished" waits before it acts.
+pub const FINISH_COUNTDOWN: Duration = Duration::from_secs(30);
+
+/// The countdown before the finish action runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finish {
+    pub action: FinishAction,
+    pub deadline: Instant,
+    /// Whole seconds left, for the dialog (updated each tick).
+    pub left: u64,
+}
+
+/// "Refresh link" for a direct download whose link stopped working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshLink {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +523,8 @@ pub enum HttpOp {
     Cancel(String),
     Remove { id: String, delete_files: bool },
     Configure { connections: usize, speed_limit: Option<u64>, dir: PathBuf },
+    /// Point a failed / paused download at a new link (`replace_url`).
+    Refresh { id: String, url: String },
 }
 
 /// What the Integration panel shows (gathered off the UI thread).
@@ -616,6 +660,19 @@ pub enum Message {
     FormSeedTime(String),
     FormHttpConnections(String),
     FormHttpLimit(String),
+    FormDownLimit(String),
+    FormUpLimit(String),
+    FormAltDown(String),
+    FormAltUp(String),
+    FormSchedOn(bool),
+    /// Flip one day (`bandwidth::day_bit`) of the schedule.
+    FormSchedDay(u8),
+    FormSchedFrom(String),
+    FormSchedTo(String),
+    FormSeedRatio(String),
+    FormPeerPort(String),
+    FormUpnp(bool),
+    FormOnFinish(FinishAction),
     PickDir,
     DirPicked(Option<PathBuf>),
     /// The new download folder passed the write check (or why it failed).
@@ -625,6 +682,23 @@ pub enum Message {
     SaveSettings,
     Saved(Result<(), String>),
     NetApplied(Result<NetworkStatus, String>),
+    /// Port / UPnP changes were applied (the session was rebuilt).
+    TransferApplied(Result<NetworkStatus, String>),
+    // speed, recheck, refreshed links, finish action
+    ToggleAltSpeed,
+    AskTorrentLimits(String),
+    LimitDown(String),
+    LimitUp(String),
+    LimitSave,
+    LimitCancel,
+    Recheck(String),
+    AskRefreshLink(String),
+    RefreshUrl(String),
+    RefreshSubmit,
+    RefreshCancel,
+    FinishTick(Instant),
+    FinishCancel,
+    FinishNow,
     // misc
     Toast(String, bool),
     DismissToast(u64),
@@ -675,6 +749,15 @@ pub enum Effect {
     SavePrefs(Prefs),
     SetTrackers(Vec<String>),
     ApplyNetwork(Option<String>),
+    /// Speed limits, schedule, seed ratio live; port / UPnP rebuild the
+    /// session when they changed from `old`.
+    ApplyTransfer { old: Box<Transfer>, new: Box<Transfer> },
+    SetAltSpeed(bool),
+    SetTorrentLimits { id: String, limits: SpeedLimits },
+    /// Hash a torrent's data again.
+    Recheck(String),
+    /// Every download finished: quit, sleep or shut down (after the countdown).
+    Finish(FinishAction),
     DismissLater(u64),
     CheckDisk(PathBuf),
     Http(HttpOp),
@@ -702,6 +785,8 @@ impl Effect {
                 | Effect::ClearHistory
                 | Effect::AddPicked { .. }
                 | Effect::AddDirect { .. }
+                | Effect::Recheck(_)
+                | Effect::SetTorrentLimits { .. }
         )
     }
 }
@@ -759,6 +844,18 @@ pub struct State {
     /// when it is ready.
     pub engine_trackers: Vec<String>,
     pub engine_iface: Option<String>,
+    /// Transfer settings the engine runs with (like `engine_trackers`).
+    pub engine_transfer: Transfer,
+    /// Speed limits in force (from the engine).
+    pub bw: BandwidthStatus,
+    /// "All downloads finished" countdown.
+    pub finish: Option<Finish>,
+    /// Finished-download count when the queue last became busy (None = idle).
+    pub busy_mark: Option<usize>,
+    pub refresh: Option<RefreshLink>,
+    /// Torrents' own speed caps (from the engine).
+    pub torrent_limits: HashMap<String, SpeedLimits>,
+    pub limit_edit: Option<TorrentLimitEdit>,
     pub pending: HashMap<String, Pending>,
     pub form: Form,
     pub form_error: Option<String>,
@@ -827,6 +924,13 @@ impl State {
             form: Form::from_prefs(&prefs),
             engine_trackers: prefs.trackers.clone(),
             engine_iface: prefs.vpn_interface.clone(),
+            engine_transfer: prefs.transfer.clone(),
+            bw: BandwidthStatus { alt_active: prefs.transfer.bandwidth.alt_on, ..Default::default() },
+            finish: None,
+            busy_mark: None,
+            refresh: None,
+            torrent_limits: HashMap::new(),
+            limit_edit: None,
             pending: HashMap::new(),
             prefs,
             form_error: None,
@@ -1059,6 +1163,40 @@ impl State {
             self.engine_iface = self.prefs.vpn_interface.clone();
             out.push(Effect::ApplyNetwork(self.prefs.vpn_interface.clone()));
         }
+        if self.engine_transfer != self.prefs.transfer {
+            let old = std::mem::replace(&mut self.engine_transfer, self.prefs.transfer.clone());
+            out.push(Effect::ApplyTransfer { old: Box::new(old), new: Box::new(self.prefs.transfer.clone()) });
+        }
+    }
+
+    /// A torrent or direct download is transferring or waiting for a slot.
+    pub fn busy(&self) -> bool {
+        self.items.iter().any(|i| matches!(i.status, DownloadStatus::Downloading | DownloadStatus::Queued))
+            || self.http.iter().any(|h| matches!(h.status, HttpStatus::Running | HttpStatus::Queued))
+    }
+
+    fn done_count(&self) -> usize {
+        self.history.len() + self.http.iter().filter(|h| h.status == HttpStatus::Completed).count()
+    }
+
+    /// Start the finish-action countdown when the queue goes idle after at
+    /// least one download finished (pausing or failing everything is not
+    /// "finished"); cancel it when something starts again.
+    pub fn check_finished(&mut self, now: Instant) {
+        if self.engine == EngineState::Demo {
+            return;
+        }
+        if self.busy() {
+            self.finish = None;
+            if self.busy_mark.is_none() {
+                self.busy_mark = Some(self.done_count());
+            }
+            return;
+        }
+        let Some(mark) = self.busy_mark.take() else { return };
+        if self.done_count() > mark && self.prefs.on_finish != FinishAction::None && self.finish.is_none() {
+            self.finish = Some(Finish { action: self.prefs.on_finish, deadline: now + FINISH_COUNTDOWN, left: FINISH_COUNTDOWN.as_secs() });
+        }
     }
 
     fn expect(&mut self, id: &str, op: PendingOp) {
@@ -1149,6 +1287,11 @@ impl State {
         self.seeds = s.seeds;
         self.history = s.history;
         self.net = s.net;
+        if let Some(b) = s.bw {
+            self.bw = b.status;
+            self.torrent_limits = b.torrents;
+        }
+        self.check_finished(Instant::now());
     }
 
     /// A fresh list from the HTTP queue: speed samples (1/s) and selection.
@@ -1177,6 +1320,7 @@ impl State {
             }
         }
         self.http = items;
+        self.check_finished(Instant::now());
     }
 
     /// A link from outside: torrents open the picker, web links download.
@@ -1956,6 +2100,18 @@ impl State {
             Message::FormSeedTime(s) => self.form.seed_time = s,
             Message::FormHttpConnections(s) => self.form.http_connections = s,
             Message::FormHttpLimit(s) => self.form.http_speed_limit = s,
+            Message::FormDownLimit(s) => self.form.down_limit = s,
+            Message::FormUpLimit(s) => self.form.up_limit = s,
+            Message::FormAltDown(s) => self.form.alt_down = s,
+            Message::FormAltUp(s) => self.form.alt_up = s,
+            Message::FormSchedOn(on) => self.form.sched_on = on,
+            Message::FormSchedDay(bit) => self.form.sched_days ^= bit,
+            Message::FormSchedFrom(s) => self.form.sched_from = s,
+            Message::FormSchedTo(s) => self.form.sched_to = s,
+            Message::FormSeedRatio(s) => self.form.seed_ratio = s,
+            Message::FormPeerPort(s) => self.form.peer_port = s,
+            Message::FormUpnp(on) => self.form.upnp = on,
+            Message::FormOnFinish(a) => self.form.on_finish = a,
             Message::PickDir => out.push(Effect::PickDir),
             // Browse… applies the folder at once (after a write check).
             Message::DirPicked(Some(p)) => {
@@ -1994,6 +2150,119 @@ impl State {
                 out.push(self.toast(text, err));
             }
             Message::NetApplied(Err(e)) => out.push(self.toast(format!("Network change failed: {e}"), true)),
+            Message::TransferApplied(Ok(st)) => self.net = st,
+            Message::TransferApplied(Err(e)) => out.push(self.toast(format!("Port change failed: {e}"), true)),
+            Message::ToggleAltSpeed => {
+                let on = !self.bw.alt_active;
+                self.bw.alt_active = on;
+                self.prefs.transfer.bandwidth.alt_on = on;
+                self.engine_transfer.bandwidth.alt_on = on;
+                if self.engine_ok() {
+                    out.push(Effect::SetAltSpeed(on));
+                } else {
+                    self.deferred.push(Effect::SetAltSpeed(on));
+                }
+                out.push(Effect::SavePrefs(self.prefs.clone()));
+                out.push(self.toast(if on { "Alternative speed limits on" } else { "Alternative speed limits off" }, false));
+            }
+            Message::Recheck(id) => {
+                let name = self
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.name.clone())
+                    .or_else(|| self.seeds.iter().find(|s| s.id == id).map(|s| s.name.clone()));
+                if let Some(name) = name {
+                    out.push(Effect::Recheck(id));
+                    out.push(self.toast(format!("Checking the files of {name}"), false));
+                }
+            }
+            Message::AskRefreshLink(id) => {
+                if let Some(h) = self.http.iter().find(|h| h.id == id && matches!(h.status, HttpStatus::Failed | HttpStatus::Paused)) {
+                    self.refresh = Some(RefreshLink { id, name: http_name(h), url: String::new(), error: None });
+                }
+            }
+            Message::RefreshUrl(u) => {
+                if let Some(r) = self.refresh.as_mut() {
+                    r.url = u;
+                    r.error = None;
+                }
+            }
+            Message::RefreshSubmit => {
+                if let Some(r) = self.refresh.as_mut() {
+                    match torust::http::validate_url(&r.url) {
+                        Ok(_) => {
+                            let (id, url) = (r.id.clone(), r.url.trim().to_string());
+                            self.refresh = None;
+                            out.push(Effect::Http(HttpOp::Refresh { id, url }));
+                        }
+                        Err(e) => r.error = Some(format!("{e}")),
+                    }
+                }
+            }
+            Message::RefreshCancel => self.refresh = None,
+            Message::AskTorrentLimits(id) => {
+                let name = self
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.name.clone())
+                    .or_else(|| self.seeds.iter().find(|s| s.id == id).map(|s| s.name.clone()));
+                if let Some(name) = name {
+                    let l = self.torrent_limits.get(&id).copied().unwrap_or_default();
+                    let txt = |v: Option<u64>| v.map(crate::prefs::format_rate).unwrap_or_default();
+                    self.limit_edit = Some(TorrentLimitEdit { id, name, down: txt(l.down), up: txt(l.up), error: None });
+                }
+            }
+            Message::LimitDown(v) => {
+                if let Some(e) = self.limit_edit.as_mut() {
+                    e.down = v;
+                    e.error = None;
+                }
+            }
+            Message::LimitUp(v) => {
+                if let Some(e) = self.limit_edit.as_mut() {
+                    e.up = v;
+                    e.error = None;
+                }
+            }
+            Message::LimitSave => {
+                if let Some(e) = self.limit_edit.as_mut() {
+                    let parsed = crate::prefs::parse_limit(&e.down, "Download limit")
+                        .and_then(|down| crate::prefs::parse_limit(&e.up, "Upload limit").map(|up| SpeedLimits { down, up }));
+                    match parsed {
+                        Ok(limits) => {
+                            let id = e.id.clone();
+                            self.limit_edit = None;
+                            if limits.is_unlimited() {
+                                self.torrent_limits.remove(&id);
+                            } else {
+                                self.torrent_limits.insert(id.clone(), limits);
+                            }
+                            out.push(Effect::SetTorrentLimits { id, limits });
+                        }
+                        Err(msg) => e.error = Some(msg),
+                    }
+                }
+            }
+            Message::LimitCancel => self.limit_edit = None,
+            Message::FinishTick(now) => {
+                if let Some(f) = self.finish.as_mut() {
+                    if now >= f.deadline {
+                        let a = f.action;
+                        self.finish = None;
+                        out.push(Effect::Finish(a));
+                    } else {
+                        f.left = f.deadline.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+                    }
+                }
+            }
+            Message::FinishCancel => self.finish = None,
+            Message::FinishNow => {
+                if let Some(f) = self.finish.take() {
+                    out.push(Effect::Finish(f.action));
+                }
+            }
 
             Message::Toast(text, err) => out.push(self.toast(text, err)),
             Message::DismissToast(id) => self.toasts.retain(|t| t.id != id),
@@ -2006,7 +2275,13 @@ impl State {
             }
             Message::DiskFree(d) => self.disk = d,
             Message::Escape => {
-                if self.confirm.is_some() {
+                if self.finish.is_some() {
+                    self.finish = None;
+                } else if self.limit_edit.is_some() {
+                    self.limit_edit = None;
+                } else if self.refresh.is_some() {
+                    self.refresh = None;
+                } else if self.confirm.is_some() {
                     self.confirm = None;
                 } else if self.picker.is_some() {
                     self.close_picker(&mut out);
@@ -2070,7 +2345,7 @@ mod tests {
     }
 
     fn snap(items: Vec<QueueItem>, at: Instant) -> Message {
-        Message::Snapshot(Box::new(Snapshot { items, seeds: vec![], history: vec![], net: NetworkStatus::default(), at }))
+        Message::Snapshot(Box::new(Snapshot { items, seeds: vec![], history: vec![], net: NetworkStatus::default(), bw: None, at }))
     }
 
     fn res(hash: &str, source: &str, seeders: u32, size: u64) -> TorrentResult {
@@ -2465,7 +2740,7 @@ mod tests {
     fn adds_and_actions_wait_for_the_engine_instead_of_failing() {
         let mut s = st();
         s.engine = EngineState::Starting;
-        let saved = Snapshot { items: vec![item("a", DownloadStatus::Paused, 0.5, 0)], seeds: vec![], history: vec![], net: NetworkStatus::default(), at: Instant::now() };
+        let saved = Snapshot { items: vec![item("a", DownloadStatus::Paused, 0.5, 0)], seeds: vec![], history: vec![], net: NetworkStatus::default(), bw: None, at: Instant::now() };
         s.update(Message::SavedLists(Box::new(saved.clone())));
         assert_eq!(s.items.len(), 1, "saved lists show while the engine starts");
         assert!(s.net.online, "the provisional lists keep the network state");
@@ -2566,6 +2841,7 @@ mod tests {
                 private: None,
             }],
             net: NetworkStatus::default(),
+            bw: None,
             at: Instant::now(),
         };
         let n = missed_notices(&prev, &next, &[]);
@@ -3008,4 +3284,137 @@ mod tests {
         assert!(!s.integration_busy);
         assert!(fx.contains(&Effect::LoadIntegration));
     }
+    fn hist_item(id: &str) -> HistoryItem {
+        HistoryItem {
+            id: id.into(),
+            name: format!("{id}.iso"),
+            source: None,
+            magnet: String::new(),
+            dir: "/tmp/dl".into(),
+            size_bytes: 1000,
+            files: None,
+            completed_at: 0,
+            seed_time_ms: None,
+            private: None,
+        }
+    }
+
+    fn snap_h(items: Vec<QueueItem>, history: Vec<HistoryItem>) -> Message {
+        Message::Snapshot(Box::new(Snapshot { items, seeds: vec![], history, net: NetworkStatus::default(), bw: None, at: Instant::now() }))
+    }
+
+    #[test]
+    fn finish_action_counts_down_after_the_last_download() {
+        let mut s = st();
+        // Off by default: nothing happens.
+        s.update(snap_h(vec![item("a", DownloadStatus::Downloading, 0.5, 9)], vec![]));
+        s.update(snap_h(vec![], vec![hist_item("a")]));
+        assert!(s.finish.is_none());
+        s.prefs.on_finish = FinishAction::Shutdown;
+        s.update(snap_h(vec![item("b", DownloadStatus::Downloading, 0.5, 9), item("c", DownloadStatus::Queued, 0.0, 0)], vec![hist_item("a")]));
+        // One finishes, another is still queued: no countdown yet.
+        s.update(snap_h(vec![item("c", DownloadStatus::Downloading, 0.1, 9)], vec![hist_item("b"), hist_item("a")]));
+        assert!(s.finish.is_none());
+        s.update(snap_h(vec![], vec![hist_item("c"), hist_item("b"), hist_item("a")]));
+        let f = s.finish.expect("countdown");
+        assert_eq!((f.action, f.left), (FinishAction::Shutdown, 30));
+        // Ticks count down; Cancel stops it.
+        s.update(Message::FinishTick(f.deadline - Duration::from_millis(9_500)));
+        assert_eq!(s.finish.unwrap().left, 10);
+        s.update(Message::FinishCancel);
+        assert!(s.finish.is_none());
+        // Pausing everything is not "finished".
+        s.update(snap_h(vec![item("d", DownloadStatus::Downloading, 0.1, 9)], vec![]));
+        s.update(snap_h(vec![item("d", DownloadStatus::Paused, 0.1, 0)], vec![]));
+        assert!(s.finish.is_none());
+        // At the deadline the action runs, once.
+        s.update(snap_h(vec![item("e", DownloadStatus::Downloading, 0.1, 9)], vec![]));
+        s.update(snap_h(vec![], vec![hist_item("e")]));
+        let f = s.finish.unwrap();
+        assert_eq!(s.update(Message::FinishTick(f.deadline)), vec![Effect::Finish(FinishAction::Shutdown)]);
+        assert!(s.finish.is_none());
+        // A new download during the countdown cancels it.
+        s.update(snap_h(vec![item("f", DownloadStatus::Downloading, 0.1, 9)], vec![]));
+        s.update(snap_h(vec![], vec![hist_item("f")]));
+        assert!(s.finish.is_some());
+        s.update(snap_h(vec![item("g", DownloadStatus::Queued, 0.0, 0)], vec![hist_item("f")]));
+        assert!(s.finish.is_none());
+        // Direct downloads count too.
+        s.update(snap_h(vec![], vec![]));
+        s.update(Message::HttpItems(vec![hitem("h", HttpStatus::Running, 10, 1)], Instant::now()));
+        s.update(Message::HttpItems(vec![hitem("h", HttpStatus::Completed, 0, 1)], Instant::now()));
+        assert!(s.finish.is_some());
+        assert_eq!(s.update(Message::FinishNow), vec![Effect::Finish(FinishAction::Shutdown)]);
+    }
+
+    #[test]
+    fn transfer_settings_reach_the_engine() {
+        let mut s = st();
+        s.update(Message::Nav(View::Settings));
+        s.update(Message::FormDownLimit("2MB".into()));
+        s.update(Message::FormSeedRatio("1.5".into()));
+        s.update(Message::FormPeerPort("51413".into()));
+        s.update(Message::FormSchedOn(true));
+        s.update(Message::FormSchedDay(1));
+        let fx = s.update(Message::SaveSettings);
+        let applied = fx.iter().find_map(|e| match e {
+            Effect::ApplyTransfer { old, new } => Some((old.clone(), new.clone())),
+            _ => None,
+        });
+        let (old, new) = applied.expect("transfer applied");
+        assert_eq!(*old, Transfer::default());
+        assert_eq!(new.bandwidth.normal.down, Some(2 << 20));
+        assert_eq!((new.seed_ratio, new.peer_port), (Some(1.5), Some(51413)));
+        assert!(new.bandwidth.schedule.enabled);
+        assert_eq!(new.bandwidth.schedule.days, 0x7e, "Monday flipped off");
+        // Saving again without changes sends nothing new.
+        assert!(!s.update(Message::SaveSettings).iter().any(|e| matches!(e, Effect::ApplyTransfer { .. })));
+        // The status bar switch: engine + saved, without a re-apply.
+        let fx = s.update(Message::ToggleAltSpeed);
+        assert!(fx.contains(&Effect::SetAltSpeed(true)));
+        assert!(s.prefs.transfer.bandwidth.alt_on && s.bw.alt_active);
+        assert!(fx.iter().any(|e| matches!(e, Effect::SavePrefs(p) if p.transfer.bandwidth.alt_on)));
+        assert!(!s.settings_dirty());
+        assert!(!s.update(Message::SaveSettings).iter().any(|e| matches!(e, Effect::ApplyTransfer { .. })));
+    }
+
+    #[test]
+    fn refresh_link_and_recheck() {
+        let mut s = st();
+        let mut h = hitem("h", HttpStatus::Failed, 0, 1);
+        h.error = Some("server answered HTTP 403 (Forbidden)".into());
+        assert!(h.link_expired());
+        s.update(Message::HttpItems(vec![h, hitem("r", HttpStatus::Running, 5, 2)], Instant::now()));
+        s.update(Message::AskRefreshLink("r".into()));
+        assert!(s.refresh.is_none(), "a running download keeps its link");
+        s.update(Message::AskRefreshLink("h".into()));
+        assert_eq!(s.refresh.as_ref().unwrap().name, "h.bin");
+        s.update(Message::RefreshUrl("not a link".into()));
+        assert!(s.update(Message::RefreshSubmit).is_empty());
+        assert!(s.refresh.as_ref().unwrap().error.is_some());
+        s.update(Message::RefreshUrl("https://cdn.example.org/h.bin?sig=new".into()));
+        let fx = s.update(Message::RefreshSubmit);
+        assert_eq!(fx, vec![Effect::Http(HttpOp::Refresh { id: "h".into(), url: "https://cdn.example.org/h.bin?sig=new".into() })]);
+        assert!(s.refresh.is_none());
+        // A torrent's own caps.
+        s.update(snap(vec![item("t", DownloadStatus::Downloading, 0.5, 9)], Instant::now()));
+        s.update(Message::AskTorrentLimits("t".into()));
+        assert_eq!(s.limit_edit.as_ref().map(|e| e.down.as_str()), Some(""));
+        s.update(Message::LimitDown("1MB".into()));
+        s.update(Message::LimitUp("lots".into()));
+        assert!(s.update(Message::LimitSave).is_empty());
+        assert!(s.limit_edit.as_ref().unwrap().error.as_deref().unwrap().contains("Upload limit"));
+        s.update(Message::LimitUp("".into()));
+        let fx = s.update(Message::LimitSave);
+        assert_eq!(fx, vec![Effect::SetTorrentLimits { id: "t".into(), limits: SpeedLimits { down: Some(1 << 20), up: None } }]);
+        assert!(fx[0].needs_engine() && s.limit_edit.is_none());
+        assert_eq!(s.torrent_limits.get("t").and_then(|l| l.down), Some(1 << 20));
+        // Recheck only for torrents the app knows.
+        s.update(snap(vec![item("t", DownloadStatus::Paused, 0.5, 0)], Instant::now()));
+        let fx = s.update(Message::Recheck("t".into()));
+        assert_eq!(fx[0], Effect::Recheck("t".into()));
+        assert!(fx[0].needs_engine());
+        assert!(s.update(Message::Recheck("nope".into())).is_empty());
+    }
+
 }

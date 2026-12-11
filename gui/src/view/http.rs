@@ -47,6 +47,10 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         HttpStatus::Failed => {
             let msg = match it.error.as_deref() {
                 Some("cancelled") => "Cancelled".to_string(),
+                Some(e) if it.link_expired() => {
+                    let code = e.find("HTTP ").map(|i| e[i..].chars().take(8).collect::<String>()).unwrap_or_default();
+                    format!("{code}: paste a new link")
+                }
                 Some(e) => clip(e, 40),
                 None => "Failed".into(),
             };
@@ -73,6 +77,15 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         HttpStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
         HttpStatus::Completed => state_word("Done", GREEN, Mark::Dot),
         // a failed row keeps its fixes in view, hovered or not
+        // an expired link needs a new one, not a retry
+        HttpStatus::Failed if it.link_expired() => row![
+            state_word("Link expired", RED_TEXT, Mark::Dot),
+            pill_sm(Some(Icon::Link), "Refresh link", Some(Message::AskRefreshLink(it.id.clone())), theme::tonal, TEXT),
+            icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into(),
         HttpStatus::Failed => row![
             state_word("Failed", RED_TEXT, Mark::Dot),
             pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT),
@@ -122,6 +135,9 @@ pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         }
         HttpStatus::Failed => buttons = buttons.push(pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)),
         HttpStatus::Completed => {}
+    }
+    if matches!(it.status, HttpStatus::Failed | HttpStatus::Paused) {
+        buttons = buttons.push(pill_sm(Some(Icon::Link), "Refresh link", Some(Message::AskRefreshLink(it.id.clone())), theme::tonal, TEXT));
     }
     buttons = buttons
         .push(pill_sm(Some(Icon::Folder), "Open folder", Some(Message::OpenFolder(dir.clone())), theme::tonal, TEXT))

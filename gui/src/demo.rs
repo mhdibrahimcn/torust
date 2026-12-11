@@ -230,6 +230,7 @@ pub fn state() -> State {
             dht_port: Some(6881),
             incoming_peers: 0,
         },
+        bw: None,
         at: Instant::now(),
     });
     let ubuntu = s.items[0].id.clone();

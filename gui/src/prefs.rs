@@ -3,7 +3,32 @@
 //! read them too); the rest goes to `gui.json` beside it.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use torust::config::transfer::Transfer;
+use torust::engine::bandwidth::{self, AltSchedule, SpeedLimits};
 use torust::http::download::{DEFAULT_CONNECTIONS, MAX_CONNECTIONS};
+
+/// What to do once every download has finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FinishAction {
+    #[default]
+    None,
+    Quit,
+    Sleep,
+    Shutdown,
+}
+
+impl FinishAction {
+    pub const ALL: [FinishAction; 4] = [Self::None, Self::Quit, Self::Sleep, Self::Shutdown];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Do nothing",
+            Self::Quit => "Quit torust",
+            Self::Sleep => "Sleep",
+            Self::Shutdown => "Shut down",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
@@ -23,6 +48,11 @@ pub struct Prefs {
     pub http_connections: usize,
     /// Cap for direct downloads in bytes/s; None = off.
     pub http_speed_limit: Option<u64>,
+    /// Torrent speed limits, alternative limits and schedule, seed ratio,
+    /// listen port and UPnP: config.json, shared with the TUI and daemon.
+    pub transfer: Transfer,
+    /// gui.json `onFinish`.
+    pub on_finish: FinishAction,
 }
 
 impl Default for Prefs {
@@ -37,6 +67,8 @@ impl Default for Prefs {
             recent: vec![],
             http_connections: DEFAULT_CONNECTIONS,
             http_speed_limit: None,
+            transfer: Transfer::default(),
+            on_finish: FinishAction::None,
         }
     }
 }
@@ -52,6 +84,12 @@ struct GuiFile {
     seed_time_ms: Option<u64>,
     #[serde(default)]
     recent: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_none_action")]
+    on_finish: FinishAction,
+}
+
+fn is_none_action(a: &FinishAction) -> bool {
+    *a == FinishAction::None
 }
 
 pub fn gui_file() -> PathBuf {
@@ -67,6 +105,7 @@ pub fn load() -> Prefs {
     let raw: serde_json::Value = torust::config::read_json(&torust::config::config_file()).unwrap_or_default();
     let mut p = from_files(cfg, g);
     (p.http_connections, p.http_speed_limit) = http_from_raw(&raw);
+    p.transfer = torust::config::transfer::from_value(&raw);
     p
 }
 
@@ -90,6 +129,7 @@ fn from_files(cfg: torust::config::Config, g: GuiFile) -> Prefs {
         vpn_interface: g.vpn_interface.filter(|s| !s.trim().is_empty()),
         seed_time_ms: g.seed_time_ms.filter(|ms| *ms > 0),
         recent: g.recent,
+        on_finish: g.on_finish,
         ..Prefs::default()
     }
 }
@@ -108,12 +148,14 @@ pub fn save(p: &Prefs) -> anyhow::Result<()> {
         Some(n) => raw.insert("httpSpeedLimit".into(), n.into()),
         None => raw.remove("httpSpeedLimit"),
     };
+    torust::config::transfer::write_into(&mut raw, &p.transfer);
     torust::config::write_json_atomic(&file, &raw)?;
     let g = GuiFile {
         max_downloads: Some(p.max_downloads),
         vpn_interface: p.vpn_interface.clone(),
         seed_time_ms: p.seed_time_ms,
         recent: p.recent.clone(),
+        on_finish: p.on_finish,
     };
     torust::config::write_json_atomic(&gui_file(), &g)
 }
@@ -128,6 +170,44 @@ pub struct Form {
     pub seed_time: String,
     pub http_connections: String,
     pub http_speed_limit: String,
+    pub down_limit: String,
+    pub up_limit: String,
+    pub alt_down: String,
+    pub alt_up: String,
+    pub sched_on: bool,
+    /// Monday = bit 0 (`bandwidth::day_bit`).
+    pub sched_days: u8,
+    pub sched_from: String,
+    pub sched_to: String,
+    pub seed_ratio: String,
+    /// Empty = automatic (this install's saved port).
+    pub peer_port: String,
+    pub upnp: bool,
+    pub on_finish: FinishAction,
+}
+
+fn rate_text(v: Option<u64>) -> String {
+    v.map(format_rate).unwrap_or_default()
+}
+
+/// A speed field: "" / "0" / "off" = unlimited, else 500KB, 5MB...
+pub fn parse_limit(s: &str, what: &str) -> Result<Option<u64>, String> {
+    rate_field(s, what)
+}
+
+/// "" / "0" / "off" = None; else a rate like 500KB or 5MB.
+fn rate_field(s: &str, what: &str) -> Result<Option<u64>, String> {
+    match s.trim() {
+        "" | "0" => Ok(None),
+        s if s.eq_ignore_ascii_case("off") => Ok(None),
+        s => torust::http::limiter::parse_rate(s).map(Some).ok_or_else(|| format!("{what} looks like 500KB, 5MB or 1.5MB")),
+    }
+}
+
+/// 1.0 -> "1", 1.5 -> "1.5".
+pub fn format_ratio(r: f64) -> String {
+    let s = format!("{r:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 impl Form {
@@ -140,6 +220,18 @@ impl Form {
             seed_time: p.seed_time_ms.map(format_duration).unwrap_or_default(),
             http_connections: p.http_connections.to_string(),
             http_speed_limit: p.http_speed_limit.map(format_rate).unwrap_or_default(),
+            down_limit: rate_text(p.transfer.bandwidth.normal.down),
+            up_limit: rate_text(p.transfer.bandwidth.normal.up),
+            alt_down: rate_text(p.transfer.bandwidth.alt.down),
+            alt_up: rate_text(p.transfer.bandwidth.alt.up),
+            sched_on: p.transfer.bandwidth.schedule.enabled,
+            sched_days: p.transfer.bandwidth.schedule.days,
+            sched_from: bandwidth::format_hhmm(p.transfer.bandwidth.schedule.from_min),
+            sched_to: bandwidth::format_hhmm(p.transfer.bandwidth.schedule.to_min),
+            seed_ratio: p.transfer.seed_ratio.map(format_ratio).unwrap_or_default(),
+            peer_port: p.transfer.peer_port.map(|p| p.to_string()).unwrap_or_default(),
+            upnp: p.transfer.upnp,
+            on_finish: p.on_finish,
         }
     }
 
@@ -167,6 +259,37 @@ impl Form {
             s if s.eq_ignore_ascii_case("off") => None,
             s => Some(torust::http::limiter::parse_rate(s).ok_or_else(|| "Speed limit looks like 500KB, 5MB or 1.5MB".to_string())?),
         };
+        let seed_ratio = match self.seed_ratio.trim() {
+            "" | "0" => None,
+            s => Some(
+                s.parse::<f64>()
+                    .ok()
+                    .and_then(torust::config::transfer::valid_ratio)
+                    .ok_or_else(|| "Share ratio is a number like 1 or 2.5 (empty = no limit)".to_string())?,
+            ),
+        };
+        let peer_port = match self.peer_port.trim() {
+            "" | "0" => None,
+            s => Some(
+                s.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| "Listening port is a number from 1 to 65535 (empty = automatic)".to_string())?,
+            ),
+        };
+        let time = |s: &str| bandwidth::parse_hhmm(s).ok_or_else(|| "Schedule times look like 08:00 or 22:30".to_string());
+        let schedule = AltSchedule { enabled: self.sched_on, days: self.sched_days, from_min: time(&self.sched_from)?, to_min: time(&self.sched_to)? };
+        if schedule.enabled && schedule.days & bandwidth::EVERY_DAY == 0 {
+            return Err("Pick at least one day for the schedule".into());
+        }
+        let transfer = Transfer {
+            bandwidth: bandwidth::Bandwidth {
+                normal: SpeedLimits { down: rate_field(&self.down_limit, "Download limit")?, up: rate_field(&self.up_limit, "Upload limit")? },
+                alt: SpeedLimits { down: rate_field(&self.alt_down, "Alternative download limit")?, up: rate_field(&self.alt_up, "Alternative upload limit")? },
+                alt_on: base.transfer.bandwidth.alt_on,
+                schedule,
+            },
+            seed_ratio,
+            peer_port,
+            upnp: self.upnp,
+        };
         let iface = self.vpn_interface.trim();
         Ok(Prefs {
             download_dir: torust::config::normalize_dir(dir),
@@ -178,6 +301,8 @@ impl Form {
             default_trackers: base.default_trackers,
             http_connections,
             http_speed_limit,
+            transfer,
+            on_finish: self.on_finish,
         })
     }
 }
@@ -245,6 +370,55 @@ mod tests {
         assert_eq!(f.to_prefs(&base).unwrap().http_speed_limit, None);
         assert_eq!(format_rate(1536), "1536");
         assert_eq!(format_rate(512 * 1024), "512KB");
+    }
+
+    #[test]
+    fn transfer_settings_validate_and_round_trip() {
+        let base = Prefs::default();
+        let f0 = Form::from_prefs(&base);
+        // Defaults keep the old behaviour: no limits, automatic port, UPnP on.
+        assert_eq!(f0.to_prefs(&base).unwrap().transfer, Transfer::default());
+        assert_eq!((f0.down_limit.as_str(), f0.peer_port.as_str(), f0.upnp), ("", "", true));
+        let mut f = f0.clone();
+        f.down_limit = "5MB".into();
+        f.up_limit = "512KB".into();
+        f.alt_down = "100KB".into();
+        f.sched_on = true;
+        f.sched_days = bandwidth::WEEKDAYS;
+        f.sched_from = "22:00".into();
+        f.sched_to = "7:00".into();
+        f.seed_ratio = "1.5".into();
+        f.peer_port = "51413".into();
+        f.upnp = false;
+        f.on_finish = FinishAction::Sleep;
+        let p = f.to_prefs(&base).unwrap();
+        let t = &p.transfer;
+        assert_eq!(t.bandwidth.normal, SpeedLimits { down: Some(5 << 20), up: Some(512 << 10) });
+        assert_eq!(t.bandwidth.alt, SpeedLimits { down: Some(100 << 10), up: None });
+        assert_eq!((t.bandwidth.schedule.from_min, t.bandwidth.schedule.to_min), (22 * 60, 7 * 60));
+        assert_eq!((t.seed_ratio, t.peer_port, t.upnp), (Some(1.5), Some(51413), false));
+        let back = Form::from_prefs(&p);
+        assert_eq!((back.sched_to.as_str(), back.seed_ratio.as_str(), back.on_finish), ("07:00", "1.5", FinishAction::Sleep));
+        assert_eq!(back.to_prefs(&p).unwrap(), p);
+        for (field, bad, msg) in [
+            (0, "fast", "Download limit"),
+            (1, "-1", "Share ratio"),
+            (2, "70000", "Listening port"),
+            (3, "25:00", "Schedule times"),
+        ] {
+            let mut g = f.clone();
+            match field {
+                0 => g.down_limit = bad.into(),
+                1 => g.seed_ratio = bad.into(),
+                2 => g.peer_port = bad.into(),
+                _ => g.sched_from = bad.into(),
+            }
+            assert!(g.to_prefs(&base).unwrap_err().contains(msg), "{bad}");
+        }
+        let mut g = f.clone();
+        g.sched_days = 0;
+        assert!(g.to_prefs(&base).unwrap_err().contains("at least one day"));
+        assert_eq!(format_ratio(2.0), "2");
     }
 
     #[test]

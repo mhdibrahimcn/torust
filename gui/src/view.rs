@@ -1,6 +1,7 @@
 //! Rendering only: `view(&State)` builds the widget tree. No state changes here.
 use crate::graph::SpeedGraph;
 use crate::icons::{icon, icon_w, logo, Icon};
+use crate::prefs::FinishAction;
 use crate::state::*;
 use crate::theme::{self, Fill as BarFill, *};
 use iced::alignment::{Horizontal, Vertical};
@@ -386,6 +387,16 @@ fn shell(s: &State, size: iced::Size) -> El<'_> {
     if let Some(c) = &s.confirm {
         layers.push(modal(confirm_dialog(c), Message::ConfirmCancel));
     }
+    if let Some(r) = &s.refresh {
+        layers.push(modal(refresh_dialog(r), Message::RefreshCancel));
+    }
+    if let Some(e) = &s.limit_edit {
+        layers.push(modal(limit_dialog(e), Message::LimitCancel));
+    }
+    // Last: it must be seen (and cancellable) over anything else.
+    if let Some(f) = &s.finish {
+        layers.push(modal(finish_dialog(f), Message::FinishCancel));
+    }
     if s.file_hover {
         layers.push(drop_overlay());
     }
@@ -523,6 +534,89 @@ fn confirm_dialog(c: &Confirm) -> El<'_> {
     container(col).padding(24).width(480).style(theme::modal).into()
 }
 
+/// "Refresh link": paste a new link for a direct download whose link expired.
+fn refresh_dialog(r: &RefreshLink) -> El<'_> {
+    let input = text_input("https://…", &r.url)
+        .on_input(Message::RefreshUrl)
+        .on_submit(Message::RefreshSubmit)
+        .padding([12, 16])
+        .size(14)
+        .font(INTER)
+        .style(theme::input);
+    let mut col = column![
+        dialog_head(
+            format!("New link for “{}”", clip(&r.name, 40)),
+            t("Paste a fresh link to the same file. If the server sends the same file, the download continues where it stopped; otherwise it starts over.", 13.0, TEXT3).into()
+        ),
+        input,
+    ]
+    .spacing(16);
+    if let Some(e) = &r.error {
+        col = col.push(row![icon_w(Icon::Alert, 14.0, RED_TEXT, 2.0), t(e, 13.0, RED_TEXT)].spacing(8).align_y(Alignment::Center));
+    }
+    col = col.push(
+        row![
+            hfill(),
+            pill(None, "Cancel", Some(Message::RefreshCancel), theme::ghost, TEXT2),
+            pill(Some(Icon::Link), "Use link", (!r.url.trim().is_empty()).then_some(Message::RefreshSubmit), theme::primary, ON_ACCENT),
+        ]
+        .spacing(8),
+    );
+    container(col).padding(24).width(540).style(theme::modal).into()
+}
+
+/// One torrent's own speed caps.
+fn limit_dialog(e: &TorrentLimitEdit) -> El<'_> {
+    let inp = |ph: &'static str, v: &str, f: fn(String) -> Message| -> El<'static> {
+        text_input(ph, v).on_input(f).on_submit(Message::LimitSave).padding([11, 16]).size(14).font(INTER).style(theme::input).into()
+    };
+    let field = |label: &'static str, input: El<'static>| -> El<'static> { column![tm(label, 13.5, TEXT), input].spacing(8).width(FILL).into() };
+    let mut col = column![
+        dialog_head(
+            format!("Speed limit for “{}”", clip(&e.name, 40)),
+            t("On top of the global limits. Empty = no limit of its own. Changing it restarts the torrent; verified pieces are kept.", 13.0, TEXT3).into()
+        ),
+        row![field("Download", inp("Unlimited", &e.down, Message::LimitDown)), field("Upload", inp("Unlimited", &e.up, Message::LimitUp))].spacing(16),
+    ]
+    .spacing(16);
+    if let Some(err) = &e.error {
+        col = col.push(row![icon_w(Icon::Alert, 14.0, RED_TEXT, 2.0), t(err, 13.0, RED_TEXT)].spacing(8).align_y(Alignment::Center));
+    }
+    col = col.push(
+        row![hfill(), pill(None, "Cancel", Some(Message::LimitCancel), theme::ghost, TEXT2), pill(Some(Icon::Check), "Save", Some(Message::LimitSave), theme::primary, ON_ACCENT)]
+            .spacing(8),
+    );
+    container(col).padding(24).width(500).style(theme::modal).into()
+}
+
+/// The countdown before the finish action (quit, sleep, shut down).
+fn finish_dialog(f: &Finish) -> El<'_> {
+    let (doing, now) = match f.action {
+        FinishAction::Quit => ("torust quits", "Quit now"),
+        FinishAction::Sleep => ("This computer goes to sleep", "Sleep now"),
+        FinishAction::Shutdown => ("This computer shuts down", "Shut down now"),
+        FinishAction::None => ("Nothing happens", "OK"),
+    };
+    let style: fn(&iced::Theme, button::Status) -> button::Style = if f.action == FinishAction::Shutdown { theme::danger } else { theme::tonal };
+    let fg = if f.action == FinishAction::Shutdown { Color::WHITE } else { TEXT };
+    container(
+        column![
+            dialog_head("All downloads finished", t(format!("{doing} in {} s. Change this in Settings.", f.left), 13.5, TEXT2).into()),
+            row![
+                hfill(),
+                pill(None, now, Some(Message::FinishNow), style, fg),
+                pill(None, "Cancel", Some(Message::FinishCancel), theme::primary, ON_ACCENT),
+            ]
+            .spacing(8),
+        ]
+        .spacing(18),
+    )
+    .padding(24)
+    .width(480)
+    .style(theme::modal)
+    .into()
+}
+
 // ---- sidebar & status bar -----------------------------------------------------------------
 
 fn sidebar(s: &State, compact: bool) -> El<'_> {
@@ -622,6 +716,7 @@ fn status_bar(s: &State) -> El<'_> {
             if s.http_active().0 > 0 { item(Icon::Link, TEXT3, format!("{} connections", s.http_active().1), TEXT2, INTER) } else { space().into() },
             item(Icon::Hdd, TEXT3, free, TEXT2, INTER),
             hfill(),
+            alt_speed_toggle(s),
             engine,
             vpn_badge(s),
         ]
@@ -637,6 +732,30 @@ fn status_bar(s: &State) -> El<'_> {
 }
 
 // ---- downloads ------------------------------------------------------------------------------
+
+/// The alternative speed limits switch ("turtle mode"): neutral when off,
+/// bright when on, with the limits in force on hover.
+fn alt_speed_toggle(s: &State) -> El<'_> {
+    let on = s.bw.alt_active;
+    let label = if on { "Alt speed on" } else { "Alt speed" };
+    let b = button(
+        row![icon_w(Icon::Bolt, 13.0, if on { TEXT } else { TEXT3 }, 2.0), one_line(label, 12.5, if on { TEXT } else { TEXT3 }, INTER_MEDIUM)]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .padding([3, 8])
+    .style(theme::chip_btn(on))
+    .on_press(Message::ToggleAltSpeed);
+    let lim = |v: Option<u64>| v.map(rate).unwrap_or_else(|| "unlimited".into());
+    let l = s.bw.limits;
+    let tip = if on {
+        format!("Alternative limits on{}: ↓ {}, ↑ {}", if s.bw.scheduled { " (scheduled)" } else { "" }, lim(l.down), lim(l.up))
+    } else {
+        format!("Normal limits: ↓ {}, ↑ {}. Click for the alternative limits", lim(l.down), lim(l.up))
+    };
+    let tip = container(t(tip, 12.5, TEXT)).padding([6, 10]).style(theme::raised_box(R_SM));
+    iced::widget::tooltip(b, tip, iced::widget::tooltip::Position::Top).into()
+}
 
 /// "↓ 74 MB/s" / "↑ 1.9 MB/s" spans for a header line.
 fn rate_spans<'a>(down: Option<u64>, up: Option<u64>) -> Vec<Span<'a, (), Font>> {
@@ -820,6 +939,14 @@ fn list_row<'a>(id: &'a str, selected: bool, kind: Icon, name: String, meta: El<
 const TRAIL_DL: f32 = 110.0;
 /// Width of the trailing column in Seeding and History (four actions).
 const TRAIL_WIDE: f32 = 4.0 * 32.0 + 3.0 * 6.0;
+/// Seeding rows have a fifth action (Recheck).
+const TRAIL_SEED: f32 = 5.0 * 32.0 + 4.0 * 6.0;
+
+/// An icon button with a short label on hover.
+fn with_tip<'a>(b: El<'a>, tip: &'a str) -> El<'a> {
+    let tip = container(t(tip, 12.5, TEXT)).padding([6, 10]).style(theme::raised_box(R_SM));
+    iced::widget::tooltip(b, tip, iced::widget::tooltip::Position::Bottom).into()
+}
 
 /// A row's trailing column: its rate, state or time, swapped for the row's
 /// actions while the pointer is over it. It ends at the row padding in every
@@ -1038,6 +1165,12 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     actions = actions
         .push(pill_sm(Some(Icon::Folder), "Open folder", Some(Message::OpenFolder(it.dir.clone())), theme::tonal, TEXT))
         .push(icon_button_sized(Icon::Copy, Message::CopyMagnet(it.magnet.clone()), false, 30.0));
+    if it.status != DownloadStatus::Completed {
+        actions = actions.push(with_tip(
+            icon_button_sized(Icon::Hdd, Message::Recheck(it.id.clone()), false, 30.0),
+            "Recheck files: hash every piece on disk again",
+        ));
+    }
     let source = it.source.as_deref().map(|x| s.source_label(x));
     let mut facts = Vec::new();
     if s.tab == InspTab::Speed {
@@ -1055,6 +1188,21 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         facts.push(kv("Source", kv_text(src)));
     }
     facts.push(kv("Saved to", kv_text(clip(&short_dir(&it.dir), 26))));
+    let lim = s.torrent_limits.get(&it.id).copied().unwrap_or_default();
+    let lim_text = if lim.is_unlimited() {
+        "Global limits".to_string()
+    } else {
+        let r = |v: Option<u64>| v.map(rate).unwrap_or_else(|| "any".into());
+        format!("↓ {}  ↑ {}", r(lim.down), r(lim.up))
+    };
+    facts.push(kv(
+        "Speed limit",
+        button(row![one_line(lim_text, 13.0, TEXT, INTER), one_line("Edit", 12.5, TEXT3, INTER_MEDIUM)].spacing(8).align_y(Alignment::Center))
+            .padding(0)
+            .style(theme::link_btn)
+            .on_press(Message::AskTorrentLimits(it.id.clone()))
+            .into(),
+    ));
     facts.push(kv("Info hash", one_line(hash_short, 12.0, TEXT2, MONO).into()));
 
     let body = column![
@@ -1476,6 +1624,7 @@ fn seed_card<'a>(s: &'a State, sd: &'a SeedItem) -> El<'a> {
     let hovered = s.hovered.as_deref() == Some(&sd.id);
     let acts = vec![
         toggle(),
+        with_tip(icon_button(Icon::Hdd, Message::Recheck(sd.id.clone()), false), "Recheck files"),
         icon_button(Icon::Folder, Message::OpenFolder(sd.dir.clone()), false),
         icon_button(Icon::Copy, Message::CopyMagnet(sd.magnet.clone()), false),
         icon_button(Icon::Trash, Message::AskRemove(sd.id.clone()), false),
@@ -1483,7 +1632,7 @@ fn seed_card<'a>(s: &'a State, sd: &'a SeedItem) -> El<'a> {
     let content = row![
         container(icon_w(Icon::Magnet, 16.0, TEXT3, 1.9)).padding(Padding { top: 2.0, ..Padding::ZERO }),
         column![ell(sd.name.clone(), 15.0, TEXT, INTER_MEDIUM), meta_line(None, meta, TEXT3)].spacing(4).width(FILL),
-        trailing(hovered, right, acts, TRAIL_WIDE),
+        trailing(hovered, right, acts, TRAIL_SEED),
     ]
     .spacing(14)
     .align_y(Alignment::Center);
@@ -1580,11 +1729,77 @@ fn settings_view(s: &State) -> El<'_> {
         ),
     ]
     .spacing(20);
-    let seeding = field(
-        "Seed time for new downloads",
-        "Empty = seed until you stop it. Examples: 30m, 2h, 1d.",
-        container(inp("Forever", &f.seed_time, Message::FormSeedTime)).width(220).into(),
-    );
+    let seeding = column![
+        field(
+            "Seed time for new downloads",
+            "Empty = seed until you stop it. Examples: 30m, 2h, 1d.",
+            container(inp("Forever", &f.seed_time, Message::FormSeedTime)).width(220).into(),
+        ),
+        field(
+            "Stop at share ratio",
+            "Stop seeding once a torrent has uploaded this many times its size (counted since it last started). Empty = no limit. Files stay.",
+            container(inp("No limit", &f.seed_ratio, Message::FormSeedRatio)).width(220).into(),
+        ),
+    ]
+    .spacing(20);
+    // a labelled checkbox row
+    let check = |on: bool, label: &'static str, msg: Message| -> El<'static> {
+        button(row![check_box(on), t(label, 13.5, TEXT)].spacing(10).align_y(Alignment::Center))
+            .padding([6, 4])
+            .style(theme::link_btn)
+            .on_press(msg)
+            .into()
+    };
+    let pair = |a: El<'static>, b: El<'static>| -> El<'static> { row![container(a).width(FILL), container(b).width(FILL)].spacing(16).into() };
+    let speed = {
+        let mut c = column![
+            pair(
+                field("Download limit", "Torrents. Empty = unlimited.", inp("Unlimited", &f.down_limit, Message::FormDownLimit)),
+                field("Upload limit", "Torrents. Empty = unlimited.", inp("Unlimited", &f.up_limit, Message::FormUpLimit)),
+            ),
+            pair(
+                field("Alternative download limit", "Also caps direct downloads while on.", inp("Unlimited", &f.alt_down, Message::FormAltDown)),
+                field("Alternative upload limit", "Alt speed in the status bar turns these on.", inp("Unlimited", &f.alt_up, Message::FormAltUp)),
+            ),
+            check(f.sched_on, "Switch to the alternative limits on a schedule", Message::FormSchedOn(!f.sched_on)),
+        ]
+        .spacing(20);
+        if f.sched_on {
+            const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            let mut days = Row::new().spacing(6);
+            for (i, d) in DAYS.iter().enumerate() {
+                let bit = 1u8 << i;
+                let on = f.sched_days & bit != 0;
+                days = days.push(
+                    button(one_line(*d, 13.0, if on { TEXT } else { TEXT3 }, INTER_MEDIUM))
+                        .padding([6, 10])
+                        .style(theme::chip_btn(on))
+                        .on_press(Message::FormSchedDay(bit)),
+                );
+            }
+            let time = |v: &str, msg: fn(String) -> Message| -> El<'static> { container(inp("08:00", v, msg)).width(96).into() };
+            c = c.push(
+                column![
+                    days,
+                    row![
+                        t("From", 13.5, TEXT2),
+                        time(&f.sched_from, Message::FormSchedFrom),
+                        t("to", 13.5, TEXT2),
+                        time(&f.sched_to, Message::FormSchedTo),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    t("Local time, 24-hour. A range past midnight (22:00 to 07:00) starts on the days picked. Alt speed still works by hand until the next switch.", 12.5, TEXT3),
+                ]
+                .spacing(12),
+            );
+        }
+        c
+    };
+    let port_now: El<'_> = match (&s.engine, s.net.listen_port) {
+        (EngineState::Ready, Some(p)) => t(format!("Listening on port {p}"), 13.0, TEXT3).into(),
+        _ => space().into(),
+    };
     let network = column![
         field(
             "VPN interface",
@@ -1592,8 +1807,24 @@ fn settings_view(s: &State) -> El<'_> {
             container(inp("Any interface", &f.vpn_interface, Message::FormIface)).width(260).into()
         ),
         row![t("Now:", 13.0, TEXT3), vpn_badge(s)].spacing(10).align_y(Alignment::Center),
+        field(
+            "Listening port",
+            "Incoming peer connections. Empty = automatic: a random port, kept for this install. torust can't tell whether the port is reachable from outside.",
+            row![container(inp("Automatic", &f.peer_port, Message::FormPeerPort)).width(140), port_now].spacing(14).align_y(Alignment::Center).into()
+        ),
+        check(f.upnp, "Forward the port on the router with UPnP (not while bound to a VPN interface)", Message::FormUpnp(!f.upnp)),
     ]
     .spacing(14);
+    let finish = field(
+        "Then",
+        "Quit, Sleep and Shut down wait 30 seconds first, so you can cancel.",
+        segmented_on(
+            FinishAction::ALL.iter().map(|a| (*a, a.label().to_string(), None, f.on_finish == *a)).collect(),
+            Message::FormOnFinish,
+            false,
+            BG,
+        ),
+    );
     let trackers = field(
         "Extra trackers",
         "Added to every public torrent. Separate with spaces or commas (udp, http, https, wss).",
@@ -1604,9 +1835,11 @@ fn settings_view(s: &State) -> El<'_> {
     let mut col = column![
         header("Settings", t("Saved to torust's config folder", 14.0, TEXT2).into(), None),
         section("Downloads", None, downloads.into()),
-        section("Seeding", None, seeding),
+        section("Speed", None, speed.into()),
+        section("Seeding", None, seeding.into()),
         section("Direct downloads", None, integration::http_settings(s, field)),
         section("Network", None, network.into()),
+        section("When all downloads finish", None, finish),
         section("Trackers", None, trackers),
         section("Privacy", None, privacy),
     ]

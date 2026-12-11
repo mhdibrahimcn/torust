@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use torust::engine::{AddOutcome, Queue, QueueOptions};
+use crate::prefs::FinishAction;
+use torust::engine::{AddOutcome, EngineTuning, Queue, QueueOptions, StartConfig};
 use torust::http::{HttpConfig, HttpEvent, HttpManager};
 use torust::types::*;
 
@@ -58,7 +59,7 @@ pub fn start(prefs: &Prefs) -> Task<Message> {
     let opts = QueueOptions {
         max_downloads: effective_max_downloads(prefs.max_downloads, torust::engine::max_downloads_from_env()),
         playlist: std::env::var("TORUST_NO_PLAYLIST").map(|v| v.is_empty()).unwrap_or(true),
-        network: NetworkOptions { interface: prefs.vpn_interface.clone(), ..Default::default() },
+        network: NetworkOptions { interface: prefs.vpn_interface.clone(), peer_port: prefs.transfer.peer_port, ..Default::default() },
         seed_time_ms: prefs.seed_time_ms,
         delete_files_on_reap: false,
         restore: true,
@@ -66,9 +67,12 @@ pub fn start(prefs: &Prefs) -> Task<Message> {
         default_trackers: prefs.default_trackers,
     };
     let trackers = prefs.trackers.clone();
+    let transfer = prefs.transfer.clone();
+    let cfg = StartConfig { dirs: None, tuning: EngineTuning { upnp: transfer.upnp, ..Default::default() } };
     Task::future(async move {
-        match Queue::start(opts).await {
+        match Queue::start_with(opts, cfg).await {
             Ok(q) => {
+                q.apply_transfer_settings(&transfer).await;
                 let h = QueueHandle::new(q);
                 h.0.set_trackers(trackers);
                 Message::EngineReady(h)
@@ -88,6 +92,7 @@ pub fn saved_lists() -> Task<Message> {
                 seeds,
                 history,
                 net: Default::default(),
+                bw: None,
                 at: Instant::now(),
             })),
             Err(_) => Message::Noop,
@@ -284,15 +289,46 @@ fn http_op(m: &Arc<HttpManager>, op: HttpOp) -> Option<Message> {
             m.set_speed_limit(speed_limit);
             m.set_download_dir(dir);
         }
+        HttpOp::Refresh { id, url } => {
+            return Some(match m.replace_url(&id, &url) {
+                Ok(()) => Message::Toast("New link set. It continues where it stopped if the file is the same".into(), false),
+                Err(e) => Message::Toast(format!("Link not changed: {e}"), true),
+            });
+        }
     }
     None
+}
+
+/// Sleep or shut the computer down. Errors are logged (the app is closing
+/// or about to sleep, nobody would see a toast).
+pub fn system_action(a: FinishAction) {
+    let cmd: Option<(&str, Vec<&str>)> = match a {
+        FinishAction::None | FinishAction::Quit => None,
+        #[cfg(target_os = "macos")]
+        FinishAction::Sleep => Some(("pmset", vec!["sleepnow"])),
+        #[cfg(target_os = "macos")]
+        FinishAction::Shutdown => Some(("osascript", vec!["-e", "tell application \"System Events\" to shut down"])),
+        #[cfg(target_os = "windows")]
+        FinishAction::Sleep => Some(("rundll32.exe", vec!["powrprof.dll,SetSuspendState", "0,1,0"])),
+        #[cfg(target_os = "windows")]
+        FinishAction::Shutdown => Some(("shutdown", vec!["/s", "/t", "0"])),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        FinishAction::Sleep => Some(("systemctl", vec!["suspend"])),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        FinishAction::Shutdown => Some(("systemctl", vec!["poweroff"])),
+    };
+    if let Some((prog, args)) = cmd {
+        if let Err(e) = std::process::Command::new(prog).args(&args).spawn() {
+            eprintln!("torust: {prog} failed: {e}");
+        }
+    }
 }
 
 /// `at` is taken before reading, so a snapshot whose `at` is later than an
 /// effect's completion is known to include that effect.
 pub fn snapshot(q: &Queue) -> Snapshot {
     let at = Instant::now();
-    Snapshot { items: q.items(), seeds: q.seeds(), history: q.history(), net: q.network_status(), at }
+    Snapshot { items: q.items(), seeds: q.seeds(), history: q.history(), net: q.network_status(), bw: Some(SpeedState { status: q.bandwidth_status(), torrents: q.all_torrent_limits() }), at }
 }
 
 /// Queue events -> snapshots. Bursts are coalesced (one snapshot per ~120ms)
@@ -769,6 +805,40 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             }
             Task::none()
         }
+        Effect::ApplyTransfer { old, new } => match queue {
+            Some(q) => Task::future(async move {
+                q.set_bandwidth(new.bandwidth);
+                q.set_seed_ratio(new.seed_ratio);
+                let mut r = Ok(q.network_status());
+                if old.upnp != new.upnp {
+                    r = q.set_upnp(new.upnp).await;
+                }
+                if r.is_ok() && old.peer_port != new.peer_port {
+                    let patch = NetworkOptions { peer_port: Some(new.peer_port.unwrap_or(0)), ..Default::default() };
+                    r = q.reconfigure_network(patch).await;
+                }
+                Message::TransferApplied(r)
+            }),
+            None => Task::none(),
+        },
+        Effect::SetTorrentLimits { id, limits } => match queue {
+            Some(q) => Task::future(in_lane(id.clone(), async move {
+                q.set_torrent_limits(&id, limits);
+                Message::EngineDone(id, Instant::now())
+            })),
+            None => Task::none(),
+        },
+        Effect::SetAltSpeed(on) => {
+            if let Some(q) = queue {
+                q.set_alt_speed(on);
+            }
+            Task::none()
+        }
+        Effect::Recheck(id) => engine(|q, id| Box::pin(async move {
+            q.force_recheck(&id).await;
+        }), id),
+        // The app shell runs it (it may close the window first).
+        Effect::Finish(_) => Task::none(),
         Effect::ApplyNetwork(iface) => match queue {
             Some(q) => Task::future(async move {
                 let patch = NetworkOptions { interface: Some(iface.unwrap_or_default()), ..Default::default() };

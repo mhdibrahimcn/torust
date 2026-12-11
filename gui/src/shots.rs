@@ -102,8 +102,65 @@ fn screenshots() {
     // the whole scrolling pages, to check their lower sections
     render_at("tall-integration", &s, &dir, (1200.0, 1500.0));
     s.view = View::Settings;
-    render_at("tall-settings", &s, &dir, (1200.0, 1500.0));
-    render_at("tall-narrow-settings", &s, &dir, (960.0, 1500.0));
+    render_at("tall-settings", &s, &dir, (1200.0, 2300.0));
+    render_at("tall-narrow-settings", &s, &dir, (960.0, 2300.0));
+    // the alternative-limits schedule open
+    s.update(Message::Nav(View::Settings));
+    s.update(Message::FormSchedOn(true));
+    s.update(Message::FormSchedDay(1 << 5));
+    s.update(Message::FormSchedDay(1 << 6));
+    s.update(Message::FormSchedFrom("22:00".into()));
+    s.update(Message::FormSchedTo("07:00".into()));
+    s.update(Message::FormAltDown("500KB".into()));
+    render_at("tall-settings-schedule", &s, &dir, (1200.0, 2400.0));
+    s.form = crate::prefs::Form::from_prefs(&s.prefs);
+    // the status bar with the alternative limits on
+    s.view = View::Downloads;
+    s.bw.alt_active = true;
+    render("alt-speed-on", &s, &dir);
+    s.bw.alt_active = false;
+    // "All downloads finished" before a shutdown
+    s.finish = Some(crate::state::Finish {
+        action: crate::prefs::FinishAction::Shutdown,
+        deadline: std::time::Instant::now() + Duration::from_secs(24),
+        left: 24,
+    });
+    render("finish-countdown", &s, &dir);
+    s.finish = None;
+    // a new link for an expired direct download
+    s.refresh = Some(crate::state::RefreshLink {
+        id: "7be2d55f9a10".into(),
+        name: "torust-0.2.0-universal.dmg".into(),
+        url: "https://cdn.example.org/releases/torust-0.2.0-universal.dmg?X-Amz-Signature=…".into(),
+        error: None,
+    });
+    render("refresh-link", &s, &dir);
+    s.refresh = None;
+    // one torrent's own caps
+    if let Some(it) = s.items.first().cloned() {
+        s.selected = Some(it.id.clone());
+        s.torrent_limits.insert(it.id.clone(), torust::engine::bandwidth::SpeedLimits { down: Some(2 << 20), up: Some(256 << 10) });
+        render("torrent-limit", &s, &dir);
+        s.update(Message::AskTorrentLimits(it.id.clone()));
+        render("torrent-limit-dialog", &s, &dir);
+        s.limit_edit = None;
+        s.torrent_limits.clear();
+        s.selected = None;
+    }
+    // a direct download whose signed link expired (HTTP 403)
+    let keep = s.http.clone();
+    let mut dead = s.http[0].clone();
+    dead.id = "e0e0e0e0e0e0".into();
+    dead.status = torust::http::HttpStatus::Failed;
+    dead.speed = 0;
+    dead.connections = 0;
+    dead.error = Some("server answered HTTP 403 (Forbidden)".into());
+    dead.added_at += 600;
+    s.http.push(dead);
+    s.selected = Some("e0e0e0e0e0e0".into());
+    render("expired-link", &s, &dir);
+    s.http = keep;
+    s.selected = None;
     s.view = View::Integration;
     render_at("tall-narrow-integration", &s, &dir, (960.0, 1500.0));
 

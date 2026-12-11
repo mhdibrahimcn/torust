@@ -16,6 +16,7 @@ mod view;
 
 use iced::keyboard::{self, key::Named, Key};
 use iced::{event, window, Element, Event, Size, Subscription, Task};
+use prefs::FinishAction;
 use state::{EngineState, Message, State};
 use std::time::Duration;
 use torust::engine::Queue;
@@ -62,41 +63,53 @@ impl App {
             Message::EngineReady(h) => {
                 self.queue = Some(h.0.clone());
                 self.handle = Some(h.clone());
+                self.link_http();
             }
             Message::HttpReady(h) => {
                 self.http = Some(h.0.clone());
                 self.http_handle = Some(h.clone());
+                self.link_http();
             }
-            Message::CloseRequested => {
-                for h in [self.search.take(), self.preview.take()].into_iter().flatten() {
-                    h.abort();
-                }
-                self.handle = None;
-                self.http_handle = None;
-                let (q, h) = (self.queue.take(), self.http.take());
-                if q.is_none() && h.is_none() {
-                    return iced::exit();
-                }
-                return Task::future(async move {
-                    // Flush queue state; never hang the close on a stuck session.
-                    let torrents = async {
-                        if let Some(q) = q {
-                            let _ = tokio::time::timeout(Duration::from_secs(5), q.shutdown()).await;
-                        }
-                    };
-                    let direct = async {
-                        if let Some(h) = h {
-                            let _ = tokio::time::timeout(Duration::from_secs(5), h.shutdown()).await;
-                        }
-                    };
-                    tokio::join!(torrents, direct);
-                })
-                .then(|_| iced::exit());
-            }
+            Message::CloseRequested => return self.close(None),
             _ => {}
         }
         let effects = self.state.update(msg);
         Task::batch(effects.into_iter().map(|e| self.run(e)))
+    }
+
+    /// The alternative download limit also caps direct downloads.
+    fn link_http(&self) {
+        if let (Some(q), Some(h)) = (&self.queue, &self.http) {
+            q.link_http(h);
+        }
+    }
+
+    /// Flush both queues, run `then` (shut down), and exit.
+    fn close(&mut self, then: Option<FinishAction>) -> Task<Message> {
+        for h in [self.search.take(), self.preview.take()].into_iter().flatten() {
+            h.abort();
+        }
+        self.handle = None;
+        self.http_handle = None;
+        let (q, h) = (self.queue.take(), self.http.take());
+        Task::future(async move {
+            // Flush queue state; never hang the close on a stuck session.
+            let torrents = async {
+                if let Some(q) = q {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), q.shutdown()).await;
+                }
+            };
+            let direct = async {
+                if let Some(h) = h {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), h.shutdown()).await;
+                }
+            };
+            tokio::join!(torrents, direct);
+            if let Some(a) = then {
+                engine::system_action(a);
+            }
+        })
+        .then(|_| iced::exit())
     }
 
     fn run(&mut self, effect: state::Effect) -> Task<Message> {
@@ -123,6 +136,17 @@ impl App {
                 }
                 return Task::none();
             }
+            state::Effect::Finish(a) => {
+                return match a {
+                    FinishAction::None => Task::none(),
+                    FinishAction::Sleep => Task::future(async move {
+                        let _ = tokio::task::spawn_blocking(move || engine::system_action(a)).await;
+                        Message::Noop
+                    }),
+                    FinishAction::Quit => self.close(None),
+                    FinishAction::Shutdown => self.close(Some(a)),
+                };
+            }
             _ => {}
         }
         engine::run(effect, self.queue.clone(), self.http.clone(), &self.state.prefs, &self.state.engine)
@@ -145,6 +169,9 @@ impl App {
         }
         if self.state.engine != EngineState::Demo {
             subs.push(engine::links_subscription());
+        }
+        if self.state.finish.is_some() {
+            subs.push(iced::time::every(Duration::from_millis(500)).map(Message::FinishTick));
         }
         if self.state.animating() {
             // ~30 Hz is smooth for a 150 ms ease and half the vsync rebuilds.
