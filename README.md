@@ -33,7 +33,7 @@ On the real internet, peers and your own connection usually cap download speed, 
 
 ## Desktop app
 
-`torust-gui` has the same search, downloads, seeding and history as the terminal app, in a window: a grey-and-orange layout with live speed graphs, batch download from search results, and web-link downloads in the same list as torrents. An Integration page connects the browser extension and can make torust the default app for `magnet:` links, `.torrent` files and `torust://` links. Links opened from outside always ask "Add download?" first.
+`torust-gui` has the same search, downloads, seeding and history as the terminal app, in a window: a grey-and-orange layout with live speed graphs, batch download from search results, and web-link downloads in the same list as torrents. An Integration page connects the browser extension and can make torust the default app for `magnet:` links, `.torrent` files and `torust://` links. Links opened from outside always ask "Add download?" first. It can open at login into the tray or menu bar, show total speeds and quick controls (pause all, resume all, alternative speed) there, notify when a download finishes or fails, and keep the computer from idle-sleeping while something downloads.
 
 Download the `.dmg` (macOS, Apple Silicon + Intel), `torust-setup-*-x64.exe` (Windows installer, also puts `torust` on your PATH; a portable `.zip` is there too) or `.AppImage` (Linux) from [Releases](https://github.com/mhdibrahimcn/torust/releases). The builds are not signed, so the first launch needs one extra click (see the release notes).
 
@@ -146,6 +146,7 @@ When no app is running, the host starts `torust-gui` if it is installed. Otherwi
 - `--daemon` is not supported on Windows yet.
 - On Windows, only the installer is tested (a silent install, check and uninstall on GitHub's Windows runners for every push). The desktop app and its link handling have not been tried by hand on a real Windows machine.
 - Android: the detail sheet's Files, Peers and Trackers tabs show summaries only, there is no folder picker, and the speed-limit and encryption settings are saved but not applied yet.
+- Desktop on Linux: the tray icon needs a StatusNotifierItem host (GNOME needs the AppIndicator extension), and on Wayland the window can't be hidden, so closing quits and a login start shows the window. Keep-awake uses a logind idle lock, which GNOME's own automatic suspend may not follow.
 - The desktop app can't tell whether its listening port is reachable from outside: the torrent library reports no incoming connections.
 - Tracker error messages don't show on rows yet, and the incoming-peer count always reads 0.
 - In a localhost test, WebTorrent (torlink) could not download from a torust seeder. Under investigation.

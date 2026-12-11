@@ -12,6 +12,10 @@
 - **Recheck files** (desktop app, `recheck` in the serve API): hash every piece on disk again.
 - **Refresh link** (desktop app): a direct download whose link expired (HTTP 401, 403, 404, 410) takes a new link and continues in the same partial file when the server sends the same file (same size and ETag or Last-Modified).
 - **When all downloads finish** (desktop app): quit, sleep or shut down, after a 30-second countdown you can cancel.
+- **Open at login** (desktop app, Settings > System): a LaunchAgent on macOS, the Run key on Windows, an autostart entry on Linux. By default a login start opens to the tray without a window (`torust-gui --minimized`).
+- **Tray / menu bar icon** (desktop app): total speeds in the tooltip, and Show torust, Pause all, Resume all, Alternative speed and Quit. The close button can hide the window to the tray: on by default on Windows and Linux, off on macOS, where the Dock icon brings the window back. On Linux the icon needs a StatusNotifierItem tray (KDE, most other desktops; GNOME with the AppIndicator extension).
+- **Notifications** (desktop app) when a download finishes or fails while torust is in the background. Clicking one opens torust. Direct downloads under 10 MB don't notify unless you turn that on.
+- **Keep the computer awake while downloading** (desktop app, on by default): no idle sleep while anything downloads. The display can still sleep.
 
 ### Fixed
 
