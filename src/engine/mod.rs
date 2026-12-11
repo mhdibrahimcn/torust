@@ -69,6 +69,28 @@ pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 /// Previews kept in memory so the add after a preview skips a second fetch.
 const PREVIEW_CAP: usize = 16;
 const PREVIEW_TTL: Duration = Duration::from_secs(15 * 60);
+/// Connected peers remembered per torrent for its next (re-)add.
+const KEEP_PEERS: usize = 64;
+
+/// Peer addresses as librqbit lists them ("1.2.3.4:6881", "[::1]:6881"),
+/// at most `KEEP_PEERS`; anything else is skipped.
+fn peer_addrs<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<SocketAddr> {
+    keys.into_iter().filter_map(|k| k.parse().ok()).take(KEEP_PEERS).collect()
+}
+
+/// Add `new` to the remembered peers `kept` (no duplicates), keeping the
+/// newest `KEEP_PEERS`.
+fn merge_peers(kept: &mut Vec<SocketAddr>, new: Vec<SocketAddr>) {
+    for a in new {
+        if !kept.contains(&a) {
+            kept.push(a);
+        }
+    }
+    if kept.len() > KEEP_PEERS {
+        let extra = kept.len() - KEEP_PEERS;
+        kept.drain(..extra);
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct QueueOptions {
@@ -387,6 +409,7 @@ impl State {
             if it.status == DownloadStatus::Downloading {
                 it.speed = 0;
                 it.peers = 0;
+                it.peers_found = 0;
                 it.eta = None;
             }
             it.tracker_error = None;
@@ -541,6 +564,22 @@ impl Inner {
     }
     fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().clone()
+    }
+    /// Remember the peers a live torrent is connected to. librqbit drops its
+    /// peer table on pause and delete, and takes peers only when a torrent
+    /// is added (`initial_peers`): a re-add (new speed caps, trackers, a
+    /// restored session) then dials these at once instead of waiting for
+    /// DHT and trackers to find them again.
+    fn remember_peers(&self, id: &str, h: &ManagedTorrent) {
+        let Some(live) = h.live() else { return };
+        let addrs = peer_addrs(live.per_peer_stats_snapshot(Default::default()).peers.keys());
+        if addrs.is_empty() {
+            return;
+        }
+        let mut s = self.st.lock();
+        if s.items.contains_key(id) {
+            merge_peers(s.seen_peers.entry(id.to_string()).or_default(), addrs);
+        }
     }
 
     /// Work out the speed limits in force (normal or alternative, schedule
@@ -786,6 +825,7 @@ impl Inner {
         let Some(key) = hash_of(id) else { return };
         let Some(h) = handle.or_else(|| sess.get(key)) else { return };
         if !forget {
+            self.remember_peers(id, &h);
             if h.is_paused() || sess.pause(&h).await.is_ok() {
                 return;
             }
@@ -867,6 +907,7 @@ impl Inner {
             // A recheck drops it: without fastresume librqbit hashes every piece.
             let bitv = (same_folder && !spec.recheck).then(|| self.bitv_file(id)).flatten();
             let saved = bitv.as_ref().and_then(|f| std::fs::read(f).ok());
+            self.remember_peers(id, &h);
             self.st.lock().applied_limits.remove(id);
             let _ = sess.delete(key()?, false).await;
             if let (Some(f), Some(b)) = (bitv, saved) {
@@ -1078,6 +1119,7 @@ impl Inner {
                 it.error = Some(err.clone());
                 it.speed = 0;
                 it.peers = 0;
+                it.peers_found = 0;
                 it.eta = None;
                 events.push(QueueEvent::Failed { id: id.to_string(), name: it.name.clone(), error: err });
                 self.promote(&mut s);
@@ -1172,11 +1214,14 @@ impl Inner {
             let mut completed = Vec::new();
             let mut failed = Vec::new();
             for (id, st) in &stats {
-                let (down, up, peers) = st
+                let (down, up, peers, found) = st
                     .live
                     .as_ref()
-                    .map(|l| (l.download_speed.as_bytes(), l.upload_speed.as_bytes(), l.snapshot.peer_stats.live))
-                    .unwrap_or((0, 0, 0));
+                    .map(|l| {
+                        let p = &l.snapshot.peer_stats;
+                        (l.download_speed.as_bytes(), l.upload_speed.as_bytes(), p.live, p.seen)
+                    })
+                    .unwrap_or((0, 0, 0, 0));
                 let errored = matches!(st.state, TorrentStatsState::Error);
                 if let Some(it) = s.items.get_mut(id) {
                     if it.status != DownloadStatus::Downloading {
@@ -1195,6 +1240,7 @@ impl Inner {
                     }
                     it.speed = down;
                     it.peers = peers;
+                    it.peers_found = found.max(peers);
                     // Hashing existing data, or waiting for one of librqbit's
                     // init permits, is not stalling: it keeps the slot.
                     if down >= SLOW_RATE || matches!(st.state, TorrentStatsState::Initializing { .. }) {
@@ -1269,6 +1315,7 @@ impl Inner {
                     it.error = Some(err.clone());
                     it.speed = 0;
                     it.peers = 0;
+                    it.peers_found = 0;
                     it.eta = None;
                     events.push(QueueEvent::Failed { id: id.clone(), name: it.name.clone(), error: err });
                 }
@@ -1892,6 +1939,7 @@ impl Queue {
                     downloaded_bytes: 0,
                     speed: 0,
                     peers: 0,
+                    peers_found: 0,
                     eta: None,
                     files: sel_count,
                     error: None,
@@ -1940,6 +1988,7 @@ impl Queue {
             it.status = DownloadStatus::Paused;
             it.speed = 0;
             it.peers = 0;
+            it.peers_found = 0;
             it.eta = None;
             it.tracker_error = None;
             if was_dl {

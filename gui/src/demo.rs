@@ -54,6 +54,7 @@ fn item(n: u32, name: &str, src: &str, st: DownloadStatus, p: f64, total: u64, s
         downloaded_bytes: downloaded,
         speed,
         peers,
+        peers_found: peers,
         eta,
         files: Some(if name.contains("Bunny") { 3 } else { 1 }),
         error: None,

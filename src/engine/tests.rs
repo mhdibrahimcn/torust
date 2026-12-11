@@ -60,6 +60,7 @@ async fn safe_mode_restores_paused() {
         downloaded_bytes: 0,
         speed: 9,
         peers: 9,
+        peers_found: 0,
         eta: None,
         files: None,
         error: None,
@@ -622,6 +623,7 @@ fn bare_item(id: &str, status: DownloadStatus, added_at: i64) -> QueueItem {
         downloaded_bytes: 0,
         speed: 0,
         peers: 0,
+        peers_found: 0,
         eta: None,
         files: None,
         error: None,
@@ -1000,4 +1002,22 @@ async fn force_recheck_hashes_every_piece() {
     assert!(!q2.inner.st.lock().recheck.contains(&id));
     q2.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remembered_peers_parse_dedupe_and_cap() {
+    let keys: Vec<String> = vec!["1.2.3.4:6881".into(), "[2001:db8::1]:51413".into(), "not a peer".into(), "5.6.7.8:0".into()];
+    let addrs = peer_addrs(&keys);
+    assert_eq!(addrs.len(), 3, "garbage skipped");
+    assert_eq!(addrs[1], "[2001:db8::1]:51413".parse::<SocketAddr>().unwrap());
+    let many: Vec<String> = (0..200).map(|i| format!("10.0.{}.{}:6881", i / 250, i % 250)).collect();
+    assert_eq!(peer_addrs(&many).len(), KEEP_PEERS);
+    // merged without duplicates; the oldest go past the cap
+    let mut kept = addrs.clone();
+    merge_peers(&mut kept, addrs.clone());
+    assert_eq!(kept, addrs);
+    merge_peers(&mut kept, peer_addrs(&many));
+    assert_eq!(kept.len(), KEEP_PEERS);
+    assert!(!kept.contains(&addrs[0]), "oldest dropped first");
+    assert_eq!(kept.last(), peer_addrs(&many).last());
 }

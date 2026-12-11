@@ -2545,6 +2545,7 @@ mod tests {
             downloaded_bytes: (progress * 1000.0) as u64,
             speed,
             peers: 3,
+            peers_found: 0,
             eta: Some(60),
             files: Some(1),
             error: None,

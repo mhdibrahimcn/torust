@@ -128,6 +128,7 @@ fn qitem(id: &str, name: &str, status: DownloadStatus, progress: f64) -> QueueIt
         downloaded_bytes: 0,
         speed: 3_500_000,
         peers: 12,
+        peers_found: 0,
         eta: Some(754),
         files: None,
         error: None,
