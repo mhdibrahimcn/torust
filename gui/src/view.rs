@@ -550,7 +550,7 @@ fn sidebar(s: &State, compact: bool) -> El<'_> {
     if compact {
         return container(
             column![
-                container(logo(44.0)).center_x(FILL).padding(Padding { top: 10.0, bottom: 30.0, ..Padding::ZERO }),
+                container(logo(32.0)).center_x(FILL).padding(Padding { top: 10.0, bottom: 30.0, ..Padding::ZERO }),
                 nav(Icon::Search, "Search", View::Search, None),
                 nav(Icon::Down, "Downloads", View::Downloads, None),
                 nav(Icon::Up, "Seeding", View::Seeding, None),
@@ -569,7 +569,8 @@ fn sidebar(s: &State, compact: bool) -> El<'_> {
     }
     container(
         column![
-            container(logo(96.0)).padding(Padding { top: 6.0, right: 0.0, bottom: 26.0, left: 14.0 }),
+            container(row![logo(28.0), text("torust").size(20).color(TEXT).font(INTER_SEMIBOLD)].spacing(10).align_y(Alignment::Center))
+                .padding(Padding { top: 6.0, right: 0.0, bottom: 26.0, left: 14.0 }),
             nav(Icon::Search, "Search", View::Search, None),
             nav(Icon::Down, "Downloads", View::Downloads, Some(s.download_count())),
             nav(Icon::Up, "Seeding", View::Seeding, Some(s.seeding_count())),

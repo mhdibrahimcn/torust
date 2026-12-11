@@ -106,9 +106,10 @@ pub fn icon_w<'a>(i: Icon, size: f32, color: Color, stroke: f32) -> Svg<'a> {
     iced::widget::svg(h).width(size).height(size).style(crate::theme::tint(color))
 }
 
-/// The block-letter TORUST logo with its gold spark.
-pub fn logo<'a>(width: f32) -> Svg<'a> {
+/// The app mark (logo D, the simplified swarm gear on its orange tile) as a `size` px square.
+/// The sidebar sets the word "torust" next to it as a text widget.
+pub fn logo<'a>(size: f32) -> Svg<'a> {
     static H: OnceLock<svg::Handle> = OnceLock::new();
     let h = H.get_or_init(|| svg::Handle::from_memory(include_bytes!("../assets/logo.svg").to_vec())).clone();
-    iced::widget::svg(h).width(width).height(width * 26.0 / 92.0)
+    iced::widget::svg(h).width(size).height(size)
 }
