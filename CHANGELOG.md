@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-11)
 
 ### New
 
@@ -16,6 +16,15 @@
 - **Tray / menu bar icon** (desktop app): total speeds in the tooltip, and Show torust, Pause all, Resume all, Alternative speed and Quit. The close button can hide the window to the tray: on by default on Windows and Linux, off on macOS, where the Dock icon brings the window back. On Linux the icon needs a StatusNotifierItem tray (KDE, most other desktops; GNOME with the AppIndicator extension).
 - **Notifications** (desktop app) when a download finishes or fails while torust is in the background. Clicking one opens torust. Direct downloads under 10 MB don't notify unless you turn that on.
 - **Keep the computer awake while downloading** (desktop app, on by default): no idle sleep while anything downloads. The display can still sleep.
+
+### Faster
+
+- **More peers, sooner**: the listening port stays the same across restarts (picked once at random), public torrents also get six public trackers (`"defaultTrackers": false` turns that off), and two more DHT starting points help a cold start.
+- **Faster peers**: up to 500 requests in flight per peer (was 128), a 5 s connect timeout, and more threads for checking data on disk.
+- **The app opens at once**: saved downloads, seeds and history show while the engine starts, and adds or pauses made meanwhile run once it is ready.
+- **Less disk work**: queue, history and seed lists are saved at most once a second, in compact form.
+- **Big web downloads on Windows** use sparse files, so the partial file isn't filled with zeros first.
+- **Search results** keep their order cached, and moving the mouse over them no longer redraws the list.
 
 ### Fixed
 
