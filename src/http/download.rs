@@ -38,7 +38,11 @@ pub const MIN_STEAL: u64 = 256 * 1024;
 const MAX_WRITE: usize = 128 * 1024;
 pub const DEFAULT_CONNECTIONS: usize = 16;
 pub const MAX_CONNECTIONS: usize = 32;
-const SIDECAR_EVERY: Duration = Duration::from_secs(2);
+/// How often a running download saves its resume sidecar. Each save
+/// fdatasyncs the .part first, so the sidecar never claims bytes a power cut
+/// could lose. 15 s keeps that sync rare (the kernel flushes dirty pages
+/// within ~30 s anyway); a crash or power cut redoes at most ~15 s.
+const SIDECAR_EVERY: Duration = Duration::from_secs(15);
 /// Split a running segment only when its owner needs at least this long to
 /// finish it at its own speed.
 const STEAL_MIN_SECONDS: f64 = 0.75;
@@ -1185,11 +1189,10 @@ struct SidecarWriter {
 
 impl SidecarWriter {
     /// `durable`: fdatasync the data first, so the sidecar never claims
-    /// bytes the disk lacks even after a power cut. Only the last write of
-    /// a stopped download asks for it: a periodic fdatasync pushes the
-    /// whole file to the disk inside the transfer (seconds per GiB on a
-    /// busy disk, measured in the S1/S3 benchmarks), while after a process
-    /// crash the page cache still holds every byte the sidecar claims.
+    /// bytes the disk lacks even after a power cut. Every write that claims
+    /// progress is durable (the periodic one runs off the scheduler loop,
+    /// every SIDECAR_EVERY); only the up-front writes, which claim nothing,
+    /// skip it.
     fn job(&self, file: &Arc<std::fs::File>, segs: Vec<SegState>, durable: bool) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
         let mut s = self.base.clone();
         s.segments = segs;
@@ -1522,7 +1525,7 @@ async fn run_segmented(
                     h.await.map_err(|e| DlError::Io(e.to_string()))??;
                 }
                 let st: Vec<SegState> = segs.iter().map(|s| s.state()).collect();
-                saving = Some(tokio::task::spawn_blocking(sidecar.job(&ctx.file, st, false)));
+                saving = Some(tokio::task::spawn_blocking(sidecar.job(&ctx.file, st, true)));
             }
         }
     }
