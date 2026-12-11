@@ -731,3 +731,30 @@ fn saved_lists_read_what_restore_would() {
     assert_eq!(history, vec![h]);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Changes are written once per poll (compact JSON); adds / removals and
+/// shutdown write at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_files_are_coalesced_and_compact() {
+    let root = tmp("coalesce");
+    let dirs = StateDirs::under(&root);
+    let q = Queue::start_with(QueueOptions::default(), StartConfig { dirs: Some(dirs.clone()), tuning: quiet() }).await.unwrap();
+    let id = "a".repeat(40);
+    for _ in 0..50 {
+        q.inner.st.lock().items.insert(id.clone(), bare_item(&id, DownloadStatus::Paused, 1));
+        q.inner.persist();
+    }
+    assert!(persist::load_queue(&dirs.queue_file).is_empty(), "written before the poll");
+    q.inner.tick(1).await;
+    assert!(wait_for(5, || persist::load_queue(&dirs.queue_file).len() == 1).await);
+    let raw = std::fs::read_to_string(&dirs.queue_file).unwrap();
+    assert!(!raw.contains('\n'), "compact: {raw}");
+    // removal: on disk at once
+    assert!(q.remove(&id, false).await);
+    assert!(persist::load_queue(&dirs.queue_file).is_empty());
+    q.inner.st.lock().items.insert(id.clone(), bare_item(&id, DownloadStatus::Paused, 1));
+    q.inner.persist();
+    q.shutdown().await;
+    assert_eq!(persist::load_queue(&dirs.queue_file).len(), 1, "shutdown flushes");
+    let _ = std::fs::remove_dir_all(root);
+}

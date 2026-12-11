@@ -195,8 +195,19 @@ pub fn save_config_to(file: &Path, cfg: &Config) -> anyhow::Result<()> {
     write_json_atomic(file, &serde_json::Value::Object(obj))
 }
 
-/// Write via temp file + rename, owner-only perms.
+/// Write via temp file + rename, owner-only perms. Pretty-printed (for
+/// files people edit by hand); see `write_json_atomic_compact`.
 pub fn write_json_atomic(file: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    write_bytes_atomic(file, &serde_json::to_vec_pretty(value)?)
+}
+
+/// `write_json_atomic` without the indentation (state files the app
+/// rewrites often: smaller and faster to write and parse).
+pub fn write_json_atomic_compact(file: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    write_bytes_atomic(file, &serde_json::to_vec(value)?)
+}
+
+fn write_bytes_atomic(file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(dir) = file.parent() { std::fs::create_dir_all(dir)?; }
     let tmp = file.with_extension(format!("tmp{}", std::process::id()));
     // Created 0600 from the start (it may hold cookies), never readable by
@@ -212,7 +223,7 @@ pub fn write_json_atomic(file: &Path, value: &impl Serialize) -> anyhow::Result<
     {
         use std::io::Write;
         let mut f = o.open(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(value)?)?;
+        f.write_all(bytes)?;
     }
     std::fs::rename(&tmp, file)?;
     Ok(())

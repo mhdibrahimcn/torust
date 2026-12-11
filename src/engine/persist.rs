@@ -104,15 +104,15 @@ pub fn load_seeds(file: &Path) -> Vec<SeedRecord> {
 }
 
 pub fn save_queue(file: &Path, items: &[QueueItem]) -> anyhow::Result<()> {
-    config::write_json_atomic(file, &items)
+    config::write_json_atomic_compact(file, &items)
 }
 
 pub fn save_history(file: &Path, items: &[HistoryItem]) -> anyhow::Result<()> {
-    config::write_json_atomic(file, &&items[..items.len().min(HISTORY_CAP)])
+    config::write_json_atomic_compact(file, &&items[..items.len().min(HISTORY_CAP)])
 }
 
 pub fn save_seeds(file: &Path, records: &[SeedRecord]) -> anyhow::Result<()> {
-    config::write_json_atomic(file, &records)
+    config::write_json_atomic_compact(file, &records)
 }
 
 pub fn load_selections(file: &Path) -> std::collections::HashMap<String, Vec<usize>> {
@@ -124,7 +124,7 @@ pub fn save_selections(file: &Path, sel: &std::collections::BTreeMap<&String, &V
         let _ = std::fs::remove_file(file);
         return Ok(());
     }
-    config::write_json_atomic(file, sel)
+    config::write_json_atomic_compact(file, sel)
 }
 
 pub fn save_torrent_meta(dirs: &StateDirs, id: &str, bytes: &[u8]) {

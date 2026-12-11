@@ -432,6 +432,8 @@ struct Inner {
     rebuild: tokio::sync::Mutex<()>,
     cancel: CancellationToken,
     write_lock: Mutex<()>,
+    /// State changed since the last write (see `persist`).
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 struct Spec {
@@ -622,13 +624,36 @@ impl Inner {
         })
     }
 
+    /// Save soon: the next poll (within ~1 s) writes the state files once,
+    /// however many changes came in between. Adds and removals use
+    /// `persist_now`.
     fn persist(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Flush a pending `persist` off the runtime.
+    fn flush_soon(self: &Arc<Self>) {
+        if self.dirty.load(std::sync::atomic::Ordering::SeqCst) {
+            let me = self.clone();
+            tokio::task::spawn_blocking(move || {
+                if me.dirty.load(std::sync::atomic::Ordering::SeqCst) {
+                    me.persist_now();
+                }
+            });
+        }
+    }
+
+    /// Write queue / history / seeds / selections now.
+    fn persist_now(&self) {
+        // The snapshot is taken under the write lock so a later snapshot is
+        // never overwritten by an earlier one.
+        let _w = self.write_lock.lock();
+        self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
         let (items, history, seeds, sel) = {
             let mut s = self.st.lock();
             s.prune_selections();
             (s.sorted_items(), s.history.clone(), s.seed_records(), s.selections.clone())
         };
-        let _w = self.write_lock.lock();
         let sel_map: std::collections::BTreeMap<&String, &Vec<usize>> = sel.iter().map(|(k, v)| (k, v)).collect();
         if let Err(e) = persist::save_selections(&self.dirs.selections_file(), &sel_map) {
             tracing::warn!("saving file selections: {e:#}");
@@ -1170,6 +1195,7 @@ impl Inner {
             self.changed();
         }
 
+        self.flush_soon();
         if n % REAP_EVERY_TICKS == 0 {
             self.reap().await;
         }
@@ -1449,7 +1475,7 @@ impl Inner {
                 }
             }
         }
-        self.persist();
+        self.persist_now();
         self.changed();
     }
 }
@@ -1511,6 +1537,7 @@ impl Queue {
             rebuild: tokio::sync::Mutex::new(()),
             cancel: CancellationToken::new(),
             write_lock: Mutex::new(()),
+            dirty: std::sync::atomic::AtomicBool::new(false),
         });
         {
             let mut s = inner.st.lock();
@@ -1765,7 +1792,7 @@ impl Queue {
         if let Some(h) = release {
             i.release(&id, h, false).await;
         }
-        i.persist();
+        i.persist_now();
         i.changed();
         AddOutcome::Added
     }
@@ -1879,7 +1906,7 @@ impl Queue {
         };
         persist::delete_torrent_meta(&i.dirs, id);
         i.release(id, h, true).await;
-        i.persist();
+        i.persist_now();
         i.changed();
     }
 
@@ -1915,7 +1942,7 @@ impl Queue {
             let d = PathBuf::from(dir);
             let _ = tokio::task::spawn_blocking(move || persist::delete_seed_data(&d, &name)).await;
         }
-        i.persist();
+        i.persist_now();
         i.changed();
         true
     }
@@ -1987,7 +2014,7 @@ impl Queue {
         if let Some(h) = h {
             i.spawn_release(id.to_string(), h, true);
         }
-        i.persist();
+        i.persist_now();
         i.changed();
     }
 
@@ -2015,7 +2042,7 @@ impl Queue {
         for (id, h) in released {
             i.spawn_release(id, h, true);
         }
-        i.persist();
+        i.persist_now();
         i.changed();
     }
 
@@ -2156,7 +2183,7 @@ impl Queue {
                 t.abort();
             }
         }
-        i.persist();
+        i.persist_now();
         persist::disarm_boot_marker(&i.dirs);
         let sess = i.session.lock().take();
         if let Some(sess) = sess {
