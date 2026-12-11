@@ -315,6 +315,22 @@ impl State {
         *g
     }
     /// Stop tracking the live torrent (abort a pending attach).
+    /// Forget everything tied to the old librqbit session before a rebuild.
+    /// The new session restores torrents from librqbit's saved state without
+    /// their own speed caps, so `applied_limits` goes too: the next attach
+    /// then re-adds each capped torrent with its caps.
+    fn drop_session(&mut self) {
+        let ids: Vec<String> = self.handles.keys().chain(self.tasks.keys()).cloned().collect();
+        for id in ids {
+            self.take_handle(&id);
+        }
+        self.applied_limits.clear();
+        let seeding: Vec<String> = self.seeds.iter().filter(|x| x.status == SeedStatus::Seeding).map(|x| x.id.clone()).collect();
+        for id in seeding {
+            self.seed_started.insert(id, None);
+        }
+        self.zero_live_stats();
+    }
     fn take_handle(&mut self, id: &str) -> Option<Arc<ManagedTorrent>> {
         self.bump(id);
         if let Some(t) = self.tasks.remove(id) {
@@ -1478,19 +1494,7 @@ impl Inner {
     async fn restart_session(self: &Arc<Self>) -> Result<(), String> {
         let _g = self.rebuild.lock().await;
         let old = self.session.lock().take();
-        {
-            let mut s = self.st.lock();
-            let ids: Vec<String> = s.handles.keys().chain(s.tasks.keys()).cloned().collect();
-            for id in ids {
-                s.take_handle(&id);
-            }
-            let seeding: Vec<String> =
-                s.seeds.iter().filter(|x| x.status == SeedStatus::Seeding).map(|x| x.id.clone()).collect();
-            for id in seeding {
-                s.seed_started.insert(id, None);
-            }
-            s.zero_live_stats();
-        }
+        self.st.lock().drop_session();
         if let Some(o) = old {
             o.stop().await;
         }

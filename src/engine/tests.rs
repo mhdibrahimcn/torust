@@ -896,6 +896,17 @@ async fn global_and_alternative_limits_apply_live() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn session_rebuild_forgets_applied_caps() {
+    let mut s = State::default();
+    let id = "a".repeat(40);
+    s.applied_limits.insert(id.clone(), bandwidth::SpeedLimits { down: Some(100 << 10), up: None });
+    s.drop_session();
+    // librqbit restores the torrent uncapped: the next attach must not keep it.
+    assert!(s.applied_limits.is_empty());
+    assert!(!s.handles.contains_key(&id));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn torrent_limits_readd_and_survive_restart() {
     use bandwidth::SpeedLimits;
@@ -924,6 +935,18 @@ async fn torrent_limits_readd_and_survive_restart() {
     .await;
     assert!(readded, "not re-added with its caps");
     assert!(q.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding));
+    // A session rebuild (UPnP, port, VPN interface, network back) restores
+    // the torrent from librqbit's saved state without caps: the stale entry
+    // must go, so the attach re-adds it with them.
+    let upnp = q.upnp();
+    q.set_upnp(!upnp).await.unwrap();
+    assert!(wait_for(20, || {
+        let s = q.inner.st.lock();
+        s.applied_limits.get(&id) == Some(&lim) && s.handles.contains_key(&id)
+    })
+    .await, "not re-added with its caps after the rebuild");
+    assert!(q.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding));
+    q.set_upnp(upnp).await.unwrap();
     q.shutdown().await;
     assert!(dirs.torrent_limits_file().exists());
 
