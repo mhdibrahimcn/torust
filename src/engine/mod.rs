@@ -60,6 +60,12 @@ const GUARD_EVERY_TICKS: u64 = 2;
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 /// Previews kept in memory so the add after a preview skips a second fetch.
 const PREVIEW_CAP: usize = 16;
+/// A download holds one of the `max_downloads` slots only while it moves:
+/// at least SLOW_BPS within the last STALL_AFTER (a fresh start gets that
+/// long to find peers). Dead magnets and 0 B/s torrents stay active but stop
+/// keeping healthy queued ones waiting, like qBittorrent's slow-torrent rule.
+const SLOW_BPS: u64 = 2 * 1024;
+const STALL_AFTER: Duration = Duration::from_secs(60);
 const PREVIEW_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Default)]
@@ -74,6 +80,9 @@ pub struct QueueOptions {
     pub delete_files_on_reap: bool,
     /// Restore saved queue/seeds/history from disk at start.
     pub restore: bool,
+    /// Extra announce URLs for every public torrent (session-wide, so an
+    /// edit never re-adds or re-checks a torrent). See `Queue::set_trackers`.
+    pub trackers: Vec<String>,
 }
 
 /// TORUST_MAX_DOWNLOADS (0 / bad = unlimited).
@@ -193,11 +202,17 @@ struct State {
     selections: HashMap<String, Vec<usize>>,
     /// Peers a preview already found, handed to the first attach.
     seen_peers: HashMap<String, Vec<SocketAddr>>,
+    /// Last time a download moved at SLOW_BPS or more (or was started).
+    moving: HashMap<String, Instant>,
 }
 
 impl State {
+    /// Downloads holding a slot: stalled ones (see SLOW_BPS) don't.
     fn active_count(&self) -> usize {
-        self.items.values().filter(|i| i.status == DownloadStatus::Downloading).count()
+        self.items.values().filter(|i| i.status == DownloadStatus::Downloading && !self.stalled(&i.id)).count()
+    }
+    fn stalled(&self, id: &str) -> bool {
+        self.moving.get(id).is_some_and(|t| t.elapsed() >= STALL_AFTER)
     }
     fn has_slot(&self, max: usize) -> bool {
         max == 0 || self.active_count() < max
@@ -370,7 +385,6 @@ struct Spec {
     magnet: String,
     dir: PathBuf,
     private: bool,
-    extra: Vec<String>,
     /// librqbit file ids; None = all.
     only_files: Option<Vec<usize>>,
 }
@@ -384,7 +398,6 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
             magnet: it.magnet.clone(),
             dir: PathBuf::from(&it.dir),
             private: it.private == Some(true),
-            extra: s.trackers.clone(),
             only_files: s.selection(id).map(|v| v.to_vec()),
         });
     }
@@ -393,7 +406,6 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
         magnet: sd.magnet.clone(),
         dir: PathBuf::from(&sd.dir),
         private: s.hist(id).and_then(|h| h.private) == Some(true),
-        extra: s.trackers.clone(),
         only_files: s.selection(id).map(|v| v.to_vec()),
     })
 }
@@ -449,12 +461,11 @@ impl Inner {
                 return Ok((b, vec![]));
             }
         }
-        let extra = self.st.lock().trackers.clone();
-        let magnet = meta::append_trackers(magnet, &extra);
-        let peers = meta::magnet_peers(&magnet);
+        // The configured trackers are session-wide (build_session).
+        let peers = meta::magnet_peers(magnet);
         let resp = sess
             .add_torrent(
-                AddTorrent::from_url(magnet),
+                AddTorrent::from_url(magnet.to_string()),
                 Some(AddTorrentOptions {
                     list_only: true,
                     initial_peers: (!peers.is_empty()).then_some(peers),
@@ -565,6 +576,9 @@ impl Inner {
     }
 
     fn spawn_attach(self: &Arc<Self>, s: &mut State, id: &str) {
+        if s.items.contains_key(id) {
+            s.moving.insert(id.to_string(), Instant::now());
+        }
         let gen = s.bump(id);
         if let Some(t) = s.tasks.remove(id) {
             t.abort();
@@ -618,8 +632,10 @@ impl Inner {
             let info = h.with_metadata(|m| meta::parse_torrent(&m.torrent_bytes)).ok().flatten();
             let want = info.as_ref().map(|i| meta::output_folder(&spec.dir, i.name.as_deref(), i.multi_file, id));
             // A torrent restored from librqbit's saved session keeps the
-            // trackers it had back then. If the torrent file, magnet or config
-            // now list more, re-add it (files are kept) so it announces there.
+            // trackers it had back then. If its torrent file or magnet now
+            // list more, re-add it (files are kept) so it announces there.
+            // The configured trackers are session-wide and never count here:
+            // editing them must not re-add (and fully re-check) every torrent.
             let have: Vec<String> = h.shared().trackers.iter().map(|u| u.to_string()).collect();
             let missing_tracker = !spec.private
                 && info
@@ -628,8 +644,8 @@ impl Inner {
                     .unwrap_or_default()
                     .into_iter()
                     .chain(meta::magnet_trackers(&spec.magnet))
-                    .chain(spec.extra.iter().cloned())
-                    .any(|t| !have.iter().any(|x| x == &t || url::Url::parse(&t).is_ok_and(|u| u.as_str() == x)));
+                    .filter_map(|t| url::Url::parse(&t).ok().map(|u| (t, u)))
+                    .any(|(t, u)| !have.iter().any(|x| x == &t || x == u.as_str()));
             let keep = !missing_tracker && want.as_deref().is_none_or(|w| w == h.output_folder());
             // Same folder: switch the file selection in place when it changed
             // (fails while librqbit is still initializing: re-add instead).
@@ -663,11 +679,8 @@ impl Inner {
         let bytes = match stored {
             Some(b) => b,
             None => {
-                let mut magnet =
+                let magnet =
                     if spec.magnet.is_empty() { meta::build_magnet(id, None, &[]) } else { spec.magnet.clone() };
-                if !spec.private {
-                    magnet = meta::append_trackers(&magnet, &spec.extra);
-                }
                 let peers = meta::magnet_peers(&magnet);
                 let resp = sess
                     .add_torrent(
@@ -691,10 +704,11 @@ impl Inner {
             .map_err(|e| anyhow::anyhow!("selected files are not in this torrent ({e})"))?;
         self.learned(id, &info);
         let private = spec.private || info.private;
-        // BEP 27: a private torrent is announced to its own trackers only.
+        // BEP 27: a private torrent is announced to its own trackers only
+        // (librqbit adds the session-wide ones to public torrents only).
         let mut trackers: Vec<String> = Vec::new();
         if !private {
-            for t in meta::magnet_trackers(&spec.magnet).into_iter().chain(spec.extra.iter().cloned()) {
+            for t in meta::magnet_trackers(&spec.magnet) {
                 if !trackers.contains(&t) && !info.trackers.contains(&t) {
                     trackers.push(t);
                 }
@@ -960,6 +974,9 @@ impl Inner {
                     }
                     it.speed = down;
                     it.peers = peers;
+                    if down >= SLOW_BPS {
+                        s.moving.insert(id.clone(), now);
+                    }
                     it.eta = (down > 0 && total > st.progress_bytes).then(|| (total - st.progress_bytes) / down);
                     if st.finished && total > 0 && matches!(st.state, TorrentStatsState::Live | TorrentStatsState::Paused)
                     {
@@ -1047,8 +1064,11 @@ impl Inner {
                     dirty = true;
                 }
             }
-            if dirty {
-                self.promote(s);
+            s.moving.retain(|id, _| s.items.contains_key(id));
+            // Also when nothing changed: a slot holder that stalled frees its
+            // slot for the oldest queued download.
+            if self.promote(s) {
+                dirty = true;
             }
         }
         for (id, h) in releases {
@@ -1188,6 +1208,7 @@ impl Inner {
             ipv4_only: bound_ip.is_some(),
             ..Default::default()
         });
+        so.trackers = self.st.lock().trackers.iter().filter_map(|t| url::Url::parse(t.trim()).ok()).collect();
         so.peer_limit = Some(t.peer_limit);
         so.concurrent_init_limit = Some(3);
         so.disable_local_service_discovery = !t.lsd;
@@ -1346,6 +1367,7 @@ impl Queue {
         }
 
         let (tx, _) = broadcast::channel(256);
+        let st = State { trackers: opts.trackers.clone(), ..Default::default() };
         let inner = Arc::new(Inner {
             previews: Mutex::new(HashMap::new()),
             lib_persistence: opts.restore && !safe,
@@ -1353,7 +1375,7 @@ impl Queue {
             dirs,
             tuning: cfg.tuning,
             tx,
-            st: Mutex::new(State::default()),
+            st: Mutex::new(st),
             session: Mutex::new(None),
             net: Mutex::new(netst.clone()),
             rebuild: tokio::sync::Mutex::new(()),
@@ -1882,10 +1904,28 @@ impl Queue {
         persist::export_torrent_meta(&i.dirs, id, &name, Path::new(&dir))
     }
 
-    /// Extra announce URLs for torrents added / resumed / re-seeded from now on
-    /// (never for private torrents).
+    /// Extra announce URLs for every public torrent (never private ones).
+    /// They are session-wide: a change rebuilds the session, and fastresume
+    /// keeps every torrent's progress, so nothing is re-added or re-checked.
+    /// Without saved state (`restore` off) they apply from the next start.
     pub fn set_trackers(&self, trackers: Vec<String>) {
-        self.inner.st.lock().trackers = trackers;
+        {
+            let mut s = self.inner.st.lock();
+            if s.trackers == trackers {
+                return;
+            }
+            s.trackers = trackers;
+        }
+        if !self.inner.lib_persistence || self.inner.session().is_none() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let i = self.inner.clone();
+        rt.spawn(async move {
+            if let Err(e) = i.restart_session().await {
+                tracing::warn!("trackers: rebuilding the session failed: {e}");
+            }
+        });
     }
 
     pub fn network_status(&self) -> NetworkStatus {

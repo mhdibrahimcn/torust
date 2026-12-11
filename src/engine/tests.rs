@@ -148,6 +148,82 @@ async fn cap_queues_and_invalid_input() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_download_frees_its_slot() {
+    let root = tmp("stall");
+    let q = Queue::start_with(
+        QueueOptions { max_downloads: 1, ..Default::default() },
+        StartConfig { dirs: Some(StateDirs::under(&root)), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    let dl = root.join("dl");
+    // A peer that accepts and never answers: a dead magnet.
+    let tar = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tar_port = tar.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((c, _)) = tar.accept().await {
+            held.push(c);
+        }
+    });
+    let add = |id: &str| AddInput {
+        id: id.into(),
+        name: id[..4].into(),
+        magnet: format!("{}&x.pe=127.0.0.1:{tar_port}", meta::build_magnet(id, None, &[])),
+        ..Default::default()
+    };
+    let (a, b) = ("c".repeat(40), "d".repeat(40));
+    assert_eq!(q.add(add(&a), dl.clone()).await, AddOutcome::Added);
+    assert_eq!(q.add(add(&b), dl.clone()).await, AddOutcome::Added);
+    let st = |id: &str| q.items().into_iter().find(|i| i.id == id).map(|i| i.status);
+    assert_eq!(st(&b), Some(DownloadStatus::Queued), "a fresh start holds its slot");
+    // a has not moved for a minute: the next tick starts b, a keeps going.
+    let long_ago = Instant::now().checked_sub(STALL_AFTER + Duration::from_secs(1)).unwrap();
+    q.inner.st.lock().moving.insert(a.clone(), long_ago);
+    let t0 = Instant::now();
+    while st(&b) != Some(DownloadStatus::Downloading) && t0.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(st(&b), Some(DownloadStatus::Downloading));
+    assert_eq!(st(&a), Some(DownloadStatus::Downloading));
+    assert_eq!(q.inner.st.lock().active_count(), 1, "only b holds a slot");
+    q.cancel(&a).await;
+    assert!(!q.inner.st.lock().moving.contains_key(&a) || !q.has(&a));
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_trackers_are_session_wide() {
+    let root = tmp("trk");
+    let t = vec!["udp://tracker.example:1337/announce".to_string(), "not a url".to_string()];
+    let q = Queue::start_with(
+        QueueOptions { restore: true, trackers: t.clone(), ..Default::default() },
+        StartConfig { dirs: Some(StateDirs::under(&root)), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(q.inner.st.lock().trackers, t);
+    // The same list again (every front end calls this after start): no rebuild.
+    // (Holding `before` keeps its address from being reused by a new one.)
+    let before = q.inner.session().unwrap();
+    let same = || q.inner.session().is_some_and(|s| Arc::ptr_eq(&s, &before));
+    q.set_trackers(t.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(same());
+    // A new list rebuilds the session (fastresume: nothing is re-checked).
+    q.set_trackers(vec!["udp://other.example:80/announce".into()]);
+    let t0 = Instant::now();
+    while (same() || q.inner.session().is_none()) && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!same() && q.inner.session().is_some());
+    drop(before);
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Create a torrent from a temp dir, seed it from queue A on a fixed port,
 /// download it in queue B over localhost (seeder passed as a BEP 9 x.pe peer).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
