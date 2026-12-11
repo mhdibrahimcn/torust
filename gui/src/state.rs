@@ -424,6 +424,7 @@ pub enum Message {
     PasteShortcut,
     Pasted(Option<String>),
     FileHover(bool),
+    WindowFocus(bool),
     FileDropped(PathBuf),
     TorrentLoaded(Result<LoadedTorrent, String>),
     Added { name: String, result: AddResult },
@@ -524,6 +525,9 @@ pub struct State {
     pub add_open: bool,
     pub magnet_input: String,
     pub file_hover: bool,
+    /// False while the window is unfocused (minimized or behind others):
+    /// no eased frames then, bars show the real progress.
+    pub window_focused: bool,
 
     pub query: String,
     pub searched: Option<String>,
@@ -590,6 +594,7 @@ impl State {
             add_open: false,
             magnet_input: String::new(),
             file_hover: false,
+            window_focused: true,
             query: String::new(),
             searched: None,
             generation: 0,
@@ -686,12 +691,17 @@ impl State {
     }
 
     pub fn shown_progress(&self, item: &QueueItem) -> f32 {
+        if !self.window_focused {
+            return item.progress as f32;
+        }
         self.shown.get(&item.id).copied().unwrap_or(item.progress as f32)
     }
 
     /// Only the Downloads view draws eased bars; elsewhere nothing needs frames.
     pub fn animating(&self) -> bool {
-        self.view == View::Downloads && self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))
+        self.window_focused
+            && self.view == View::Downloads
+            && self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))
     }
 
     pub fn groups_of(&self, source: &str) -> &[SourceGroup] {
@@ -1336,6 +1346,18 @@ impl State {
                 None => out.push(self.toast("Clipboard has no magnet, .torrent or web link", true)),
             },
             Message::FileHover(h) => self.file_hover = h,
+            Message::WindowFocus(f) => {
+                self.window_focused = f;
+                if !f {
+                    // Snap so refocusing doesn't replay a stale ease.
+                    for it in &self.items {
+                        if let Some(v) = self.shown.get_mut(&it.id) {
+                            *v = it.progress as f32;
+                        }
+                    }
+                    self.last_frame = None;
+                }
+            }
             Message::FileDropped(p) => {
                 self.file_hover = false;
                 let is_torrent = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
@@ -1534,6 +1556,23 @@ mod tests {
         // first sight: drawn progress = real progress (no sweep from 0)
         assert_eq!(s.shown["a"], 0.64);
         assert_eq!(s.samples["a"].len(), 1);
+    }
+
+    #[test]
+    fn unfocused_window_stops_easing_and_shows_real_progress() {
+        let mut s = st();
+        s.update(Message::Nav(View::Downloads));
+        let t0 = Instant::now();
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.1, 100)], t0));
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 100)], t0 + Duration::from_secs(1)));
+        assert!(s.animating(), "a jump eases while focused");
+        s.update(Message::WindowFocus(false));
+        assert!(!s.animating(), "no frames while unfocused");
+        assert_eq!(s.shown_progress(&s.items[0].clone()), 0.5);
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.8, 100)], t0 + Duration::from_secs(2)));
+        assert_eq!(s.shown_progress(&s.items[0].clone()), 0.8, "bars follow the real value while unfocused");
+        s.update(Message::WindowFocus(true));
+        assert!(s.window_focused);
     }
 
     #[test]

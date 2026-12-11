@@ -145,6 +145,8 @@ fn on_event(ev: Event, status: event::Status, _: window::Id) -> Option<Message> 
         Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FileHover(false)),
         Event::Window(window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
         Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
+        Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(false)),
         _ => None,
     }
 }

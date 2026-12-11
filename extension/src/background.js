@@ -204,12 +204,15 @@ const BATCH_BYTES = 768 * 1024;
 // Set once a host answers that it has no download_many (older torust).
 let batchUnsupported = false;
 
+// The native host caps a frame in UTF-8 bytes, so measure bytes, not UTF-16 units.
+const utf8 = new TextEncoder();
+
 function chunks(reqs) {
   const out = [];
   let cur = [];
   let bytes = 0;
   for (const r of reqs) {
-    const n = JSON.stringify(r).length;
+    const n = utf8.encode(JSON.stringify(r)).length;
     if (cur.length && (cur.length >= BATCH_MAX || bytes + n > BATCH_BYTES)) {
       out.push(cur);
       cur = [];

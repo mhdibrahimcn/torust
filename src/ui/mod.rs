@@ -137,6 +137,8 @@ async fn event_loop(
     let mut dirty_q = false;
     let mut last_snap = Instant::now();
     let mut last_draw = Instant::now();
+    // Draw the first frame on the first pass, not after REDRAW_IDLE.
+    let mut first_frame = true;
     let mut title_active = usize::MAX;
     if let Ok(sz) = term.size() {
         app.cols = sz.width;
@@ -190,7 +192,7 @@ async fn event_loop(
         if app.quit {
             break;
         }
-        if redraw {
+        if redraw || std::mem::take(&mut first_frame) {
             last_draw = Instant::now();
             term.draw(|f| {
                 render::draw(app, f);
