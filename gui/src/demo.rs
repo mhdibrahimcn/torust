@@ -280,7 +280,14 @@ pub fn state() -> State {
         extension_ready: true,
         extension_id: torust::http::browser::EXTENSION_ID.into(),
         inbox_live: true,
+        exe: Some(if cfg!(windows) {
+            r"C:\Program Files\torust\torust-gui.exe".into()
+        } else {
+            "/Applications/torust.app/Contents/MacOS/torust-gui".into()
+        }),
     };
+    s.agent_status = crate::state::AgentStatus::Ready;
+    s.agents_connected = 1;
 
     // a finished "ubuntu" search with two rows picked for batch download
     s.query = "ubuntu".into();

@@ -1,4 +1,6 @@
-//! Headless modes: seed, watch, serve, files, attach, daemonize, update.
+//! Headless modes: seed, watch, serve, files, attach, daemonize, update, and
+//! the AI agents' control API (`agent`).
+pub mod agent;
 pub mod attach;
 pub mod auth;
 pub mod crashlog;

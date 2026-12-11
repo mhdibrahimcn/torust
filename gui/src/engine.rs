@@ -259,7 +259,52 @@ fn integration() -> Integration {
         extension_dir: ext,
         extension_id: browser::chrome_extension_id(),
         inbox_live: torust::http::inbox::app_running(),
+        exe: own_exe(),
     }
+}
+
+/// The path that starts this app: the .AppImage itself (the exe inside is
+/// in a mount that changes every run), else the exe with symlinks resolved
+/// (not on Windows, where that adds a \\?\ prefix).
+fn own_exe() -> Option<PathBuf> {
+    if let Some(a) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(a);
+    }
+    let p = std::env::current_exe().ok()?;
+    Some(if cfg!(windows) { p } else { p.canonicalize().unwrap_or(p) })
+}
+
+/// What agents do through the local API, for the app to show or save.
+static AGENT_EVENTS: LazyLock<(
+    tokio::sync::mpsc::UnboundedSender<torust::daemon::agent::AgentEvent>,
+    Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<torust::daemon::agent::AgentEvent>>>,
+)> = LazyLock::new(|| {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (tx, Mutex::new(Some(rx)))
+});
+
+/// Start the local API for AI agents (`AgentApi::start`).
+pub fn start_agent_api(queue: Queue, http: Arc<HttpManager>, prefs: &Prefs) -> Task<Message> {
+    let (perms, dir, tx) = (prefs.agents, prefs.download_dir.clone(), AGENT_EVENTS.0.clone());
+    Task::future(async move {
+        let r = torust::daemon::agent::AgentApi::start(queue, http, perms, dir, tx).await;
+        Message::AgentApi(r.map_err(|e| format!("{e:#}")))
+    })
+}
+
+fn agent_events() -> impl Stream<Item = Message> {
+    iced::stream::channel(16, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
+        let Some(mut rx) = AGENT_EVENTS.1.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        while let Some(ev) = rx.recv().await {
+            if out.send(Message::AgentEvent(ev)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+pub fn agent_subscription() -> iced::Subscription<Message> {
+    iced::Subscription::run(agent_events)
 }
 
 fn http_op(m: &Arc<HttpManager>, op: HttpOp) -> Option<Message> {

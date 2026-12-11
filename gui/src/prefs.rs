@@ -3,6 +3,7 @@
 //! read them too); the rest goes to `gui.json` beside it.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use torust::config::agents::AgentPermissions;
 use torust::config::transfer::Transfer;
 use torust::engine::bandwidth::{self, AltSchedule, SpeedLimits};
 use torust::http::download::{DEFAULT_CONNECTIONS, MAX_CONNECTIONS};
@@ -118,6 +119,9 @@ pub struct Prefs {
     pub on_finish: FinishAction,
     /// gui.json `desktop`.
     pub desktop: Desktop,
+    /// gui.json `agents`: what AI agents may do (Integration page). Applied
+    /// as soon as it changes, not through the Settings form.
+    pub agents: AgentPermissions,
 }
 
 impl Default for Prefs {
@@ -135,6 +139,7 @@ impl Default for Prefs {
             transfer: Transfer::default(),
             on_finish: FinishAction::None,
             desktop: Desktop::default(),
+            agents: AgentPermissions::default(),
         }
     }
 }
@@ -154,6 +159,8 @@ struct GuiFile {
     on_finish: FinishAction,
     #[serde(default)]
     desktop: Desktop,
+    #[serde(default)]
+    agents: AgentPermissions,
 }
 
 fn is_none_action(a: &FinishAction) -> bool {
@@ -199,6 +206,7 @@ fn from_files(cfg: torust::config::Config, g: GuiFile) -> Prefs {
         recent: g.recent,
         on_finish: g.on_finish,
         desktop: g.desktop,
+        agents: g.agents,
         ..Prefs::default()
     }
 }
@@ -226,6 +234,7 @@ pub fn save(p: &Prefs) -> anyhow::Result<()> {
         recent: p.recent.clone(),
         on_finish: p.on_finish,
         desktop: p.desktop,
+        agents: p.agents,
     };
     torust::config::write_json_atomic(&gui_file(), &g)
 }
@@ -382,6 +391,7 @@ impl Form {
             transfer,
             on_finish: self.on_finish,
             desktop: self.desktop,
+            agents: base.agents,
         })
     }
 }
@@ -529,6 +539,24 @@ mod tests {
         let json = serde_json::to_value(GuiFile { desktop: p.desktop, ..Default::default() }).unwrap();
         assert_eq!(json["desktop"]["notifySmall"], true);
         assert_eq!(json["desktop"]["closeToTray"], !cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn agent_switches_default_on_and_round_trip() {
+        // an older gui.json has no `agents`: every switch on
+        let g: GuiFile = serde_json::from_str(r#"{"maxDownloads":2}"#).unwrap();
+        assert_eq!(g.agents, AgentPermissions::default());
+        assert!(g.agents.enabled && g.agents.delete_files);
+        let g: GuiFile = serde_json::from_str(r#"{"agents":{"deleteFiles":false,"limits":false}}"#).unwrap();
+        assert!(g.agents.enabled && g.agents.remove && !g.agents.delete_files && !g.agents.limits);
+        let p = from_files(torust::config::Config::default(), g);
+        // the Settings form leaves them alone
+        let mut f = Form::from_prefs(&p);
+        f.max_downloads = "5".into();
+        assert_eq!(f.to_prefs(&p).unwrap().agents, p.agents);
+        let json = serde_json::to_value(GuiFile { agents: p.agents, ..Default::default() }).unwrap();
+        assert_eq!(json["agents"]["deleteFiles"], false);
+        assert_eq!(json["agents"]["pauseResume"], true);
     }
 
     #[test]

@@ -1,11 +1,14 @@
 //! Headless runtime: drive the download queue without the TUI. One Queue
 //! startup shared by seed/watch/serve, and one `add_input` the watch folder
 //! and the HTTP API share (ports daemon/runtime.ts).
+use crate::config::agents::AgentPermissions;
+use crate::engine::bandwidth::SpeedLimits;
 use crate::engine::{AddOutcome, Queue, QueueOptions};
+use crate::http::HttpItem;
 use crate::sources::{magnet, torrent_file};
 use crate::types::*;
 use parking_lot::Mutex;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Runtime {
     pub queue: Queue,
@@ -85,6 +88,16 @@ pub struct AddOptions {
     pub seed_time_ms: Option<u64>,
     /// The info hash a link is claimed to lead to.
     pub expect: Option<String>,
+    /// Save here instead of the download folder (absolute).
+    pub dir: Option<PathBuf>,
+}
+
+/// What an agent asks of a direct (HTTP) download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpControl {
+    Pause,
+    Resume,
+    Remove { delete_files: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +145,43 @@ pub trait Backend: Send + Sync {
     fn network_status(&self) -> NetworkStatus;
     async fn reconfigure_network(&self, patch: NetworkPatch) -> Result<NetworkStatus, String>;
     async fn add_input(&self, input: Input, opts: AddOptions) -> AddResult;
+
+    // AI agents (`/agent/*`). The defaults fit a daemon: everything its
+    // token allows, no direct downloads.
+
+    /// What agents may do (the desktop app's switches).
+    fn permissions(&self) -> AgentPermissions {
+        AgentPermissions::default()
+    }
+    /// An authorized call carried this `X-Torust-Client` id.
+    fn note_client(&self, _id: &str) {}
+    /// Direct (HTTP) downloads.
+    fn http_items(&self) -> Vec<HttpItem> {
+        Vec::new()
+    }
+    /// False = unknown id.
+    fn http_control(&self, _id: &str, _op: HttpControl) -> bool {
+        false
+    }
+    /// Queue a direct download: its id, or why not.
+    fn add_http(&self, _url: &str, _dir: Option<PathBuf>) -> Result<String, String> {
+        Err("direct downloads need the torust desktop app (this is a torust serve daemon)".into())
+    }
+    fn file_progress(&self, _id: &str) -> Option<FileList> {
+        None
+    }
+    fn torrent_limits(&self, _id: &str) -> SpeedLimits {
+        SpeedLimits::default()
+    }
+    /// False = unknown id.
+    fn set_torrent_limits(&self, _id: &str, _limits: SpeedLimits) -> bool {
+        false
+    }
+    /// The normal torrent limits (not the alternative ones).
+    fn global_limits(&self) -> SpeedLimits {
+        SpeedLimits::default()
+    }
+    fn set_global_limits(&self, _limits: SpeedLimits) {}
 }
 
 impl Backend for Runtime {
@@ -166,6 +216,16 @@ impl Backend for Runtime {
     async fn add_input(&self, input: Input, opts: AddOptions) -> AddResult {
         add_input(self, input, opts).await
     }
+    fn file_progress(&self, id: &str) -> Option<FileList> { self.queue.file_progress(id) }
+    fn torrent_limits(&self, id: &str) -> SpeedLimits { self.queue.torrent_limits(id) }
+    fn set_torrent_limits(&self, id: &str, limits: SpeedLimits) -> bool { self.queue.set_torrent_limits(id, limits) }
+    fn global_limits(&self) -> SpeedLimits { self.queue.bandwidth().normal }
+    /// For this run (config.json keeps its own).
+    fn set_global_limits(&self, limits: SpeedLimits) {
+        let mut bw = self.queue.bandwidth();
+        bw.normal = limits;
+        self.queue.set_bandwidth(bw);
+    }
 }
 
 fn invalid() -> AddResult {
@@ -176,6 +236,11 @@ fn invalid() -> AddResult {
 /// raw .torrent bytes -> queued download. Never panics on bad input: answers
 /// Invalid. Deduplicates by info hash.
 pub async fn add_input(rt: &Runtime, input: Input, opts: AddOptions) -> AddResult {
+    add_to_queue(&rt.queue, &rt.download_dir, input, opts).await
+}
+
+/// `add_input` for any queue: saved into `opts.dir`, else `download_dir`.
+pub async fn add_to_queue(queue: &Queue, download_dir: &Path, input: Input, opts: AddOptions) -> AddResult {
     let mut torrent: Option<torrent_file::TorrentFileInfo> = None;
     let parsed = match input {
         Input::TorrentBytes(b) => {
@@ -207,10 +272,11 @@ pub async fn add_input(rt: &Runtime, input: Input, opts: AddOptions) -> AddResul
     };
     let Some(parsed) = parsed else { return invalid() };
     let id = parsed.info_hash.clone();
-    if rt.queue.has(&id) {
+    if queue.has(&id) {
         return AddResult { outcome: AddOutcome::Duplicate, info_hash: Some(id) };
     }
-    let _ = tokio::fs::create_dir_all(&rt.download_dir).await;
+    let dir = opts.dir.clone().unwrap_or_else(|| download_dir.to_path_buf());
+    let _ = tokio::fs::create_dir_all(&dir).await;
     let add = AddInput {
         id: id.clone(),
         name: parsed.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone()),
@@ -221,7 +287,7 @@ pub async fn add_input(rt: &Runtime, input: Input, opts: AddOptions) -> AddResul
         seed_time_ms: opts.seed_time_ms,
         private: torrent.as_ref().and_then(|t| t.private.then_some(true)),
     };
-    let outcome = rt.queue.add(add, rt.download_dir.clone()).await;
+    let outcome = queue.add(add, dir).await;
     AddResult { outcome, info_hash: Some(id) }
 }
 

@@ -54,6 +54,13 @@ pub const TEAL: Color = color!(0x5cc2b2);
 pub const GREEN: Color = color!(0x62c08f);
 pub const RED: Color = color!(0xe5484d);
 pub const RED_TEXT: Color = color!(0xff7b7f);
+/// Strings in the terminal-style snippets (JSON keys use GREEN).
+pub const AMBER: Color = color!(0xe8b36a);
+/// A terminal-style snippet: a step under the card, a hairline round it.
+pub const TERM_BG: Color = color!(0x0a0a0a);
+pub const TERM_LINE: Color = color!(0x1f1f1f);
+/// A switch that is off.
+pub const SWITCH_OFF: Color = color!(0x3a3a3a);
 
 pub const R_XS: f32 = 6.0;
 pub const R_SM: f32 = 10.0;
@@ -190,6 +197,20 @@ pub fn dot(c: Color) -> impl Fn(&Theme) -> container::Style {
 /// A hollow dot (queued).
 pub fn ring(c: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style { border: border(c, 1.5, R_PILL), ..Default::default() }
+}
+
+/// A command or config snippet, like a small terminal window.
+pub fn terminal(_: &Theme) -> container::Style {
+    container::Style { background: Some(TERM_BG.into()), border: border(TERM_LINE, 1.0, R_SM), ..Default::default() }
+}
+
+/// A switch's track: orange when on; greyed when it can't be changed.
+pub fn switch_track(on: bool, live: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let c = if on { ACCENT } else { SWITCH_OFF };
+        let c = if live { c } else { alpha(c, 0.45) };
+        container::Style { background: Some(c.into()), border: border(Color::TRANSPARENT, 0.0, R_PILL), ..Default::default() }
+    }
 }
 
 pub fn kbd(_: &Theme) -> container::Style {

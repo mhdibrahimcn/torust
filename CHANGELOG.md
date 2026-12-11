@@ -10,6 +10,7 @@
 - **Right-click a download** (desktop app, torrents and direct downloads): Pause or Resume, Speed limit…, Open folder, Copy magnet or link, Remove. Esc or a click outside closes it.
 - **A torrent's own speed cap shows on its row** as a small tag, for example "↓ 2 MB/s ↑ 256 KB/s" (only the directions it caps).
 - **Motion effects** (Settings > System, on by default): turn off the motion below; numbers and bars still update.
+- **AI agents (MCP)**: `torust mcp` (and `torust-gui mcp`, for installs without the CLI) lets Claude Desktop, Claude Code, Cursor, Codex and other MCP apps search torrents, add downloads (magnets, `.torrent` links, web links), list them with progress and per-file percent, pause, resume, remove and set speed limits. The downloads run in the torust app, so they keep going after the agent's chat ends; the app is started if it isn't running. Integration > AI agents has the setup commands for your install with Copy buttons, a switch for each kind of request (all on by default), and "Allow AI agents" to turn it all off.
 - **Progress per file** (desktop app, torrent details > Files): every file of the torrent with its size, its own bar and percent; files left out when adding say "Skipped". Long lists scroll inside the tab; a torrent with more than 200 files lists the first 200 and "+N more". It is read only while the tab is open.
 
 ### Faster

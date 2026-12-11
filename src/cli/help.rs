@@ -14,6 +14,7 @@ usage
   torust files             serve downloads over HTTP on :9160
   torust get <url>         download a file over HTTP(S), resumable
   torust browser install   let the browser extension hand downloads to torust
+  torust mcp               let AI agents (Claude, Cursor, Codex) use torust
   torust attach            TUI in a persistent tmux session (ctrl-b d detaches)
   torust update            update to the latest release, restart any daemon
   torust --version         print the version
@@ -44,7 +45,7 @@ flags
   --force                  update: even when already current
 
 more
-  torust help <command>    search, seed, watch, serve or files in detail
+  torust help <command>    search, seed, watch, serve, files or mcp in detail
   torust help network      a VPN, ports, speed limits, seed ratio
   torust help config       your own indexers, square corners
   torust help get          direct downloads (help browser: the extension)
@@ -64,7 +65,7 @@ const PLAYLISTS: &str = r#"playlists
                            filename order
   existing playlists       kept"#;
 
-pub const HELP_TOPICS: [&str; 9] = ["search", "seed", "watch", "serve", "files", "network", "config", "get", "browser"];
+pub const HELP_TOPICS: [&str; 10] = ["search", "seed", "watch", "serve", "files", "network", "config", "get", "browser", "mcp"];
 
 /// The topic's canonical name, when it is one.
 pub fn is_help_topic(name: &str) -> Option<&'static str> {
@@ -222,6 +223,43 @@ how it works
   cookies                  go only to that site and redirects within it
   Windows                  install prints the reg add lines to run
   TORUST_EXTENSION_ID      overrides the Chrome extension id (a dev build)
+"#.to_string(),
+        "mcp" => r#"torust mcp
+
+  an MCP server on stdio for AI agents: Claude Desktop, Claude Code, Cursor,
+  Codex, any MCP client. They search, add, watch and control downloads.
+
+setup
+  Claude Code              claude mcp add torust -- torust mcp
+  Codex                    codex mcp add torust -- torust mcp
+  Claude Desktop, Cursor   {"mcpServers": {"torust": {"command": "torust",
+                           "args": ["mcp"]}}}
+  app only (no CLI)        the same with the app's own exe: torust-gui mcp
+                           (the app's Integration page shows the full path)
+
+tools
+  search_torrents          query, source?, limit?
+  add_download             link (magnet, info hash, .torrent or http(s) URL),
+                           folder?
+  list_downloads           status?: all, active, queued, paused, failed,
+                           seeding, finished
+  download_details         id: per-file progress, trackers, its limits
+  pause, resume            id
+  remove                   id, delete_files? (default false: files stay)
+  set_speed_limit          id? (none = global), down?, up? ("2MB", "off")
+
+how it works
+  search                   runs in torust mcp, on torust's own sources
+  the rest                 goes to the running app over a local API
+                           (127.0.0.1, a random port and token in
+                           agent-api.json), so downloads keep going after the
+                           agent's session ends
+  app not running          a torust serve daemon is used instead
+                           (TORUST_API_PORT, TORUST_API_TOKEN), else the app
+                           is started if installed
+  switches                 the app's Integration page: one per kind of
+                           request, all on by default, and Allow AI agents
+                           to turn the local API off
 "#.to_string(),
         "network" => r#"network, binding to a VPN or interface
 
