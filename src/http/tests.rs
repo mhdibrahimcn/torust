@@ -1256,7 +1256,9 @@ async fn conn_limited_server_keeps_every_slot_busy() {
     println!("conn-limited: {secs:.2} s (ideal {ideal:.1} s), both slots busy {:.0}%, none {:.0}%", full * 100.0, idle * 100.0);
     // Before the count could grow back: stuck at one, both busy 0%, ~1.9x.
     assert!(idle < 0.05, "no connection open {:.0}% of the time", idle * 100.0);
-    assert!(full > 0.5, "both slots busy only {:.0}% of the time", full * 100.0);
+    // 0.3, not higher: on a loaded 2-core CI runner a healthy run measured
+    // 45-92%; the bug this guards against measured 0%.
+    assert!(full > 0.3, "both slots busy only {:.0}% of the time", full * 100.0);
     assert!(secs < ideal * 1.5, "{secs:.2} s vs ideal {ideal:.1} s");
     let _ = std::fs::remove_dir_all(&dir);
 }
