@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **Right-click a download** (desktop app, torrents and direct downloads): Pause or Resume, Speed limit…, Open folder, Copy magnet or link, Remove. Esc or a click outside closes it.
+- **A torrent's own speed cap shows on its row** as a small tag, for example "↓ 2 MB/s ↑ 256 KB/s" (only the directions it caps).
+- **Motion effects** (Settings > System, on by default): turn off the motion below; numbers and bars still update.
+
+### Faster
+
+- **Feels faster** (desktop app): a light glint runs along a downloading bar, quicker the faster it goes. Speed, percent and time left roll to each new value, and the time left follows a smoothed speed instead of jumping. Loading placeholders (the file list, search) shimmer. Every button sinks while pressed.
+- **Adding shows at once**: the dialog closes and the new row slides in at the top ("Starting…") until the engine lists it, then swaps in place.
+- **A finished download** turns green, its check pops in and the row flashes once before it moves to History.
+- **Resume never looks stuck**: until the first bytes arrive, a resumed, newly added or restarted download shows "Connecting · 9 peers found" with the logo's network lighting one spoke per connected peer, and an orange blob searching the empty part of the bar. Peers found counts what DHT and trackers turned up, connected or not.
+- **Resumes reconnect sooner** after a speed-limit or tracker change: the peers a torrent was connected to are remembered and dialled first.
+- **Pause, Resume and Remove** show at once; a resume starts as Downloading when a slot is free. If the engine refuses, the row goes back and says so.
+
 ## 0.4.0 (2026-12-11)
 
 ### New

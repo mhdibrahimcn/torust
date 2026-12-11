@@ -218,6 +218,100 @@ fn screenshots() {
     render_at("narrow-add-link-sheet", &s, &dir, narrow);
     s.incoming.clear();
     picker_shots(&dir);
+    motion_shots(&dir);
+}
+
+/// One moment of the motion: the glint mid-sweep, "Connecting", a new
+/// download starting, a finish, the loading shimmer, the row menu and a
+/// torrent's own caps.
+fn motion_shots(dir: &std::path::Path) {
+    let at = |s: &mut crate::state::State, secs: f32| s.now = s.epoch + Duration::from_secs_f32(secs);
+    let mut s = demo::state();
+    s.view = View::Downloads;
+    s.tab = InspTab::Speed;
+    let (a, b) = (s.items[0].id.clone(), s.items[1].id.clone());
+
+    // glints on both moving bars (and the inspector's)
+    s.rolls.get_mut(&a).unwrap().glint = 0.55;
+    s.rolls.get_mut(&b).unwrap().glint = 0.3;
+    render("motion-glint", &s, dir);
+
+    // just resumed: no byte yet, 3 peers connected of 9 found
+    let keep = s.items.clone();
+    if let Some(it) = s.items.iter_mut().find(|i| i.id == a) {
+        it.speed = 0;
+        it.eta = None;
+        it.peers = 3;
+        it.peers_found = 9;
+    }
+    at(&mut s, 0.45);
+    let now = s.now;
+    let r = s.rolls.get_mut(&a).unwrap();
+    r.since = Some(now);
+    r.flowed = false;
+    r.speed = 0.0;
+    r.found = 9.0;
+    render("motion-connecting", &s, dir);
+    s.selected = None;
+    render("motion-connecting-row", &s, dir);
+    s.items = keep;
+    let speed = s.items[0].speed as f32;
+    let r = s.rolls.get_mut(&a).unwrap();
+    r.flowed = true;
+    r.speed = speed;
+
+    // a download just confirmed in the picker, sliding in
+    at(&mut s, 0.7);
+    s.starting.push(crate::state::Starting {
+        key: "0123456789abcdef0123456789abcdef01234567".into(),
+        name: "Pioneer One (2010) Season 1 1080p WEB-DL".into(),
+        http: false,
+        at: s.now - Duration::from_millis(120),
+        added: None,
+    });
+    render("motion-slide-in", &s, dir);
+    s.starting[0].at = s.now - Duration::from_millis(900);
+    render("motion-starting", &s, dir);
+    s.starting.clear();
+
+    // Big Buck Bunny finished: green, its check popping, the row flashing
+    let mut items = s.items.clone();
+    let done = items.remove(1);
+    let mut history = s.history.clone();
+    let mut h = history[0].clone();
+    h.id = done.id.clone();
+    h.name = done.name.clone();
+    history.insert(0, h);
+    let snap = crate::state::Snapshot { items, seeds: s.seeds.clone(), history, net: s.net.clone(), bw: None, at: s.now };
+    s.apply_snapshot(snap);
+    s.shown.insert(b.clone(), 0.97);
+    at(&mut s, 0.7 + 0.28);
+    render("motion-finish", &s, dir);
+    s = demo::state();
+    s.view = View::Downloads;
+    s.selected = None;
+
+    // the right-click menu on a row, and one opened near the window's corner
+    s.update(Message::Pointer(640.0, 262.0));
+    s.update(Message::RowMenu(b.clone()));
+    render("motion-row-menu", &s, dir);
+    s.update(Message::Pointer(1150.0, 600.0));
+    s.update(Message::RowMenu(a.clone()));
+    render("motion-row-menu-edge", &s, dir);
+    s.update(Message::Escape);
+
+    // torrents with their own caps: both directions, download only
+    s.torrent_limits.insert(a.clone(), torust::engine::bandwidth::SpeedLimits { down: Some(2 << 20), up: Some(256 << 10) });
+    s.torrent_limits.insert(b.clone(), torust::engine::bandwidth::SpeedLimits { down: Some(512 << 10), up: None });
+    render("motion-cap-tag", &s, dir);
+    s.torrent_limits.clear();
+
+    // search placeholders while the first sources answer
+    s.view = View::Search;
+    s.update(Message::QueryChanged("night of the living dead".into()));
+    s.update(Message::SubmitSearch);
+    at(&mut s, 0.6);
+    render("motion-search-loading", &s, dir);
 }
 
 /// The "Choose files" picker: loading, slow, file list, low space, failed,
