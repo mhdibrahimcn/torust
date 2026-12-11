@@ -49,7 +49,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p torust --bin torust --target ${{ matrix.target }}
+        run: cargo build --profile dist --locked -p torust --bin torust --target ${{ matrix.target }}
 
       - name: Package (tar.gz)
         if: runner.os != 'Windows'
@@ -58,7 +58,7 @@ jobs:
           set -eu
           name=torust-${{ matrix.target }}
           mkdir -p dist "$name"
-          cp target/${{ matrix.target }}/release/torust LICENSE README.md "$name/"
+          cp target/${{ matrix.target }}/dist/torust LICENSE README.md "$name/"
           tar -czf "dist/$name.tar.gz" "$name"
 
       - name: Package (zip)
@@ -68,7 +68,7 @@ jobs:
           set -eu
           name=torust-${{ matrix.target }}
           mkdir -p dist "$name"
-          cp target/${{ matrix.target }}/release/torust.exe LICENSE README.md "$name/"
+          cp target/${{ matrix.target }}/dist/torust.exe LICENSE README.md "$name/"
           7z a -tzip "dist/$name.zip" "$name"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -102,16 +102,16 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          cargo build --release --locked -p torust-gui --bin torust-gui --target aarch64-apple-darwin
-          cargo build --release --locked -p torust-gui --bin torust-gui --target x86_64-apple-darwin
+          cargo build --profile dist --locked -p torust-gui --bin torust-gui --target aarch64-apple-darwin
+          cargo build --profile dist --locked -p torust-gui --bin torust-gui --target x86_64-apple-darwin
 
       - name: Universal binary + .dmg
         run: |
           set -eu
           mkdir -p dist
           lipo -create -output torust-gui-universal \
-            target/aarch64-apple-darwin/release/torust-gui \
-            target/x86_64-apple-darwin/release/torust-gui
+            target/aarch64-apple-darwin/dist/torust-gui \
+            target/x86_64-apple-darwin/dist/torust-gui
           lipo -info torust-gui-universal
           sh packaging/macos/build-dmg.sh torust-gui-universal "${TAG#v}" \
             "$PWD/dist/torust-gui-universal-apple-darwin.dmg"
@@ -150,7 +150,7 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup"
-        run: cargo build --release --locked -p torust-gui --bin torust-gui --target x86_64-pc-windows-msvc
+        run: cargo build --profile dist --locked -p torust-gui --bin torust-gui --target x86_64-pc-windows-msvc
 
       - name: Package
         shell: bash
@@ -158,7 +158,7 @@ jobs:
           set -eu
           name=torust-gui-x86_64-pc-windows-msvc
           mkdir -p dist "$name"
-          cp target/x86_64-pc-windows-msvc/release/torust-gui.exe LICENSE README.md "$name/"
+          cp target/x86_64-pc-windows-msvc/dist/torust-gui.exe LICENSE README.md "$name/"
           7z a -tzip "dist/$name.zip" "$name"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -237,14 +237,14 @@ jobs:
           key: gui-linux
 
       - name: Build
-        run: cargo build --release --locked -p torust-gui --bin torust-gui
+        run: cargo build --profile dist --locked -p torust-gui --bin torust-gui
 
       - name: AppImage
         run: |
           set -eu
           desktop-file-validate packaging/linux/torust.desktop
           mkdir -p dist
-          sh packaging/linux/build-appimage.sh target/release/torust-gui \
+          sh packaging/linux/build-appimage.sh target/dist/torust-gui \
             "$PWD/dist/torust-gui-x86_64.AppImage"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
