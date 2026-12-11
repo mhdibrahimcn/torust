@@ -584,6 +584,76 @@ async fn tracker_edit_readds_without_full_recheck() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn bare_item(id: &str, status: DownloadStatus, added_at: i64) -> QueueItem {
+    QueueItem {
+        id: id.into(),
+        name: id.into(),
+        source: None,
+        magnet: meta::build_magnet(id, None, &[]),
+        dir: "/tmp/torust-slots".into(),
+        status,
+        progress: 0.0,
+        total_bytes: 0,
+        downloaded_bytes: 0,
+        speed: 0,
+        peers: 0,
+        eta: None,
+        files: None,
+        error: None,
+        added_at,
+        seed_time_ms: None,
+        private: None,
+        tracker_error: None,
+    }
+}
+
+#[test]
+fn slow_downloads_free_their_slot() {
+    let now = Instant::now();
+    let mut s = State::default();
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    for id in [&a, &b, &c] {
+        s.items.insert(id.clone(), bare_item(id, DownloadStatus::Downloading, 1));
+    }
+    // c was never timed (restored before this field existed): it counts
+    assert_eq!(s.active_count_at(now), 3);
+    s.last_active.insert(a.clone(), now);
+    s.last_active.insert(b.clone(), now);
+    assert_eq!(s.active_count_at(now + SLOT_GRACE - Duration::from_secs(1)), 3);
+    assert_eq!(s.active_count_at(now + SLOT_GRACE), 1, "a and b went quiet for the whole window");
+    s.items.get_mut(&c).unwrap().status = DownloadStatus::Paused;
+    assert_eq!(s.active_count_at(now), 2);
+}
+
+/// A download stuck at 0 B/s for a minute lets the next queued one start
+/// on the next poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tick_promotes_past_a_stalled_download() {
+    let root = tmp("slots");
+    let q = Queue::start_with(
+        QueueOptions { max_downloads: 1, ..Default::default() },
+        StartConfig { dirs: Some(StateDirs::under(&root)), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    let (stuck, next) = ("d".repeat(40), "e".repeat(40));
+    {
+        let mut s = q.inner.st.lock();
+        s.items.insert(stuck.clone(), bare_item(&stuck, DownloadStatus::Downloading, 1));
+        s.items.insert(next.clone(), bare_item(&next, DownloadStatus::Queued, 2));
+        s.last_active.insert(stuck.clone(), Instant::now());
+    }
+    q.inner.tick(1).await;
+    assert_eq!(q.items().iter().find(|i| i.id == next).unwrap().status, DownloadStatus::Queued, "slot still held");
+    q.inner.st.lock().last_active.insert(stuck.clone(), Instant::now() - SLOT_GRACE - Duration::from_secs(1));
+    q.inner.tick(1).await;
+    let st = q.items().iter().find(|i| i.id == next).unwrap().status;
+    assert_ne!(st, DownloadStatus::Queued, "the queued download did not start");
+    assert_eq!(q.items().iter().find(|i| i.id == stuck).unwrap().status, DownloadStatus::Downloading, "the slow one keeps running");
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn default_trackers_are_opt_out_and_follow_user_ones() {
     let mut s = State { trackers: vec!["udp://mine.example:1/announce".into(), DEFAULT_TRACKERS[0].into()], ..Default::default() };

@@ -56,6 +56,13 @@ const STRAY_TICKS: u32 = 2;
 const SEED_GRACE: Duration = Duration::from_secs(10);
 const REAP_EVERY_TICKS: u64 = reaper::CHECK_MS / 1000;
 const GUARD_EVERY_TICKS: u64 = 2;
+/// A download holds a `max_downloads` slot while it is starting (this long
+/// after it was started) or reached `SLOW_RATE` within this window. Dead
+/// magnets and stalled torrents keep running but free their slot, so healthy
+/// queued torrents start (like qBittorrent's "slow torrents" option).
+const SLOT_GRACE: Duration = Duration::from_secs(60);
+/// Bytes/s a download must reach to keep its slot.
+const SLOW_RATE: u64 = 2 * 1024;
 /// Default wait for a magnet's file list (`Queue::preview`).
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 /// Previews kept in memory so the add after a preview skips a second fetch.
@@ -215,11 +222,21 @@ struct State {
     selections: HashMap<String, Vec<usize>>,
     /// Peers a preview already found, handed to the first attach.
     seen_peers: HashMap<String, Vec<SocketAddr>>,
+    /// Downloads: when it was last started or last at `SLOW_RATE`+.
+    last_active: HashMap<String, Instant>,
 }
 
 impl State {
+    /// Downloads holding a slot (see `SLOT_GRACE`).
     fn active_count(&self) -> usize {
-        self.items.values().filter(|i| i.status == DownloadStatus::Downloading).count()
+        self.active_count_at(Instant::now())
+    }
+    fn active_count_at(&self, now: Instant) -> usize {
+        self.items
+            .values()
+            .filter(|i| i.status == DownloadStatus::Downloading)
+            .filter(|i| self.last_active.get(&i.id).is_none_or(|t| now.saturating_duration_since(*t) < SLOT_GRACE))
+            .count()
     }
     /// Configured extra trackers, then the defaults when enabled (no dupes).
     fn extra_trackers(&self) -> Vec<String> {
@@ -607,6 +624,9 @@ impl Inner {
     }
 
     fn spawn_attach(self: &Arc<Self>, s: &mut State, id: &str) {
+        if s.items.contains_key(id) {
+            s.last_active.insert(id.to_string(), Instant::now());
+        }
         let gen = s.bump(id);
         if let Some(t) = s.tasks.remove(id) {
             t.abort();
@@ -946,6 +966,7 @@ impl Inner {
     /// Download finished: history + keep seeding (+ playlist).
     fn complete(&self, s: &mut State, id: &str) -> Option<(QueueEvent, Option<(PathBuf, Vec<String>)>)> {
         let mut it = s.items.remove(id)?;
+        s.last_active.remove(id);
         if it.total_bytes > 0 {
             it.downloaded_bytes = it.total_bytes;
         }
@@ -1012,6 +1033,9 @@ impl Inner {
                     }
                     it.speed = down;
                     it.peers = peers;
+                    if down >= SLOW_RATE {
+                        s.last_active.insert(id.clone(), now);
+                    }
                     it.eta = (down > 0 && total > st.progress_bytes).then(|| (total - st.progress_bytes) / down);
                     if st.finished && total > 0 && matches!(st.state, TorrentStatsState::Live | TorrentStatsState::Paused)
                     {
@@ -1099,8 +1123,9 @@ impl Inner {
                     dirty = true;
                 }
             }
-            if dirty {
-                self.promote(s);
+            // Also when nothing changed: a slot holder may have gone slow.
+            if self.promote(s) {
+                dirty = true;
             }
         }
         for (id, h) in releases {
@@ -1771,6 +1796,7 @@ impl Queue {
             let h = s.take_handle(id);
             s.items.remove(id);
             s.files.remove(id);
+            s.last_active.remove(id);
             // peer hints a preview left for an attach that never ran
             s.seen_peers.remove(id);
             i.promote(&mut s);
@@ -1800,6 +1826,7 @@ impl Queue {
             s.files.remove(id);
             s.no_playlist.remove(id);
             s.seen_peers.remove(id);
+            s.last_active.remove(id);
             if had_item {
                 i.promote(&mut s);
             }
