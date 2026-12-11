@@ -231,3 +231,286 @@ async fn seed_and_download_over_localhost() {
     qa.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A multi-file .torrent built from a temp folder (no network).
+async fn make_torrent(root: &Path) -> (PathBuf, Vec<u8>) {
+    let album = root.join("src").join("Pack");
+    std::fs::create_dir_all(album.join("sub")).unwrap();
+    std::fs::write(album.join("a.mkv"), pseudo_random(200_000, 1)).unwrap();
+    std::fs::write(album.join("b.nfo"), pseudo_random(100_000, 2)).unwrap();
+    std::fs::write(album.join("sub/c.mkv"), pseudo_random(300_000, 3)).unwrap();
+    let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+    let created = librqbit::create_torrent(
+        &album,
+        CreateTorrentOptions { name: None, trackers: vec![], piece_length: Some(16 * 1024) },
+        &spawner,
+    )
+    .await
+    .unwrap();
+    (album, created.as_bytes().unwrap().to_vec())
+}
+
+fn idx(p: &TorrentPreview, path: &str) -> usize {
+    p.files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("{path} not in {:?}", p.files)).index
+}
+
+async fn live_only_files(q: &Queue, id: &str) -> Option<Option<Vec<usize>>> {
+    let ok = wait_for(15, || q.inner.st.lock().handles.contains_key(id)).await;
+    if !ok {
+        return None;
+    }
+    let h = q.inner.st.lock().handles.get(id).cloned()?;
+    Some(h.only_files().map(|mut v| {
+        v.sort_unstable();
+        v
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_bytes_then_add_selected_survives_restart() {
+    let root = tmp("pick");
+    let (_, bytes) = make_torrent(&root).await;
+    let dirs = StateDirs::under(&root.join("Q"));
+    let start = || {
+        Queue::start_with(
+            QueueOptions { restore: true, ..Default::default() },
+            StartConfig { dirs: Some(dirs.clone()), tuning: quiet() },
+        )
+    };
+    let q = start().await.unwrap();
+    let p = q
+        .preview(PreviewSource::Bytes(bytes.clone()), Duration::from_secs(5), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(p.name, "Pack");
+    assert_eq!(p.folder, "Pack");
+    assert!(p.multi_file);
+    assert_eq!(p.files.len(), 3);
+    assert_eq!(p.total_bytes, 600_000);
+    assert_eq!(p.existing, None);
+    assert_eq!(p.files.iter().find(|f| f.path == "sub/c.mkv").unwrap().size, 300_000);
+    // A magnet of the same hash now previews from memory (no peers needed).
+    let m = q
+        .preview(PreviewSource::from_input(&p.magnet), Duration::from_secs(2), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(m.files, p.files);
+    // A garbage .torrent / text is Invalid.
+    assert!(matches!(
+        q.preview(PreviewSource::Bytes(b"junk".to_vec()), Duration::from_secs(1), CancellationToken::new()).await,
+        Err(PreviewError::Invalid(_))
+    ));
+    assert!(matches!(
+        q.preview(PreviewSource::from_input("hello"), Duration::from_secs(1), CancellationToken::new()).await,
+        Err(PreviewError::Invalid(_))
+    ));
+
+    let a = idx(&p, "a.mkv");
+    let c = idx(&p, "sub/c.mkv");
+    let dl = root.join("dl");
+    let input = || AddInput {
+        id: p.info_hash.clone(),
+        name: p.name.clone(),
+        magnet: p.magnet.clone(),
+        torrent_bytes: Some(p.torrent_bytes.clone()),
+        ..Default::default()
+    };
+    // Empty or unknown selections are refused.
+    assert_eq!(q.add_selected(input(), dl.clone(), Some(vec![])).await, AddOutcome::Invalid);
+    assert_eq!(q.add_selected(input(), dl.clone(), Some(vec![999])).await, AddOutcome::Invalid);
+    assert!(!q.has(&p.info_hash));
+
+    assert_eq!(q.add_selected(input(), dl.clone(), Some(vec![c, a, a])).await, AddOutcome::Added);
+    let it = q.items().into_iter().find(|i| i.id == p.info_hash).unwrap();
+    assert_eq!(it.total_bytes, 500_000);
+    assert_eq!(it.files, Some(2));
+    assert_eq!(it.dir, dl.to_string_lossy());
+    let mut want = vec![a, c];
+    want.sort_unstable();
+    assert_eq!(q.selection(&p.info_hash), Some(want.clone()));
+    let saved: HashMap<String, Vec<usize>> = persist::load_selections(&dirs.selections_file());
+    assert_eq!(saved.get(&p.info_hash), Some(&want));
+    // librqbit got the selection.
+    assert_eq!(live_only_files(&q, &p.info_hash).await, Some(Some(want.clone())));
+    // A second add is a duplicate and keeps the folder + selection.
+    assert_eq!(q.add_selected(input(), root.join("other"), None).await, AddOutcome::Duplicate);
+    assert_eq!(q.selection(&p.info_hash), Some(want.clone()));
+    // The preview now reports it.
+    let again = q
+        .preview(PreviewSource::Bytes(bytes.clone()), Duration::from_secs(5), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(again.existing.as_deref(), Some("downloading"));
+    q.shutdown().await;
+
+    // Restart: the selection comes back and is applied again.
+    let q2 = start().await.unwrap();
+    assert_eq!(q2.selection(&p.info_hash), Some(want.clone()));
+    assert_eq!(q2.items()[0].total_bytes, 500_000);
+    assert_eq!(live_only_files(&q2, &p.info_hash).await, Some(Some(want.clone())));
+    // Cancel forgets the selection.
+    q2.cancel(&p.info_hash).await;
+    assert_eq!(q2.selection(&p.info_hash), None);
+    assert!(persist::load_selections(&dirs.selections_file()).is_empty());
+    q2.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selecting_every_file_stores_none_and_failed_readd_moves() {
+    let root = tmp("all");
+    let (_, bytes) = make_torrent(&root).await;
+    let q = Queue::start_with(
+        QueueOptions::default(),
+        StartConfig { dirs: Some(StateDirs::under(&root.join("Q"))), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    let p = q.preview(PreviewSource::Bytes(bytes), Duration::from_secs(5), CancellationToken::new()).await.unwrap();
+    let all: Vec<usize> = p.files.iter().map(|f| f.index).collect();
+    // Only the hash: the bytes come from the preview cache.
+    let input = AddInput { id: p.info_hash.clone(), ..Default::default() };
+    assert_eq!(q.add_selected(input.clone(), root.join("one"), Some(all)).await, AddOutcome::Added);
+    assert_eq!(q.selection(&p.info_hash), None);
+    let it = &q.items()[0];
+    assert_eq!((it.total_bytes, it.files, it.name.as_str()), (600_000, Some(3), "Pack"));
+    assert!(q.inner.dirs.torrent_meta(&p.info_hash).exists());
+    // Mark it failed, then re-add into another folder with a subset.
+    {
+        let mut s = q.inner.st.lock();
+        let it = s.items.get_mut(&p.info_hash).unwrap();
+        it.status = DownloadStatus::Failed;
+        s.take_handle(&p.info_hash);
+    }
+    let b = idx(&p, "b.nfo");
+    assert_eq!(q.add_selected(input, root.join("two"), Some(vec![b])).await, AddOutcome::Added);
+    let it = &q.items()[0];
+    assert_eq!(it.dir, root.join("two").to_string_lossy());
+    assert_eq!((it.total_bytes, it.files), (100_000, Some(1)));
+    assert_eq!(q.selection(&p.info_hash), Some(vec![b]));
+    assert_eq!(live_only_files(&q, &p.info_hash).await, Some(Some(vec![b])));
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn magnet_preview_times_out_cancels_and_fails_fast() {
+    let root = tmp("pvto");
+    let q = Queue::start_with(
+        QueueOptions::default(),
+        StartConfig { dirs: Some(StateDirs::under(&root)), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    // A "peer" that accepts and never answers.
+    let tar = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tar.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((c, _)) = tar.accept().await {
+            held.push(c);
+        }
+    });
+    let id = "d".repeat(40);
+    let magnet = format!("{}&x.pe=127.0.0.1:{port}", meta::build_magnet(&id, None, &[]));
+    let t0 = Instant::now();
+    let r = q.preview(PreviewSource::Text(magnet.clone()), Duration::from_millis(800), CancellationToken::new()).await;
+    assert_eq!(r, Err(PreviewError::Timeout));
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c2.cancel();
+    });
+    let r = q.preview(PreviewSource::Text(magnet), Duration::from_secs(60), cancel).await;
+    assert_eq!(r, Err(PreviewError::Cancelled));
+    // No DHT, no trackers, no peers: fails right away rather than hanging.
+    let r = q.preview(PreviewSource::Text(id.clone()), Duration::from_secs(30), CancellationToken::new()).await;
+    assert!(r.is_err(), "{r:?}");
+    // Nothing was queued or written.
+    assert!(q.items().is_empty());
+    assert!(!q.inner.dirs.torrent_meta(&id).exists());
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Seed a folder from queue A; queue B previews its magnet over localhost,
+/// downloads two of three files, and only those complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "network: two librqbit sessions over localhost (~10s); run with --ignored"]
+async fn preview_magnet_and_download_selected_over_localhost() {
+    let root = tmp("pick-e2e");
+    // 16 KiB pieces (seed_path would pick 2 MiB: one piece for everything).
+    let (album, bytes) = make_torrent(&root).await;
+    let port = free_port();
+    let qa = Queue::start_with(
+        QueueOptions { network: NetworkOptions { peer_port: Some(port), ..Default::default() }, ..Default::default() },
+        StartConfig { dirs: Some(StateDirs::under(&root.join("A"))), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    let info = meta::parse_torrent(&bytes).unwrap();
+    let id = info.info_hash.clone();
+    let magnet = meta::build_magnet(&id, Some("Pack"), &[]);
+    let seed_in = AddInput { torrent_bytes: Some(bytes.clone()), seed_time_ms: Some(0), ..Default::default() };
+    assert_eq!(qa.add(seed_in, root.join("src")).await, AddOutcome::Added);
+    assert!(
+        wait_for(30, || qa.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding)).await,
+        "A never started seeding: {:?}",
+        qa.items()
+    );
+
+    let dirs_b = StateDirs::under(&root.join("B"));
+    let qb = Queue::start_with(
+        QueueOptions { restore: true, ..Default::default() },
+        StartConfig { dirs: Some(dirs_b.clone()), tuning: quiet() },
+    )
+    .await
+    .unwrap();
+    let m = format!("{magnet}&x.pe=127.0.0.1:{port}");
+    let p = qb.preview(PreviewSource::Text(m.clone()), Duration::from_secs(30), CancellationToken::new()).await.unwrap();
+    assert_eq!(p.info_hash, id);
+    assert_eq!(p.files.len(), 3);
+    // the preview wrote nothing to disk
+    assert!(!dirs_b.torrent_meta(&id).exists());
+    let a = idx(&p, "a.mkv");
+    let c = idx(&p, "sub/c.mkv");
+    let mut rx = qb.subscribe();
+    let dl = root.join("picked");
+    let input = AddInput { id: id.clone(), magnet: m, ..Default::default() };
+    assert_eq!(qb.add_selected(input, dl.clone(), Some(vec![a, c])).await, AddOutcome::Added);
+    let done = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            match rx.recv().await {
+                Ok(QueueEvent::Completed { id: d, .. }) if d == id => return Ok(()),
+                Ok(QueueEvent::Failed { error, .. }) => return Err(error),
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    })
+    .await;
+    assert!(matches!(done, Ok(Ok(()))), "download did not complete: {done:?} items={:?}", qb.items());
+    assert_eq!(std::fs::read(dl.join("Pack/a.mkv")).unwrap(), std::fs::read(album.join("a.mkv")).unwrap());
+    assert_eq!(std::fs::read(dl.join("Pack/sub/c.mkv")).unwrap(), std::fs::read(album.join("sub/c.mkv")).unwrap());
+    // b.nfo may exist as a partial file (shared piece) but is never complete.
+    let b_full = std::fs::read(dl.join("Pack/b.nfo")).ok() == Some(std::fs::read(album.join("b.nfo")).unwrap());
+    assert!(!b_full, "unselected file was downloaded");
+    // librqbit counts whole pieces: the selected files plus the edges of
+    // pieces they share with b.nfo.
+    let size = qb.history()[0].size_bytes;
+    assert!((500_000..520_000).contains(&size), "{size}");
+    assert_eq!(qb.selection(&id), Some({
+        let mut v = vec![a, c];
+        v.sort_unstable();
+        v
+    }));
+    // The seed keeps the selection, so it stays a healthy seed (no stray).
+    assert!(wait_for(20, || qb.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding)).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(qb.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding), "{:?}", qb.seeds());
+    qb.shutdown().await;
+    qa.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}

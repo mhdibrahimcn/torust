@@ -168,6 +168,47 @@ pub struct AddInput {
     pub private: Option<bool>,
 }
 
+/// One file of a torrent, as shown in the add picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewFile {
+    /// librqbit file id: pass these back as the selection. Padding files are
+    /// left out of the list but still counted, so ids can skip numbers.
+    pub index: usize,
+    /// Path inside the torrent, "/"-separated, without the torrent's own
+    /// folder (that is `TorrentPreview::folder`).
+    pub path: String,
+    pub size: u64,
+}
+
+/// A torrent's metadata before it is added (`Queue::preview`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentPreview {
+    /// Lowercase hex info hash.
+    pub info_hash: String,
+    pub name: String,
+    /// Magnet to pass to the add (the input magnet, or one built from the
+    /// .torrent's trackers).
+    pub magnet: String,
+    pub total_bytes: u64,
+    pub private: bool,
+    pub multi_file: bool,
+    /// Folder a multi-file torrent is written into under the download dir
+    /// ("" for a single file).
+    pub folder: String,
+    pub files: Vec<PreviewFile>,
+    /// Raw .torrent. Put it in `AddInput::torrent_bytes` so the add skips a
+    /// second metadata fetch.
+    #[serde(skip)]
+    pub torrent_bytes: Vec<u8>,
+    /// Already known to the queue: "downloading", "queued", "paused",
+    /// "failed", "seeding", "seed-paused", "seed-missing" or "completed".
+    /// An add of a non-failed queue item returns Duplicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkOptions {

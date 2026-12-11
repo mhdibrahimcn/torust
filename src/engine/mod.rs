@@ -56,6 +56,11 @@ const STRAY_TICKS: u32 = 2;
 const SEED_GRACE: Duration = Duration::from_secs(10);
 const REAP_EVERY_TICKS: u64 = reaper::CHECK_MS / 1000;
 const GUARD_EVERY_TICKS: u64 = 2;
+/// Default wait for a magnet's file list (`Queue::preview`).
+pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
+/// Previews kept in memory so the add after a preview skips a second fetch.
+const PREVIEW_CAP: usize = 16;
+const PREVIEW_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Default)]
 pub struct QueueOptions {
@@ -116,6 +121,57 @@ pub enum AddOutcome {
     Invalid,
 }
 
+/// What to read a torrent's file list from (`Queue::preview`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewSource {
+    /// Magnet URI or bare info hash (fetches metadata from peers).
+    Text(String),
+    /// http(s) link to a .torrent file (a redirect to a magnet works too).
+    Link(String),
+    /// Raw .torrent file (no network).
+    Bytes(Vec<u8>),
+}
+
+impl PreviewSource {
+    /// http(s) links become `Link`, anything else `Text`.
+    pub fn from_input(input: &str) -> Self {
+        let t = input.trim();
+        let l = t.to_ascii_lowercase();
+        if l.starts_with("http://") || l.starts_with("https://") {
+            Self::Link(t.to_string())
+        } else {
+            Self::Text(t.to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewError {
+    /// Not a magnet / info hash / .torrent; message is user-facing.
+    Invalid(String),
+    /// No torrent session (offline, or the bound VPN interface is down).
+    Offline,
+    /// No peer sent the metadata in time.
+    Timeout,
+    /// The caller's CancellationToken fired.
+    Cancelled,
+    /// Anything else (link fetch failed, no way to find peers, ...).
+    Failed(String),
+}
+
+impl std::fmt::Display for PreviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m) | Self::Failed(m) => f.write_str(m),
+            Self::Offline => f.write_str("offline: the torrent network is not running"),
+            Self::Timeout => f.write_str("no peer sent the file list in time"),
+            Self::Cancelled => f.write_str("cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for PreviewError {}
+
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -132,6 +188,11 @@ struct State {
     files: HashMap<String, Vec<String>>,
     no_playlist: HashSet<String>,
     trackers: Vec<String>,
+    /// Selected librqbit file ids per torrent (queue, seed and history share
+    /// one entry). Absent = every file. Persisted in selections.json.
+    selections: HashMap<String, Vec<usize>>,
+    /// Peers a preview already found, handed to the first attach.
+    seen_peers: HashMap<String, Vec<SocketAddr>>,
 }
 
 impl State {
@@ -172,6 +233,28 @@ impl State {
             t.abort();
         }
         self.handles.remove(id)
+    }
+    fn selection(&self, id: &str) -> Option<&[usize]> {
+        self.selections.get(id).map(|v| v.as_slice())
+    }
+    fn set_selection(&mut self, id: &str, sel: Option<Vec<usize>>) {
+        match sel {
+            Some(v) => {
+                self.selections.insert(id.to_string(), v);
+            }
+            None => {
+                self.selections.remove(id);
+            }
+        }
+    }
+    /// Drop selections of torrents no longer in the queue, seeds or history.
+    fn prune_selections(&mut self) {
+        let live: HashSet<&String> =
+            self.items.keys().chain(self.seeds.iter().map(|x| &x.id)).chain(self.history.iter().map(|x| &x.id)).collect();
+        let dead: Vec<String> = self.selections.keys().filter(|k| !live.contains(k)).cloned().collect();
+        for k in dead {
+            self.selections.remove(&k);
+        }
     }
     fn sorted_items(&self) -> Vec<QueueItem> {
         let mut v: Vec<QueueItem> = self.items.values().cloned().collect();
@@ -262,7 +345,14 @@ struct NetState {
     online: bool,
 }
 
+struct CachedPreview {
+    bytes: Vec<u8>,
+    peers: Vec<SocketAddr>,
+    at: Instant,
+}
+
 struct Inner {
+    previews: Mutex<HashMap<String, CachedPreview>>,
     opts: QueueOptions,
     dirs: StateDirs,
     tuning: EngineTuning,
@@ -281,6 +371,8 @@ struct Spec {
     dir: PathBuf,
     private: bool,
     extra: Vec<String>,
+    /// librqbit file ids; None = all.
+    only_files: Option<Vec<usize>>,
 }
 
 fn spec_for(s: &State, id: &str) -> Option<Spec> {
@@ -293,6 +385,7 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
             dir: PathBuf::from(&it.dir),
             private: it.private == Some(true),
             extra: s.trackers.clone(),
+            only_files: s.selection(id).map(|v| v.to_vec()),
         });
     }
     let sd = s.seed(id).filter(|s| s.status == SeedStatus::Seeding)?;
@@ -301,6 +394,7 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
         dir: PathBuf::from(&sd.dir),
         private: s.hist(id).and_then(|h| h.private) == Some(true),
         extra: s.trackers.clone(),
+        only_files: s.selection(id).map(|v| v.to_vec()),
     })
 }
 
@@ -319,12 +413,150 @@ impl Inner {
         self.session.lock().clone()
     }
 
+    fn cached_preview(&self, id: &str) -> Option<(Vec<u8>, Vec<SocketAddr>)> {
+        let mut p = self.previews.lock();
+        p.retain(|_, c| c.at.elapsed() < PREVIEW_TTL);
+        p.get(id).map(|c| (c.bytes.clone(), c.peers.clone()))
+    }
+
+    fn put_preview(&self, id: &str, bytes: Vec<u8>, peers: Vec<SocketAddr>) {
+        let mut p = self.previews.lock();
+        p.retain(|_, c| c.at.elapsed() < PREVIEW_TTL);
+        while p.len() >= PREVIEW_CAP && !p.contains_key(id) {
+            let Some(old) = p.iter().min_by_key(|(_, c)| c.at).map(|(k, _)| k.clone()) else { break };
+            p.remove(&old);
+        }
+        p.insert(id.to_string(), CachedPreview { bytes, peers, at: Instant::now() });
+    }
+
+    /// Fetch a magnet's .torrent: preview cache, torrents_dir, the live
+    /// session, then a `list_only` add (peers from DHT / trackers / x.pe).
+    /// Writes nothing to disk.
+    async fn fetch_meta(&self, id: &str, magnet: &str) -> Result<(Vec<u8>, Vec<SocketAddr>), PreviewError> {
+        if let Some(hit) = self.cached_preview(id) {
+            return Ok(hit);
+        }
+        if let Some(b) = std::fs::read(self.dirs.torrent_meta(id))
+            .ok()
+            .filter(|b| meta::parse_torrent(b).is_some_and(|i| i.info_hash == id))
+        {
+            return Ok((b, vec![]));
+        }
+        let sess = self.session().ok_or(PreviewError::Offline)?;
+        let key = hash_of(id).ok_or_else(|| PreviewError::Invalid("invalid info hash".into()))?;
+        if let Some(h) = sess.get(key) {
+            if let Ok(b) = h.with_metadata(|m| m.torrent_bytes.to_vec()) {
+                return Ok((b, vec![]));
+            }
+        }
+        let extra = self.st.lock().trackers.clone();
+        let magnet = meta::append_trackers(magnet, &extra);
+        let peers = meta::magnet_peers(&magnet);
+        let resp = sess
+            .add_torrent(
+                AddTorrent::from_url(magnet),
+                Some(AddTorrentOptions {
+                    list_only: true,
+                    initial_peers: (!peers.is_empty()).then_some(peers),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|e| PreviewError::Failed(format!("{e:#}")))?;
+        let AddTorrentResponse::ListOnly(r) = resp else {
+            return Err(PreviewError::Failed("unexpected add response".into()));
+        };
+        Ok((r.torrent_bytes.to_vec(), r.seen_peers))
+    }
+
+    fn existing_status(&self, id: &str) -> Option<String> {
+        let s = self.st.lock();
+        if let Some(it) = s.items.get(id) {
+            return Some(
+                match it.status {
+                    DownloadStatus::Downloading => "downloading",
+                    DownloadStatus::Queued => "queued",
+                    DownloadStatus::Paused => "paused",
+                    DownloadStatus::Completed => "completed",
+                    DownloadStatus::Failed => "failed",
+                }
+                .into(),
+            );
+        }
+        if let Some(sd) = s.seed(id) {
+            return Some(
+                match sd.status {
+                    SeedStatus::Seeding => "seeding",
+                    SeedStatus::Paused => "seed-paused",
+                    SeedStatus::Missing => "seed-missing",
+                }
+                .into(),
+            );
+        }
+        s.hist(id).map(|_| "completed".into())
+    }
+
+    async fn preview_inner(&self, src: PreviewSource) -> Result<TorrentPreview, PreviewError> {
+        let (bytes, magnet, peers, name_hint) = match src {
+            PreviewSource::Bytes(b) => (b, None, vec![], None),
+            PreviewSource::Link(url) => {
+                let t = crate::sources::torrent_file::read_torrent_link(&url)
+                    .await
+                    .map_err(|e| PreviewError::Failed(crate::sources::net::error_message(&e)))?;
+                if t.bytes.is_empty() {
+                    // The link redirected to a magnet.
+                    let id = t.parsed.info_hash.clone();
+                    let (b, peers) = self.fetch_meta(&id, &t.parsed.magnet).await?;
+                    (b, Some(t.parsed.magnet), peers, t.parsed.name)
+                } else {
+                    (t.bytes, None, vec![], None)
+                }
+            }
+            PreviewSource::Text(text) => {
+                let p = crate::sources::magnet::parse_input(&text)
+                    .ok_or_else(|| PreviewError::Invalid("not a magnet link or info hash".into()))?;
+                let (b, peers) = self.fetch_meta(&p.info_hash, &p.magnet).await?;
+                let info = meta::parse_torrent(&b);
+                if info.is_none_or(|i| i.info_hash != p.info_hash) {
+                    return Err(PreviewError::Failed("the metadata peers sent does not match the magnet".into()));
+                }
+                (b, Some(p.magnet), peers, p.name.filter(|n| *n != p.info_hash))
+            }
+        };
+        let info = meta::parse_torrent(&bytes).ok_or_else(|| PreviewError::Invalid("not a valid .torrent file".into()))?;
+        let id = info.info_hash.clone();
+        let name = info.name.clone().or(name_hint).unwrap_or_else(|| id.clone());
+        let magnet = magnet.unwrap_or_else(|| meta::build_magnet(&id, Some(&name), &info.trackers));
+        self.put_preview(&id, bytes.clone(), peers);
+        Ok(TorrentPreview {
+            existing: self.existing_status(&id),
+            info_hash: id.clone(),
+            folder: if info.multi_file { meta::folder_name(info.name.as_deref(), &id) } else { String::new() },
+            files: info
+                .entries
+                .iter()
+                .map(|e| PreviewFile { index: e.index, path: e.path.clone(), size: e.size })
+                .collect(),
+            name,
+            magnet,
+            total_bytes: info.total_bytes,
+            private: info.private,
+            multi_file: info.multi_file,
+            torrent_bytes: bytes,
+        })
+    }
+
     fn persist(&self) {
-        let (items, history, seeds) = {
-            let s = self.st.lock();
-            (s.sorted_items(), s.history.clone(), s.seed_records())
+        let (items, history, seeds, sel) = {
+            let mut s = self.st.lock();
+            s.prune_selections();
+            (s.sorted_items(), s.history.clone(), s.seed_records(), s.selections.clone())
         };
         let _w = self.write_lock.lock();
+        let sel_map: std::collections::BTreeMap<&String, &Vec<usize>> = sel.iter().map(|(k, v)| (k, v)).collect();
+        if let Err(e) = persist::save_selections(&self.dirs.selections_file(), &sel_map) {
+            tracing::warn!("saving file selections: {e:#}");
+        }
         if let Err(e) = persist::save_queue(&self.dirs.queue_file, &items) {
             tracing::warn!("saving queue: {e:#}");
         }
@@ -398,7 +630,15 @@ impl Inner {
                     .chain(meta::magnet_trackers(&spec.magnet))
                     .chain(spec.extra.iter().cloned())
                     .any(|t| !have.iter().any(|x| x == &t || url::Url::parse(&t).is_ok_and(|u| u.as_str() == x)));
-            if !missing_tracker && want.as_deref().is_none_or(|w| w == h.output_folder()) {
+            let keep = !missing_tracker && want.as_deref().is_none_or(|w| w == h.output_folder());
+            // Same folder: switch the file selection in place when it changed
+            // (fails while librqbit is still initializing: re-add instead).
+            let keep = keep
+                && match &info {
+                    Some(i) => self.sync_only_files(&sess, &h, i, spec.only_files.as_deref()).await?,
+                    None => true,
+                };
+            if keep {
                 if !self.dirs.torrent_meta(id).exists() {
                     let _ = h.with_metadata(|m| persist::save_torrent_meta(&self.dirs, id, &m.torrent_bytes));
                 }
@@ -419,7 +659,7 @@ impl Inner {
         let stored = std::fs::read(self.dirs.torrent_meta(id))
             .ok()
             .filter(|b| meta::parse_torrent(b).is_some_and(|i| i.info_hash == id));
-        let mut seen: Vec<SocketAddr> = Vec::new();
+        let mut seen: Vec<SocketAddr> = self.st.lock().seen_peers.remove(id).unwrap_or_default();
         let bytes = match stored {
             Some(b) => b,
             None => {
@@ -440,13 +680,15 @@ impl Inner {
                     )
                     .await?;
                 let AddTorrentResponse::ListOnly(r) = resp else { anyhow::bail!("unexpected add response") };
-                seen = r.seen_peers;
+                seen.extend(r.seen_peers);
                 let b = r.torrent_bytes.to_vec();
                 persist::save_torrent_meta(&self.dirs, id, &b);
                 b
             }
         };
         let info = meta::parse_torrent(&bytes).context("invalid torrent metadata")?;
+        let only_files = meta::normalize_selection(&info, spec.only_files.as_deref())
+            .map_err(|e| anyhow::anyhow!("selected files are not in this torrent ({e})"))?;
         self.learned(id, &info);
         let private = spec.private || info.private;
         // BEP 27: a private torrent is announced to its own trackers only.
@@ -466,6 +708,7 @@ impl Inner {
             output_folder: Some(folder.to_string_lossy().into_owned()),
             trackers: (!trackers.is_empty()).then_some(trackers),
             initial_peers: (!peers.is_empty()).then_some(peers),
+            only_files,
             ..Default::default()
         };
         let h = sess
@@ -480,12 +723,58 @@ impl Inner {
         Ok(())
     }
 
+    /// Make a torrent already in the session download exactly the selected
+    /// files. Ok(false) = could not change it in place (delete + re-add).
+    async fn sync_only_files(
+        &self,
+        sess: &Arc<Session>,
+        h: &Arc<ManagedTorrent>,
+        info: &meta::TorrentInfo,
+        sel: Option<&[usize]>,
+    ) -> anyhow::Result<bool> {
+        let want = meta::normalize_selection(info, sel)
+            .map_err(|e| anyhow::anyhow!("selected files are not in this torrent ({e})"))?;
+        // librqbit's list may hold padding ids or every file: compare on the
+        // real files only.
+        let have = h.only_files().map(|v| {
+            let mut v: Vec<usize> = v.into_iter().filter(|i| info.entries.iter().any(|e| e.index == *i)).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
+        let have = have.filter(|v| v.len() != info.entries.len());
+        if have == want {
+            return Ok(true);
+        }
+        let set: HashSet<usize> = match &want {
+            Some(v) => v.iter().copied().collect(),
+            None => info.entries.iter().map(|e| e.index).collect(),
+        };
+        match sess.update_only_files(h, &set).await {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                tracing::debug!("update_only_files failed, re-adding: {e:#}");
+                Ok(false)
+            }
+        }
+    }
+
     /// Metadata arrived: name / size / files / private flag.
     fn learned(&self, id: &str, info: &meta::TorrentInfo) {
         let mut dirty = false;
         {
             let mut s = self.st.lock();
-            s.files.insert(id.to_string(), info.files.clone());
+            let sel = match meta::normalize_selection(info, s.selection(id)) {
+                Ok(v) => v,
+                Err(_) => s.selection(id).map(|v| v.to_vec()),
+            };
+            if sel.as_deref() != s.selection(id) {
+                s.set_selection(id, sel.clone());
+                dirty = true;
+            }
+            let sel = sel.as_deref();
+            let (sel_bytes, sel_count) = (meta::selected_bytes(info, sel), meta::selected_count(info, sel));
+            s.files.insert(id.to_string(), meta::selected_paths(info, sel));
             if let Some(it) = s.items.get_mut(id) {
                 if let Some(n) = &info.name {
                     if it.name != *n {
@@ -493,11 +782,11 @@ impl Inner {
                         dirty = true;
                     }
                 }
-                if info.total_bytes > 0 && it.total_bytes != info.total_bytes {
-                    it.total_bytes = info.total_bytes;
+                if sel_bytes > 0 && it.total_bytes != sel_bytes {
+                    it.total_bytes = sel_bytes;
                     dirty = true;
                 }
-                let files = Some(info.files.len() as u32);
+                let files = Some(sel_count as u32);
                 if it.files != files {
                     it.files = files;
                     dirty = true;
@@ -530,7 +819,8 @@ impl Inner {
             if wanted && current {
                 s.handles.insert(id.to_string(), h);
                 if let Some(i) = info {
-                    s.files.insert(id.to_string(), i.files);
+                    let paths = meta::selected_paths(&i, s.selection(id));
+                    s.files.insert(id.to_string(), paths);
                 }
                 return;
             }
@@ -968,11 +1258,13 @@ impl Inner {
 
     fn restore(self: &Arc<Self>, safe: bool) {
         let history = persist::load_history(&self.dirs.history_file);
+        let selections = persist::load_selections(&self.dirs.selections_file());
         let items = reconcile::reconcile_queue(persist::load_queue(&self.dirs.queue_file));
         let seeds = persist::load_seeds(&self.dirs.seeds_file);
         {
             let mut s = self.st.lock();
             s.history = history;
+            s.selections = selections;
             if safe {
                 for mut it in items {
                     if matches!(it.status, DownloadStatus::Downloading | DownloadStatus::Queued) {
@@ -1038,6 +1330,7 @@ impl Queue {
 
         let (tx, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
+            previews: Mutex::new(HashMap::new()),
             lib_persistence: opts.restore && !safe,
             opts,
             dirs,
@@ -1108,8 +1401,51 @@ impl Queue {
         self.inner.st.lock().items.contains_key(id)
     }
 
+    /// Read a torrent's name, size and file list without adding it. Magnets
+    /// and info hashes fetch the metadata from peers (the live session's DHT,
+    /// the magnet's trackers + the configured extra trackers, x.pe peers);
+    /// .torrent links are downloaded; bytes are parsed locally. Gives up after
+    /// `timeout` (`PREVIEW_TIMEOUT` is a good default) or when `cancel` fires;
+    /// dropping the future also stops it. Nothing is queued or written to
+    /// disk; the metadata is kept in memory for ~15 min so a following
+    /// `add_selected` of the same hash starts without a second fetch.
+    pub async fn preview(
+        &self,
+        src: PreviewSource,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<TorrentPreview, PreviewError> {
+        tokio::select! {
+            _ = cancel.cancelled() => Err(PreviewError::Cancelled),
+            r = tokio::time::timeout(timeout, self.inner.preview_inner(src)) => r.unwrap_or(Err(PreviewError::Timeout)),
+        }
+    }
+
+    /// Selected librqbit file ids of a queue item / seed / history entry
+    /// (None = every file).
+    pub fn selection(&self, id: &str) -> Option<Vec<usize>> {
+        self.inner.st.lock().selection(id).map(|v| v.to_vec())
+    }
+
+    /// Add with every file selected. Same as `add_selected(input, dir, None)`.
     pub async fn add(&self, input: AddInput, dir: PathBuf) -> AddOutcome {
+        self.add_selected(input, dir, None).await
+    }
+
+    /// Add a torrent into `dir`, downloading only `only_files` (librqbit file
+    /// ids from `TorrentPreview::files[].index`; None = all files). The
+    /// selection is kept across pause / resume / restart and carries over to
+    /// the seed and history entry. With metadata known (torrent bytes, or a
+    /// recent `preview` of the same hash) a bad selection (empty, unknown ids)
+    /// returns Invalid; otherwise it is checked once the metadata arrives and
+    /// the item fails with "selected files are not in this torrent".
+    ///
+    /// Duplicate: the torrent is already in the queue and not Failed (its
+    /// folder and selection stay as they were). A Failed item or a seed is
+    /// re-added with the new folder and selection.
+    pub async fn add_selected(&self, input: AddInput, dir: PathBuf, only_files: Option<Vec<usize>>) -> AddOutcome {
         let i = &self.inner;
+        let mut input = input;
         let tinfo = match input.torrent_bytes.as_deref() {
             Some(b) => match meta::parse_torrent(b) {
                 Some(t) => Some(t),
@@ -1124,6 +1460,39 @@ impl Queue {
                 None => return AddOutcome::Invalid,
             },
         };
+        // A recent preview of this hash: use its metadata (no second fetch).
+        let mut preview_peers = Vec::new();
+        let tinfo = match tinfo {
+            Some(t) => Some(t),
+            None => match i.cached_preview(&id) {
+                Some((b, peers)) => {
+                    let t = meta::parse_torrent(&b).filter(|t| t.info_hash == id);
+                    if t.is_some() {
+                        input.torrent_bytes = Some(b);
+                        preview_peers = peers;
+                    }
+                    t
+                }
+                None => None,
+            },
+        };
+        let selection = match (&tinfo, only_files) {
+            (Some(t), sel) => match meta::normalize_selection(t, sel.as_deref()) {
+                Ok(v) => v,
+                Err(_) => return AddOutcome::Invalid,
+            },
+            (None, Some(mut v)) => {
+                v.sort_unstable();
+                v.dedup();
+                if v.is_empty() {
+                    return AddOutcome::Invalid;
+                }
+                Some(v)
+            }
+            (None, None) => None,
+        };
+        let sel_bytes = tinfo.as_ref().map(|t| meta::selected_bytes(t, selection.as_deref()));
+        let sel_count = tinfo.as_ref().map(|t| meta::selected_count(t, selection.as_deref()) as u32);
         let name = if !input.name.trim().is_empty() {
             input.name.clone()
         } else {
@@ -1135,9 +1504,6 @@ impl Queue {
             let trackers = tinfo.as_ref().map(|t| t.trackers.clone()).unwrap_or_default();
             meta::build_magnet(&id, Some(&name), &trackers)
         };
-        if let Some(b) = &input.torrent_bytes {
-            persist::save_torrent_meta(&i.dirs, &id, b);
-        }
         let private_in = input.private == Some(true) || tinfo.as_ref().is_some_and(|t| t.private);
         let dir_s = dir.to_string_lossy().into_owned();
         let mut release = None;
@@ -1147,6 +1513,9 @@ impl Queue {
             let existing = s.items.get(&id).cloned();
             if existing.as_ref().is_some_and(|e| e.status != DownloadStatus::Failed) {
                 return AddOutcome::Duplicate;
+            }
+            if let Some(b) = &input.torrent_bytes {
+                persist::save_torrent_meta(&i.dirs, &id, b);
             }
             let seed_handle = if had_seed {
                 let h = s.take_handle(&id);
@@ -1160,10 +1529,16 @@ impl Queue {
                 || s.hist(&id).is_some_and(|h| h.private == Some(true));
             let mut item = match existing {
                 Some(mut e) => {
-                    if e.dir != dir_s {
+                    if e.dir != dir_s || s.selection(&id) != selection.as_deref() {
                         e.progress = 0.0;
                         e.downloaded_bytes = 0;
                         e.eta = None;
+                    }
+                    if let Some(b) = sel_bytes.filter(|b| *b > 0) {
+                        e.total_bytes = b;
+                    }
+                    if sel_count.is_some() {
+                        e.files = sel_count;
                     }
                     e.dir = dir_s;
                     e.error = None;
@@ -1181,12 +1556,12 @@ impl Queue {
                     dir: dir_s,
                     status: DownloadStatus::Downloading,
                     progress: 0.0,
-                    total_bytes: input.size_bytes.or(tinfo.as_ref().map(|t| t.total_bytes)).unwrap_or(0),
+                    total_bytes: sel_bytes.filter(|b| *b > 0).or(input.size_bytes).unwrap_or(0),
                     downloaded_bytes: 0,
                     speed: 0,
                     peers: 0,
                     eta: None,
-                    files: tinfo.as_ref().map(|t| t.files.len() as u32),
+                    files: sel_count,
                     error: None,
                     added_at: crate::util::format::now_unix_ms(),
                     seed_time_ms: input.seed_time_ms,
@@ -1200,8 +1575,12 @@ impl Queue {
             let start = s.has_slot(i.opts.max_downloads);
             item.status = if start { DownloadStatus::Downloading } else { DownloadStatus::Queued };
             s.items.insert(id.clone(), item);
+            s.set_selection(&id, selection.clone());
+            if !preview_peers.is_empty() {
+                s.seen_peers.insert(id.clone(), preview_peers);
+            }
             if let Some(t) = &tinfo {
-                s.files.insert(id.clone(), t.files.clone());
+                s.files.insert(id.clone(), meta::selected_paths(t, selection.as_deref()));
             }
             if start {
                 i.spawn_attach(&mut s, &id);

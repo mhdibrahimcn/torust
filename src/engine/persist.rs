@@ -44,6 +44,12 @@ impl StateDirs {
         }
     }
 
+    /// id -> selected librqbit file ids, for torrents not downloading every
+    /// file. Lives beside queue.json; a missing entry means all files.
+    pub fn selections_file(&self) -> PathBuf {
+        self.queue_file.with_file_name("selections.json")
+    }
+
     pub fn torrent_meta(&self, id: &str) -> PathBuf {
         self.torrents_dir.join(format!("{id}.torrent"))
     }
@@ -102,6 +108,18 @@ pub fn save_history(file: &Path, items: &[HistoryItem]) -> anyhow::Result<()> {
 
 pub fn save_seeds(file: &Path, records: &[SeedRecord]) -> anyhow::Result<()> {
     config::write_json_atomic(file, &records)
+}
+
+pub fn load_selections(file: &Path) -> std::collections::HashMap<String, Vec<usize>> {
+    config::read_json(file).unwrap_or_default()
+}
+
+pub fn save_selections(file: &Path, sel: &std::collections::BTreeMap<&String, &Vec<usize>>) -> anyhow::Result<()> {
+    if sel.is_empty() {
+        let _ = std::fs::remove_file(file);
+        return Ok(());
+    }
+    config::write_json_atomic(file, sel)
 }
 
 pub fn save_torrent_meta(dirs: &StateDirs, id: &str, bytes: &[u8]) {

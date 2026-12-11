@@ -119,6 +119,25 @@ pub fn normalize_dir(input: &str) -> PathBuf {
     if p.is_absolute() { p } else { home().join(p) }
 }
 
+/// Make sure downloads can land in `input` ("~/x", relative = under home):
+/// create it, then write and delete a probe file. Returns the absolute folder,
+/// or a message naming the folder and the OS error. Blocking.
+pub fn check_dir(input: &str) -> Result<PathBuf, String> {
+    if input.trim().is_empty() {
+        return Err("Pick a folder".into());
+    }
+    let dir = normalize_dir(input);
+    let shown = dir.display();
+    if dir.exists() && !dir.is_dir() {
+        return Err(format!("{shown} is a file, not a folder"));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Can't create {shown}: {e}"))?;
+    let probe = dir.join(format!(".torust-probe-{}", std::process::id()));
+    std::fs::write(&probe, b"").map_err(|e| format!("Can't write to {shown}: {e}"))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(dir)
+}
+
 pub fn load_config() -> Config {
     load_config_from(&config_file())
 }
@@ -206,4 +225,23 @@ pub fn parse_trackers(input: &str) -> Vec<String> {
         if ok && !out.iter().any(|x| x == t) { out.push(t.to_string()); }
     }
     out
+}
+
+#[cfg(test)]
+mod check_dir_tests {
+    use super::*;
+
+    #[test]
+    fn check_dir_creates_and_rejects_files() {
+        let root = std::env::temp_dir().join(format!("torust-checkdir-{}", std::process::id()));
+        let d = root.join("a/b");
+        assert_eq!(check_dir(&d.to_string_lossy()), Ok(d.clone()));
+        assert!(d.is_dir());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let f = root.join("file");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(check_dir(&f.to_string_lossy()).is_err());
+        assert!(check_dir("  ").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
