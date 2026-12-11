@@ -148,10 +148,10 @@ async function buildRequest({ url, filename, referrer, size, mime, storeId, inco
   return req;
 }
 
-async function record(entry) {
+async function record(...entries) {
   try {
     const { recent = [] } = await api.storage.local.get("recent");
-    recent.unshift({ ...entry, ts: Date.now() });
+    for (const entry of entries) recent.unshift({ ...entry, ts: Date.now() });
     await api.storage.local.set({ recent: recent.slice(0, 5) });
   } catch {}
 }
@@ -180,17 +180,82 @@ async function deliver(req) {
   return resp;
 }
 
-async function send(req, label) {
-  const resp = await deliver(req);
-  await record({
+function entryFor(req, resp, label) {
+  return {
     url: req.url,
     name: req.filename || T.nameFromUrl(req.url) || req.url,
     ok: !!resp.ok,
     error: resp.ok ? undefined : resp.error,
     label,
-  });
+  };
+}
+
+async function send(req, label) {
+  const resp = await deliver(req);
+  await record(entryFor(req, resp, label));
   flash(resp.ok ? "↓" : "!", resp.ok ? "#f74c00" : "#e0475b");
   return resp;
+}
+
+// Many requests per message: the browser starts one host process per
+// message. Chunks stay well under the host's 1 MB message cap.
+const BATCH_MAX = 100;
+const BATCH_BYTES = 768 * 1024;
+// Set once a host answers that it has no download_many (older torust).
+let batchUnsupported = false;
+
+function chunks(reqs) {
+  const out = [];
+  let cur = [];
+  let bytes = 0;
+  for (const r of reqs) {
+    const n = JSON.stringify(r).length;
+    if (cur.length && (cur.length >= BATCH_MAX || bytes + n > BATCH_BYTES)) {
+      out.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(r);
+    bytes += n;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+// One reply per request, in order; same meaning as deliver().
+async function deliverMany(reqs) {
+  const oneByOne = async () => {
+    const out = [];
+    for (const r of reqs) out.push(await deliver(r));
+    return out;
+  };
+  if (batchUnsupported || reqs.length === 1) return oneByOne();
+  const resp = await T.sendNative({ v: 1, type: "download_many", items: reqs }, 8000 + 50 * reqs.length);
+  if (resp.ok && Array.isArray(resp.results) && resp.results.length === reqs.length) {
+    return resp.results.map((r) => (r && typeof r === "object" ? r : { ok: false, error: "bad reply from torust" }));
+  }
+  if (!resp.ok && /unknown message type/.test(String(resp.error || ""))) {
+    batchUnsupported = true;
+    return oneByOne();
+  }
+  if (!resp.timeout) return reqs.map(() => resp);
+  // Timed out: take back what no app has claimed, as deliver() does.
+  const out = [];
+  for (const r of reqs) {
+    const w = await T.sendNative({ v: 1, type: "withdraw", id: r.id });
+    out.push(w && w.ok && w.withdrawn === false ? { ok: true, id: r.id, late: true } : resp);
+  }
+  return out;
+}
+
+async function sendMany(reqs, label) {
+  let allOk = true;
+  for (const chunk of chunks(reqs)) {
+    const replies = await deliverMany(chunk);
+    await record(...chunk.map((r, i) => entryFor(r, replies[i], T.isMagnet(r.url) ? "magnet" : label)));
+    if (replies.some((r) => !r.ok)) allOk = false;
+  }
+  if (reqs.length) flash(allOk ? "↓" : "!", allOk ? "#f74c00" : "#e0475b");
 }
 
 // ---------------------------------------------------------------- download capture
@@ -319,16 +384,20 @@ function tabStore(tab) {
   return tab.incognito ? "1" : "0";
 }
 
+// The request for a link or magnet; undefined when torust can't fetch it.
+async function requestFor(url, ctx) {
+  if (T.isMagnet(url)) return { v: 1, type: "download", id: T.requestId(), url, source: SOURCE };
+  if (!T.isFetchable(url)) return undefined;
+  return buildRequest({ url, referrer: ctx.pageUrl, storeId: ctx.storeId, incognito: ctx.incognito });
+}
+
 async function sendUrl(url, ctx) {
-  if (T.isMagnet(url)) {
-    return send({ v: 1, type: "download", id: T.requestId(), url, source: SOURCE }, "magnet");
-  }
-  if (!T.isFetchable(url)) {
+  const req = await requestFor(url, ctx);
+  if (!req) {
     flash("!", "#e0475b");
     return { ok: false, error: "torust can only fetch http(s) and magnet links" };
   }
-  const req = await buildRequest({ url, referrer: ctx.pageUrl, storeId: ctx.storeId, incognito: ctx.incognito });
-  return send(req, ctx.label);
+  return send(req, T.isMagnet(url) ? "magnet" : ctx.label);
 }
 
 api.contextMenus.onClicked.addListener((info, tab) => {
@@ -356,12 +425,14 @@ api.contextMenus.onClicked.addListener((info, tab) => {
       } catch {}
       if (!Array.isArray(links)) links = [];
       const seen = new Set();
+      const reqs = [];
       for (const u of links.slice(0, 500)) {
         if (typeof u !== "string" || seen.has(u)) continue;
         seen.add(u);
-        if (!T.isFetchable(u) && !T.isMagnet(u)) continue;
-        await sendUrl(u, { ...ctx, label: "selection" });
+        const req = await requestFor(u, ctx);
+        if (req) reqs.push(req);
       }
+      await sendMany(reqs, "selection");
     }
   })().catch(() => {});
 });

@@ -160,8 +160,9 @@ fn absolute(arg: String) -> String {
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Browsers start the extension's native host through the launcher that
-    // Install (Integration panel) writes: `torust-gui native-host ...`.
-    if args.first().is_some_and(|a| a == "native-host" || a.starts_with("chrome-extension://")) {
+    // Install (Integration panel) writes (`torust-gui native-host ...`), or on
+    // Windows this exe directly with the browser's own arguments.
+    if torust::http::native::is_host_args(&args) {
         std::process::exit(torust::http::native::run_host());
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {

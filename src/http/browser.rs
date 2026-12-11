@@ -3,7 +3,9 @@
 //!
 //! Browsers start the host by path with their own arguments, so the
 //! manifest points at a small launcher next to the queue data that runs
-//! `<this torust> native-host "$@"`.
+//! `<this torust> native-host "$@"`. On Windows it points at this exe
+//! itself (a .bat costs a cmd.exe start per message); the exe knows the
+//! browsers' arguments (`native::is_host_args`).
 use super::{FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME};
 use std::path::{Path, PathBuf};
 
@@ -132,23 +134,34 @@ pub fn manifest_json(b: Browser, launcher: &Path, chrome_id: &str) -> serde_json
     m
 }
 
-/// `<data>/native-host/torust-native-host` (`.bat` on Windows).
+/// `<data>/native-host/torust-native-host` (on Windows the `.bat` older
+/// versions wrote; removed on install).
 pub fn launcher_path() -> PathBuf {
     let name = if cfg!(windows) { "torust-native-host.bat" } else { "torust-native-host" };
     crate::config::paths().data.join("native-host").join(name)
 }
 
 fn launcher_script(exe: &Path) -> String {
-    if cfg!(windows) {
-        format!("@echo off\r\n\"{}\" native-host %*\r\n", exe.display())
-    } else {
-        let q = exe.to_string_lossy().replace('\'', r"'\''");
-        format!("#!/bin/sh\nexec '{q}' native-host \"$@\"\n")
+    let q = exe.to_string_lossy().replace('\'', r"'\''");
+    format!("#!/bin/sh\nexec '{q}' native-host \"$@\"\n")
+}
+
+/// `\\?\C:\x` (what canonicalize gives on Windows) -> `C:\x`.
+fn plain_path(p: PathBuf) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
     }
 }
 
+/// What the manifests start: this exe on Windows, the launcher elsewhere.
 fn write_launcher() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe()?.canonicalize()?;
+    if cfg!(windows) {
+        // A .bat from an older install is no longer used.
+        let _ = std::fs::remove_file(launcher_path());
+        return Ok(plain_path(exe));
+    }
     let p = launcher_path();
     std::fs::create_dir_all(p.parent().expect("parent"))?;
     std::fs::write(&p, launcher_script(&exe))?;
@@ -249,7 +262,7 @@ pub fn host_state(b: Browser) -> HostState {
 
 /// One line per browser: installed and pointing at a working launcher?
 pub fn status() -> Vec<String> {
-    let launcher = launcher_path();
+    let launcher = if cfg!(windows) { std::env::current_exe().map(plain_path).unwrap_or_else(|_| launcher_path()) } else { launcher_path() };
     let id = chrome_extension_id();
     let mut out = vec![];
     for b in ALL {
