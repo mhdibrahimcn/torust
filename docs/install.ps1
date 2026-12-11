@@ -158,7 +158,8 @@
             return
         }
         New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-        Say ($(if ($have) { "updating torust $($have.DisplayVersion) to $version" } else { "downloading torust $version" }))
+        $doing = if (-not $have) { "downloading torust $version" } elseif ($have.DisplayVersion -eq $version) { "reinstalling torust $version" } else { "updating torust $($have.DisplayVersion) to $version" }
+        Say $doing
         $file = Get-Asset $setup
         Test-Sum $file $setup
         # The installer closes a running torust itself; reopen it afterwards.
