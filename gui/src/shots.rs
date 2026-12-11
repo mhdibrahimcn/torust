@@ -63,6 +63,8 @@ fn screenshots() {
     s.tab = InspTab::Speed;
     let p = render("downloads", &s, &dir);
     assert!(std::fs::metadata(&p).unwrap().len() > 10_000);
+    // every row (active, queued, paused, failed, done) and the finished list
+    render_at("tall-downloads", &s, &dir, (1200.0, 1300.0));
 
     s.view = View::Search;
     render("search", &s, &dir);
