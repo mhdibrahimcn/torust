@@ -199,8 +199,62 @@ pub enum SearchUpdate {
 pub enum Notice {
     /// `small`: a direct download under `prefs::SMALL_DOWNLOAD` (its system
     /// notification is opt-in).
-    Completed { name: String, small: bool },
-    Failed { name: String, error: String, small: bool },
+    Completed { name: String, small: bool, info: NoticeInfo },
+    Failed { name: String, error: String, small: bool, info: NoticeInfo },
+}
+
+/// What a finished / failed download's notification says past its name, and
+/// what its buttons open. Each part is left out when unknown.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NoticeInfo {
+    /// Bytes downloaded (a failed one: so far).
+    pub bytes: Option<u64>,
+    /// A failed one's full size.
+    pub total: Option<u64>,
+    /// Seconds from when it was added to when it finished or failed.
+    pub secs: Option<u64>,
+    /// The file, or a multi-file torrent's folder ("Open", "Show in folder").
+    pub path: Option<PathBuf>,
+}
+
+impl NoticeInfo {
+    /// Added at `added_ms` (unix ms), finished or failed at `end_ms`.
+    pub fn span_ms(added_ms: i64, end_ms: i64) -> Option<u64> {
+        (added_ms > 0 && end_ms >= added_ms).then(|| ((end_ms - added_ms) / 1000) as u64)
+    }
+}
+
+/// The system notification's body: the name, then "5.91 GB in 4m 12s ·
+/// 23 MB/s avg" (a failed one: its error, then "1.20 GB of 5.91 GB in …").
+pub fn notice_body(name: &str, error: Option<&str>, info: &NoticeInfo) -> String {
+    use torust::util::format::{format_bytes, format_bytes_per_sec, format_eta_short};
+    let mut out = name.to_string();
+    if let Some(e) = error {
+        out.push('\n');
+        out.push_str(e);
+    }
+    let Some(bytes) = info.bytes.filter(|b| *b > 0) else { return out };
+    let mut line = format_bytes(bytes);
+    if let Some(total) = info.total.filter(|t| error.is_some() && *t > bytes) {
+        line.push_str(&format!(" of {}", format_bytes(total)));
+    }
+    if let Some(secs) = info.secs.filter(|s| *s > 0) {
+        line.push_str(&format!(" in {}", format_eta_short(Some(secs))));
+        let rate = format_bytes_per_sec(bytes / secs);
+        if !rate.is_empty() {
+            line.push_str(&format!(" · {rate} avg"));
+        }
+    }
+    out.push('\n');
+    out.push_str(&line);
+    out
+}
+
+/// The notification's sound (when sounds are on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chime {
+    Done,
+    Problem,
 }
 
 /// Where a torrent shown in the picker comes from.
@@ -497,20 +551,42 @@ pub const AWAKE_IDLE: Duration = Duration::from_secs(180);
 /// A pending overlay is dropped after this even if never confirmed.
 pub const PENDING_MAX: Duration = Duration::from_secs(10);
 
+/// A failed torrent's notice numbers, at `now_ms`.
+pub fn failed_info(it: &QueueItem, now_ms: i64) -> NoticeInfo {
+    NoticeInfo {
+        bytes: Some(it.downloaded_bytes),
+        total: (it.total_bytes > 0).then_some(it.total_bytes),
+        secs: NoticeInfo::span_ms(it.added_at, now_ms),
+        path: None,
+    }
+}
+
 /// Completed / Failed notices recovered by diffing two snapshots (used when
 /// the event stream lagged and dropped events). `seen` ids were already
-/// announced.
-pub fn missed_notices(prev: &[QueueItem], next: &Snapshot, seen: &[String]) -> Vec<Notice> {
+/// announced; `path` finds a finished torrent on disk.
+pub fn missed_notices(prev: &[QueueItem], next: &Snapshot, seen: &[String], path: impl Fn(&str) -> Option<PathBuf>) -> Vec<Notice> {
     let mut out = Vec::new();
     for p in prev {
         if seen.iter().any(|x| *x == p.id) {
             continue;
         }
         match next.items.iter().find(|i| i.id == p.id) {
-            Some(n) if n.status == DownloadStatus::Failed && p.status != DownloadStatus::Failed => {
-                out.push(Notice::Failed { name: n.name.clone(), error: n.error.clone().unwrap_or_else(|| "Failed".into()), small: false })
+            Some(n) if n.status == DownloadStatus::Failed && p.status != DownloadStatus::Failed => out.push(Notice::Failed {
+                name: n.name.clone(),
+                error: n.error.clone().unwrap_or_else(|| "Failed".into()),
+                small: false,
+                info: failed_info(n, torust::util::format::now_unix_ms()),
+            }),
+            None => {
+                let Some(h) = next.history.iter().find(|h| h.id == p.id) else { continue };
+                let info = NoticeInfo {
+                    bytes: Some(h.size_bytes),
+                    secs: NoticeInfo::span_ms(p.added_at, h.completed_at),
+                    path: path(&p.id),
+                    ..Default::default()
+                };
+                out.push(Notice::Completed { name: p.name.clone(), small: false, info })
             }
-            None if next.history.iter().any(|h| h.id == p.id) => out.push(Notice::Completed { name: p.name.clone(), small: false }),
             _ => {}
         }
     }
@@ -923,8 +999,9 @@ pub enum Effect {
     /// Bring the window to the front (a link was opened from outside), and
     /// show it if it was hidden to the tray.
     Raise,
-    /// A system notification (the window is in the background).
-    Notify { title: String, body: String },
+    /// A system notification. `sound`: None = silent. `open`: the finished
+    /// download, for the Open and Show in folder buttons.
+    Notify { title: String, body: String, sound: Option<Chime>, open: Option<PathBuf> },
     /// Write or remove the login entry.
     Autostart { on: bool, minimized: bool },
 }
@@ -1503,13 +1580,18 @@ impl State {
         }
     }
 
-    /// A system notification for a finished / failed download, only while the
-    /// window is in the background (the in-app toast covers the rest).
-    fn notify(&self, title: &str, body: String, small: bool, out: &mut Vec<Effect>) {
+    /// A system notification for a finished / failed download: while the
+    /// window is in the background (the in-app toast covers the rest), or
+    /// always with "Even while torust is in front".
+    fn notify(&self, notice: &Notice, out: &mut Vec<Effect>) {
         let d = &self.prefs.desktop;
         let background = self.window_hidden || !self.window_focused;
-        if self.engine != EngineState::Demo && d.notify && (!small || d.notify_small) && background {
-            out.push(Effect::Notify { title: title.to_string(), body });
+        let (title, body, small, chime, open) = match notice {
+            Notice::Completed { name, small, info } => ("Download finished", notice_body(name, None, info), *small, Chime::Done, info.path.clone()),
+            Notice::Failed { name, error, small, info } => ("Download failed", notice_body(name, Some(error), info), *small, Chime::Problem, None),
+        };
+        if self.engine != EngineState::Demo && d.notify && (!small || d.notify_small) && (background || d.notify_in_front) {
+            out.push(Effect::Notify { title: title.to_string(), body, sound: d.notify_sound.then_some(chime), open });
         }
     }
 
@@ -2319,6 +2401,8 @@ impl State {
                 out.push(Effect::Notify {
                     title: format!("{} in {} s", f.action.doing(), f.left),
                     body: "All downloads finished. Open torust to cancel.".into(),
+                    sound: None,
+                    open: None,
                 });
             }
             out.push(Effect::Raise);
@@ -2383,13 +2467,12 @@ impl State {
                     self.apply_snapshot(Snapshot { net: self.net.clone(), ..*s });
                 }
             }
-            Message::Notice(Notice::Completed { name, small }) => {
-                self.notify("Download finished", name.clone(), small, &mut out);
-                out.push(self.toast(format!("Finished: {name}"), false));
-            }
-            Message::Notice(Notice::Failed { name, error, small }) => {
-                self.notify("Download failed", format!("{name}: {error}"), small, &mut out);
-                out.push(self.toast(format!("{name}: {error}"), true));
+            Message::Notice(n) => {
+                self.notify(&n, &mut out);
+                out.push(match n {
+                    Notice::Completed { name, .. } => self.toast(format!("Finished: {name}"), false),
+                    Notice::Failed { name, error, .. } => self.toast(format!("{name}: {error}"), true),
+                });
             }
 
             Message::Filter(f) => self.filter = f,
@@ -4055,12 +4138,13 @@ mod tests {
             bw: None,
             at: Instant::now(),
         };
-        let n = missed_notices(&prev, &next, &[]);
+        let path = |id: &str| Some(PathBuf::from(format!("/d/{id}")));
+        let n = missed_notices(&prev, &next, &[], path);
         assert_eq!(n.len(), 2);
-        assert!(matches!(&n[0], Notice::Completed { name, .. } if name == "a.iso"));
-        assert!(matches!(&n[1], Notice::Failed { error, .. } if error == "disk full"));
+        assert!(matches!(&n[0], Notice::Completed { name, info, .. } if name == "a.iso" && info.path == Some(PathBuf::from("/d/a"))));
+        assert!(matches!(&n[1], Notice::Failed { error, info, .. } if error == "disk full" && info.path.is_none()));
         // already announced from a received event
-        assert_eq!(missed_notices(&prev, &next, &["a".into(), "b".into()]).len(), 0);
+        assert_eq!(missed_notices(&prev, &next, &["a".into(), "b".into()], path).len(), 0);
     }
 
     fn hitem(id: &str, status: HttpStatus, speed: u64, added_at: i64) -> HttpItem {
@@ -4736,24 +4820,94 @@ mod tests {
     fn notifications_only_in_the_background_and_small_ones_opt_in() {
         let mut s = st();
         let notes = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Notify { .. })).count();
-        let done = |small| Message::Notice(Notice::Completed { name: "a.iso".into(), small });
+        let done = |small| Message::Notice(Notice::Completed { name: "a.iso".into(), small, info: NoticeInfo::default() });
         // in front: the toast is enough
         assert_eq!(notes(&s.update(done(false))), 0);
         s.update(Message::WindowFocus(false));
         let fx = s.update(done(false));
-        assert!(fx.contains(&Effect::Notify { title: "Download finished".into(), body: "a.iso".into() }), "{fx:?}");
+        let want = Effect::Notify { title: "Download finished".into(), body: "a.iso".into(), sound: Some(Chime::Done), open: None };
+        assert!(fx.contains(&want), "{fx:?}");
         // a direct download under 10 MB: only when asked for
         assert_eq!(notes(&s.update(done(true))), 0);
         s.prefs.desktop.notify_small = true;
         assert_eq!(notes(&s.update(done(true))), 1);
-        let fx = s.update(Message::Notice(Notice::Failed { name: "b".into(), error: "disk full".into(), small: false }));
-        assert!(fx.contains(&Effect::Notify { title: "Download failed".into(), body: "b: disk full".into() }));
+        let fx = s.update(Message::Notice(Notice::Failed { name: "b".into(), error: "disk full".into(), small: false, info: NoticeInfo::default() }));
+        let want = Effect::Notify { title: "Download failed".into(), body: "b\ndisk full".into(), sound: Some(Chime::Problem), open: None };
+        assert!(fx.contains(&want), "{fx:?}");
         // hidden to the tray counts as background even if focus says otherwise
         s.update(Message::WindowFocus(true));
         s.window_hidden = true;
         assert_eq!(notes(&s.update(done(false))), 1);
         s.prefs.desktop.notify = false;
         assert_eq!(notes(&s.update(done(false))), 0);
+    }
+
+    #[test]
+    fn finished_notifications_say_how_long_and_open_the_download() {
+        let mut s = st();
+        s.update(Message::WindowFocus(false));
+        let info = NoticeInfo {
+            bytes: Some(6_345_000_000),
+            secs: Some(252),
+            path: Some(PathBuf::from("/d/Show")),
+            ..Default::default()
+        };
+        let fx = s.update(Message::Notice(Notice::Completed { name: "Show".into(), small: false, info: info.clone() }));
+        let want = Effect::Notify {
+            title: "Download finished".into(),
+            body: "Show\n5.91 GB in 4m 12s · 24 MB/s avg".into(),
+            sound: Some(Chime::Done),
+            open: Some(PathBuf::from("/d/Show")),
+        };
+        assert!(fx.contains(&want), "{fx:?}");
+        // the in-app toast is unchanged
+        assert!(s.toasts.iter().any(|t| t.text == "Finished: Show"));
+
+        // a failure: its error, how far it got, no buttons
+        let failed = NoticeInfo { bytes: Some(1_288_490_189), total: Some(6_345_000_000), secs: Some(600), path: None };
+        let fx = s.update(Message::Notice(Notice::Failed { name: "Show".into(), error: "disk full".into(), small: false, info: failed }));
+        let want = Effect::Notify {
+            title: "Download failed".into(),
+            body: "Show\ndisk full\n1.20 GB of 5.91 GB in 10m · 2.0 MB/s avg".into(),
+            sound: Some(Chime::Problem),
+            open: None,
+        };
+        assert!(fx.contains(&want), "{fx:?}");
+
+        // "With sound" off: silent
+        s.prefs.desktop.notify_sound = false;
+        let fx = s.update(Message::Notice(Notice::Completed { name: "Show".into(), small: false, info: info.clone() }));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notify { sound: None, open: Some(_), .. })), "{fx:?}");
+
+        // in front: only with "Even while torust is in front"
+        s.update(Message::WindowFocus(true));
+        let notes = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::Notify { .. })).count();
+        let done = || Message::Notice(Notice::Completed { name: "Show".into(), small: false, info: info.clone() });
+        assert_eq!(notes(&s.update(done())), 0);
+        s.prefs.desktop.notify_in_front = true;
+        assert_eq!(notes(&s.update(done())), 1);
+        // the master switch still wins
+        s.prefs.desktop.notify = false;
+        assert_eq!(notes(&s.update(done())), 0);
+    }
+
+    #[test]
+    fn notice_bodies_leave_out_what_is_not_known() {
+        let info = |bytes, total, secs| NoticeInfo { bytes, total, secs, path: None };
+        assert_eq!(notice_body("a", None, &info(None, None, None)), "a");
+        assert_eq!(notice_body("a", None, &info(Some(0), None, Some(9))), "a");
+        assert_eq!(notice_body("a", None, &info(Some(5 << 20), None, None)), "a\n5.00 MB");
+        // under a second: no time or speed
+        assert_eq!(notice_body("a", None, &info(Some(5 << 20), None, Some(0))), "a\n5.00 MB");
+        assert_eq!(notice_body("a", None, &info(Some(5 << 20), None, Some(2))), "a\n5.00 MB in 2s · 2.5 MB/s avg");
+        assert_eq!(notice_body("a", None, &info(Some(3 << 30), None, Some(3 * 3600 + 60))), "a\n3.00 GB in 3hr 1m · 290 KB/s avg");
+        // a finished one never says "of"
+        assert_eq!(notice_body("a", None, &info(Some(1 << 20), Some(2 << 20), None)), "a\n1.00 MB");
+        assert_eq!(notice_body("a", Some("disk full"), &info(Some(1 << 20), Some(2 << 20), Some(1))), "a\ndisk full\n1.00 MB of 2.00 MB in 1s · 1.0 MB/s avg");
+        assert_eq!(notice_body("a", Some("disk full"), &info(Some(0), Some(2 << 20), Some(1))), "a\ndisk full");
+        assert_eq!(NoticeInfo::span_ms(1_000, 253_500), Some(252));
+        assert_eq!(NoticeInfo::span_ms(0, 253_500), None);
+        assert_eq!(NoticeInfo::span_ms(9_000, 1_000), None);
     }
 
     #[test]

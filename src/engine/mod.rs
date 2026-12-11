@@ -1850,6 +1850,26 @@ impl Queue {
         Some(meta::file_progress(&info, sel.as_deref(), have.as_deref(), complete, meta::FILE_LIST_CAP))
     }
 
+    /// Where a queue item, seed or history entry is on disk: a multi-file
+    /// torrent's folder, a single-file torrent's file. None = unknown id, or
+    /// no metadata yet.
+    pub fn content_path(&self, id: &str) -> Option<PathBuf> {
+        let i = &self.inner;
+        let (dir, handle) = {
+            let s = i.st.lock();
+            let dir = s
+                .items
+                .get(id)
+                .map(|x| x.dir.clone())
+                .or_else(|| s.seed(id).map(|x| x.dir.clone()))
+                .or_else(|| s.hist(id).map(|x| x.dir.clone()))?;
+            (dir, s.handles.get(id).cloned())
+        };
+        let h = handle.or_else(|| i.session().and_then(|s| hash_of(id).and_then(|k| s.get(k))));
+        let info = i.file_info(id, h.as_deref())?;
+        Some(meta::content_path(Path::new(&dir), &info))
+    }
+
     /// Add with every file selected. Same as `add_selected(input, dir, None)`.
     pub async fn add(&self, input: AddInput, dir: PathBuf) -> AddOutcome {
         self.add_selected(input, dir, None).await

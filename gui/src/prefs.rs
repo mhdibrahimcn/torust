@@ -69,6 +69,10 @@ pub struct Desktop {
     pub notify: bool,
     /// Also for direct downloads under `SMALL_DOWNLOAD` bytes.
     pub notify_small: bool,
+    /// Notify while the window is in front too.
+    pub notify_in_front: bool,
+    /// With the system's notification sound.
+    pub notify_sound: bool,
     /// No idle sleep while something downloads (the display may sleep).
     pub keep_awake: bool,
     /// Glints, shimmers, rolling numbers and the other motion in the
@@ -85,6 +89,8 @@ impl Default for Desktop {
             close_to_tray: crate::shell::CLOSE_TO_TRAY_DEFAULT,
             notify: true,
             notify_small: false,
+            notify_in_front: false,
+            notify_sound: true,
             keep_awake: true,
             motion: true,
         }
@@ -525,19 +531,25 @@ mod tests {
     fn desktop_settings_default_and_round_trip() {
         let d = Desktop::default();
         assert!(!d.open_at_login && d.start_minimized && d.tray && d.notify && !d.notify_small && d.keep_awake);
+        assert!(!d.notify_in_front && d.notify_sound);
         assert_eq!(d.close_to_tray, !cfg!(target_os = "macos"));
         // an old gui.json has no `desktop`; a partial one keeps the other defaults
         let g: GuiFile = serde_json::from_str(r#"{"maxDownloads":2}"#).unwrap();
         assert_eq!(g.desktop, d);
         let g: GuiFile = serde_json::from_str(r#"{"desktop":{"openAtLogin":true,"keepAwake":false}}"#).unwrap();
-        assert!(g.desktop.open_at_login && !g.desktop.keep_awake && g.desktop.tray);
+        assert!(g.desktop.open_at_login && !g.desktop.keep_awake && g.desktop.tray && g.desktop.notify_sound);
         let base = Prefs::default();
         let mut f = Form::from_prefs(&base);
         f.desktop.notify_small = true;
+        f.desktop.notify_in_front = true;
+        f.desktop.notify_sound = false;
         let p = f.to_prefs(&base).unwrap();
-        assert!(p.desktop.notify_small);
+        assert!(p.desktop.notify_small && p.desktop.notify_in_front && !p.desktop.notify_sound);
         let json = serde_json::to_value(GuiFile { desktop: p.desktop, ..Default::default() }).unwrap();
         assert_eq!(json["desktop"]["notifySmall"], true);
+        assert_eq!((json["desktop"]["notifyInFront"].clone(), json["desktop"]["notifySound"].clone()), (true.into(), false.into()));
+        let back: GuiFile = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.desktop, p.desktop);
         assert_eq!(json["desktop"]["closeToTray"], !cfg!(target_os = "macos"));
     }
 

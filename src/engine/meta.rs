@@ -184,6 +184,19 @@ pub fn output_folder(dir: &Path, name: Option<&str>, multi_file: bool, id: &str)
     if multi_file { dir.join(folder_name(name, id)) } else { dir.to_path_buf() }
 }
 
+/// What "Open" opens for a torrent in `dir`: a multi-file torrent's folder,
+/// a single-file torrent's file (its folder when the name is not a plain
+/// file name).
+pub fn content_path(dir: &Path, info: &TorrentInfo) -> PathBuf {
+    if info.multi_file {
+        return output_folder(dir, info.name.as_deref(), true, &info.info_hash);
+    }
+    match info.files.first() {
+        Some(f) if is_safe_component(f) => dir.join(f),
+        _ => dir.to_path_buf(),
+    }
+}
+
 pub fn normalize_hash(s: &str) -> Option<String> {
     let s = s.trim();
     if s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -276,6 +289,21 @@ mod tests {
         assert_eq!(output_folder(Path::new("/d"), Some("Show"), true, "id"), PathBuf::from("/d/Show"));
         assert_eq!(output_folder(Path::new("/d"), Some("../x"), true, "id"), PathBuf::from("/d/id"));
         assert_eq!(output_folder(Path::new("/d"), Some("f.mkv"), false, "id"), PathBuf::from("/d"));
+        let info = |multi_file, name: &str, files: &[&str]| TorrentInfo {
+            info_hash: "id".into(),
+            name: Some(name.into()),
+            private: false,
+            total_bytes: 0,
+            multi_file,
+            files: files.iter().map(|f| f.to_string()).collect(),
+            entries: vec![],
+            trackers: vec![],
+        };
+        let d = Path::new("/d");
+        assert_eq!(content_path(d, &info(true, "Show", &["Show/a.mkv", "Show/b.mkv"])), PathBuf::from("/d/Show"));
+        assert_eq!(content_path(d, &info(true, "../x", &["id/a.mkv"])), PathBuf::from("/d/id"));
+        assert_eq!(content_path(d, &info(false, "f.mkv", &["f.mkv"])), PathBuf::from("/d/f.mkv"));
+        assert_eq!(content_path(d, &info(false, "..", &[".."])), PathBuf::from("/d"));
     }
 
     #[test]

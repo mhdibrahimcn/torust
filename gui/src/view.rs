@@ -1996,18 +1996,34 @@ fn system_settings(s: &State) -> El<'_> {
         .push(opt(
             d.notify,
             "Notify when a download finishes or fails".into(),
-            Some("Only while torust is in the background. Click one to open torust.".into()),
+            Some(
+                if d.notify_in_front {
+                    "Finished ones have Open and Show in folder buttons."
+                } else {
+                    "While torust is in the background. Finished ones have Open and Show in folder buttons."
+                }
+                .into(),
+            ),
             Some(flip(|x| x.notify = !x.notify)),
             false,
         ));
     if d.notify {
-        c = c.push(opt(
-            d.notify_small,
-            "Also for direct downloads under 10 MB".into(),
-            None,
-            Some(flip(|x| x.notify_small = !x.notify_small)),
-            true,
-        ));
+        c = c
+            .push(opt(
+                d.notify_small,
+                "Also for direct downloads under 10 MB".into(),
+                None,
+                Some(flip(|x| x.notify_small = !x.notify_small)),
+                true,
+            ))
+            .push(opt(
+                d.notify_in_front,
+                "Even while torust is in front".into(),
+                None,
+                Some(flip(|x| x.notify_in_front = !x.notify_in_front)),
+                true,
+            ))
+            .push(opt(d.notify_sound, "With sound".into(), None, Some(flip(|x| x.notify_sound = !x.notify_sound)), true));
     }
     c.push(opt(
         d.keep_awake,

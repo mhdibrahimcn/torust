@@ -1,7 +1,12 @@
 //! System notifications (notify-rust: NSUserNotificationCenter on macOS,
 //! WinRT toasts on Windows, the freedesktop D-Bus service on Linux). Each
-//! one is sent from its own short-lived thread, which waits for a click and
-//! then brings the app to the front.
+//! one is sent from its own short-lived thread, which waits for a click:
+//! a click on the notification brings the app to the front; a finished
+//! download's "Open" and "Show in folder" buttons open the file or select
+//! it in the file manager (macOS shows them under one "Open" button with a
+//! menu, and only on alerts or on hover).
+use crate::state::Chime;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Threads still waiting for a click. Past this, notifications are sent
@@ -9,17 +14,47 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MAX_WAITING: usize = 4;
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
-pub fn send(title: String, body: String) {
-    let _ = std::thread::Builder::new().name("torust-notify".into()).stack_size(256 * 1024).spawn(move || show(&title, &body));
+/// Button ids.
+const OPEN: &str = "open";
+const REVEAL: &str = "reveal";
+
+/// `sound`: None = silent. `open`: a finished download (adds the buttons).
+pub fn send(title: String, body: String, sound: Option<Chime>, open: Option<PathBuf>) {
+    let _ = std::thread::Builder::new().name("torust-notify".into()).stack_size(256 * 1024).spawn(move || show(&title, &body, sound, open));
 }
 
-fn show(title: &str, body: &str) {
+fn show(title: &str, body: &str, sound: Option<Chime>, open: Option<PathBuf>) {
     let mut n = notify_rust::Notification::new();
     n.summary(title).body(body).appname("torust");
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // The freedesktop "default" action is a click on the notification.
         n.icon("torust").action("default", "Open torust");
+        // freedesktop sound theme names; servers that play a sound of their
+        // own are asked not to when sounds are off
+        match sound {
+            Some(Chime::Done) => n.sound_name("complete"),
+            Some(Chime::Problem) => n.sound_name("dialog-warning"),
+            None => n.hint(notify_rust::Hint::SuppressSound(true)),
+        };
+    }
+    // the system's default notification sound; none = a silent one
+    #[cfg(target_os = "macos")]
+    if sound.is_some() {
+        n.sound_name("NSUserNotificationDefaultSoundName");
+    }
+    #[cfg(windows)]
+    if sound.is_some() {
+        n.sound_name("Default");
+    }
+    if open.is_some() {
+        n.action(OPEN, "Open").action(REVEAL, "Show in folder");
+        // two actions are one button with a menu: it reads "Open"
+        #[cfg(target_os = "macos")]
+        {
+            use notify_rust::NsNotificationExt;
+            n.actions_label("Open");
+        }
     }
     #[cfg(windows)]
     if installed_on_windows() {
@@ -35,9 +70,13 @@ fn show(title: &str, body: &str) {
     match n.show() {
         Ok(handle) if wait => {
             let _ = handle.wait_for_response(|r: &notify_rust::NotificationResponse| {
-                if matches!(r, notify_rust::NotificationResponse::Default | notify_rust::NotificationResponse::Action(_)) {
+                use notify_rust::NotificationResponse as R;
+                match (r, open) {
+                    (R::Action(a), Some(p)) if a == OPEN => crate::engine::open_path(p),
+                    (R::Action(a), Some(p)) if a == REVEAL => crate::engine::reveal_path(p),
                     // An empty hand-off = "come to the front".
-                    crate::links::post(vec![]);
+                    (R::Default | R::Action(_), _) => crate::links::post(vec![]),
+                    _ => {}
                 }
             });
         }

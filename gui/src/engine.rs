@@ -190,13 +190,13 @@ pub fn http_events(h: &HttpHandle) -> impl Stream<Item = Message> + use<> {
                 HttpEvent::Completed { id, .. } => {
                     let it = m.item(id)?;
                     let small = it.total.unwrap_or(it.downloaded) < crate::prefs::SMALL_DOWNLOAD;
-                    Some(Notice::Completed { name: http_name(&it), small })
+                    Some(Notice::Completed { name: http_name(&it), small, info: http_info(&it, true) })
                 }
                 HttpEvent::Failed { id, error } if error != "cancelled" => {
                     let it = m.item(id)?;
                     // an unknown size counts as large
                     let small = it.total.is_some_and(|t| t < crate::prefs::SMALL_DOWNLOAD);
-                    Some(Notice::Failed { name: http_name(&it), error: error.clone(), small })
+                    Some(Notice::Failed { name: http_name(&it), error: error.clone(), small, info: http_info(&it, false) })
                 }
                 _ => None,
             }
@@ -222,6 +222,33 @@ pub fn http_events(h: &HttpHandle) -> impl Stream<Item = Message> + use<> {
             }
         }
     })
+}
+
+/// A direct download's notice numbers (its times are unix seconds).
+fn http_info(it: &torust::http::HttpItem, done: bool) -> NoticeInfo {
+    let end = if done { it.completed_at.unwrap_or_else(torust::util::format::now_unix_secs) } else { torust::util::format::now_unix_secs() };
+    NoticeInfo {
+        bytes: Some(it.downloaded),
+        total: it.total,
+        secs: NoticeInfo::span_ms(it.added_at.saturating_mul(1000), end.saturating_mul(1000)),
+        path: if done { it.path.clone().or_else(|| it.name.as_ref().map(|n| it.dir.join(n))) } else { None },
+    }
+}
+
+/// A torrent's notice numbers: `prev` is the last snapshot's queue (the
+/// finished item has already left the live one).
+fn torrent_info(q: &Queue, id: &str, prev: &[QueueItem], done: bool) -> NoticeInfo {
+    if !done {
+        return q.items().iter().find(|i| i.id == id).map(|it| failed_info(it, torust::util::format::now_unix_ms())).unwrap_or_default();
+    }
+    let h = q.history().into_iter().find(|h| h.id == id);
+    let added = prev.iter().find(|p| p.id == id).map(|p| p.added_at);
+    NoticeInfo {
+        bytes: h.as_ref().map(|h| h.size_bytes),
+        secs: added.zip(h.as_ref().map(|h| h.completed_at)).and_then(|(a, c)| NoticeInfo::span_ms(a, c)),
+        path: q.content_path(id),
+        ..Default::default()
+    }
 }
 
 pub fn http_subscription(h: &HttpHandle) -> iced::Subscription<Message> {
@@ -438,14 +465,16 @@ pub fn queue_events(h: &QueueHandle) -> impl Stream<Item = Message> + use<> {
         let _ = out.send(Message::Snapshot(Box::new(first))).await;
         // ids already announced in this burst (so a lag diff does not repeat them)
         let mut seen: Vec<String> = Vec::new();
-        let notice = |ev: QueueEvent, seen: &mut Vec<String>| match ev {
+        let notice = |ev: QueueEvent, seen: &mut Vec<String>, prev: &[QueueItem]| match ev {
             QueueEvent::Completed { id, name } => {
+                let info = torrent_info(&q, &id, prev, true);
                 seen.push(id);
-                Some(Message::Notice(Notice::Completed { name, small: false }))
+                Some(Message::Notice(Notice::Completed { name, small: false, info }))
             }
             QueueEvent::Failed { id, name, error } => {
+                let info = torrent_info(&q, &id, prev, false);
                 seen.push(id);
-                Some(Message::Notice(Notice::Failed { name, error, small: false }))
+                Some(Message::Notice(Notice::Failed { name, error, small: false, info }))
             }
             QueueEvent::Changed => None,
         };
@@ -453,7 +482,7 @@ pub fn queue_events(h: &QueueHandle) -> impl Stream<Item = Message> + use<> {
             let mut lagged = false;
             match rx.recv().await {
                 Ok(ev) => {
-                    if let Some(m) = notice(ev, &mut seen) {
+                    if let Some(m) = notice(ev, &mut seen, &prev) {
                         let _ = out.send(m).await;
                     }
                 }
@@ -464,7 +493,7 @@ pub fn queue_events(h: &QueueHandle) -> impl Stream<Item = Message> + use<> {
             loop {
                 match rx.try_recv() {
                     Ok(ev) => {
-                        if let Some(m) = notice(ev, &mut seen) {
+                        if let Some(m) = notice(ev, &mut seen, &prev) {
                             let _ = out.send(m).await;
                         }
                     }
@@ -475,7 +504,7 @@ pub fn queue_events(h: &QueueHandle) -> impl Stream<Item = Message> + use<> {
             let snap = snapshot(&q);
             if lagged {
                 // Dropped events: recover Completed / Failed from the status change.
-                for n in missed_notices(&prev, &snap, &seen) {
+                for n in missed_notices(&prev, &snap, &seen, |id| q.content_path(id)) {
                     let _ = out.send(Message::Notice(n)).await;
                 }
             }
@@ -666,7 +695,7 @@ pub fn disk_free(_: &Path) -> Option<(u64, u64)> {
     None
 }
 
-fn open_path(p: PathBuf) {
+pub(crate) fn open_path(p: PathBuf) {
     let mut target = p;
     while !target.exists() {
         match target.parent() {
@@ -675,6 +704,60 @@ fn open_path(p: PathBuf) {
         }
     }
     let _ = open::that_detached(target);
+}
+
+/// Select `p` in the file manager (Finder, Explorer; on Linux the
+/// FileManager1 D-Bus service, else its folder opens). A path that is gone
+/// opens its nearest folder that still exists.
+pub(crate) fn reveal_path(p: PathBuf) {
+    if !p.exists() {
+        return open_path(p);
+    }
+    #[cfg(target_os = "macos")]
+    let shown = std::process::Command::new("/usr/bin/open").arg("-R").arg(&p).status().is_ok_and(|s| s.success());
+    #[cfg(windows)]
+    let shown = {
+        use std::os::windows::process::CommandExt;
+        // explorer wants `/select,"C:\path"` as one argument, quotes inside
+        let arg = format!("/select,\"{}\"", p.display());
+        // explorer exits 1 even when it worked
+        std::process::Command::new("explorer.exe").raw_arg(arg).spawn().is_ok()
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let shown = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--reply-timeout=3000",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("array:string:{}", file_uri(&p)))
+        .arg("string:")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !shown {
+        open_path(p.parent().map(Path::to_path_buf).unwrap_or(p));
+    }
+}
+
+/// `file://` URI of an absolute path, every byte but unreserved ones and
+/// `/` percent-encoded (so a comma can't split dbus-send's array either).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn file_uri(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for &b in p.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 struct Lane {
@@ -1021,9 +1104,9 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             Task::none()
         }
         Effect::Raise => show_window(),
-        Effect::Notify { title, body } => {
+        Effect::Notify { title, body, sound, open } => {
             if !demo {
-                crate::shell::notify::send(title, body);
+                crate::shell::notify::send(title, body, sound, open);
             }
             Task::none()
         }
@@ -1100,6 +1183,12 @@ pub fn subscription(h: &QueueHandle) -> iced::Subscription<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn file_uris_escape_what_dbus_send_would_split() {
+        assert_eq!(file_uri(Path::new("/d/Big Buck, Bunny/ä.mkv")), "file:///d/Big%20Buck%2C%20Bunny/%C3%A4.mkv");
+    }
 
     #[test]
     fn executor_runs_on_the_early_runtime() {

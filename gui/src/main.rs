@@ -262,7 +262,7 @@ impl App {
                 // The window is gone by now: say it in a notification.
                 if let Ok(Err(e)) = tokio::task::spawn_blocking(move || engine::system_action(a)).await {
                     eprintln!("torust: {} failed: {e}", a.label());
-                    crate::shell::notify::send(format!("Could not {}", a.label().to_lowercase()), e);
+                    crate::shell::notify::send(format!("Could not {}", a.label().to_lowercase()), e, None, None);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
