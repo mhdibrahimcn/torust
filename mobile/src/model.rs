@@ -174,11 +174,59 @@ impl From<&core::HistoryItem> for HistoryItem {
     }
 }
 
+/// One direct HTTP/HTTPS download (`TorustEngine::add_http`). Ids are 12 hex
+/// characters, so they never collide with a torrent's 40-char info hash.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct HttpDownload {
+    pub id: String,
+    /// The file name (final once the server named it), else from the link.
+    pub name: String,
+    pub url: String,
+    /// The link's host without "www.".
+    pub host: String,
+    /// Where the link came from: "link" (typed / pasted), "shared" (share
+    /// sheet), or what the app passed to add_http.
+    pub source: String,
+    pub status: DownloadStatus,
+    pub downloaded_bytes: u64,
+    /// None until the server reported a size (or never, for chunked bodies).
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+    pub eta_seconds: Option<u64>,
+    /// Connections open right now (0 unless downloading).
+    pub connections: u32,
+    /// The server takes byte ranges: pausing keeps the progress.
+    pub resumable: bool,
+    /// Folder the file is saved in.
+    pub dir: String,
+    /// The finished file, or where it will be once the name is known.
+    pub saved_path: Option<String>,
+    pub error: Option<String>,
+    /// unix ms
+    pub added_at: i64,
+    /// unix ms
+    pub completed_at: Option<i64>,
+}
+
+/// `TorustEngine::probe_http`: what a link would download, for the add
+/// preview. `error` is set (and the rest empty) when the server could not be
+/// asked; the link may still be added.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct LinkProbe {
+    pub name: String,
+    pub size: Option<u64>,
+    pub resumable: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
 pub struct Snapshot {
     pub downloads: Vec<DownloadItem>,
     pub seeds: Vec<SeedItem>,
     pub history: Vec<HistoryItem>,
+    /// Direct downloads, in add order. Finished ones stay here (Completed)
+    /// until removed.
+    pub http: Vec<HttpDownload>,
 }
 
 impl Snapshot {
@@ -187,6 +235,7 @@ impl Snapshot {
             downloads: items.iter().map(Into::into).collect(),
             seeds: seeds.iter().map(Into::into).collect(),
             history: history.iter().map(Into::into).collect(),
+            http: vec![],
         }
     }
 }
@@ -283,6 +332,12 @@ pub struct Settings {
     pub wifi_only: bool,
     /// Extra trackers added to every magnet (udp/http/https/ws/wss).
     pub trackers: Vec<String>,
+    /// Connections per direct download, 1-32 (config.json `httpConnections`,
+    /// shared with the desktop app). Applies to downloads started afterwards.
+    pub http_connections: u32,
+    /// Cap for all direct downloads together, bytes per second; 0 = no limit
+    /// (config.json `httpSpeedLimit`).
+    pub http_speed_limit: u64,
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]

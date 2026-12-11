@@ -142,6 +142,7 @@ fun DownloadsScreen(
                             }
                             if (s.queuedCount > 0) append(" · ${s.queuedCount} queued")
                             if (s.pausedCount > 0) append(" · ${s.pausedCount} paused")
+                            if (s.doneCount > 0) append(" · ${s.doneCount} done")
                         }
                     },
                     Modifier.padding(top = 0.dp),
@@ -152,7 +153,7 @@ fun DownloadsScreen(
                 return@Column
             }
             val segs = DownloadFilter.entries
-                .filter { it != DownloadFilter.FAILED || s.count(DownloadFilter.FAILED) > 0 }
+                .filter { it.always || s.count(it) > 0 }
                 .map { SegItem(it, it.label, s.count(it)) }
             Segments(segs, s.filter, vm::setFilter, Modifier.padding(horizontal = 16.dp))
             Spacer(Modifier.height(10.dp))
@@ -182,6 +183,7 @@ fun DownloadsScreen(
                             onToggle = { vm.togglePause(d.id) },
                             onRemove = { removeWithUndo(d.id) },
                             modifier = Modifier.animateItem(),
+                            canToggle = d.status != dev.mhdibrahimcn.torust.DownloadStatus.COMPLETED,
                         ) {
                             DownloadCard(
                                 d = d,

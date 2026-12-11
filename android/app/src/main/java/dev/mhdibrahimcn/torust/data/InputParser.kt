@@ -29,7 +29,8 @@ object InputParser {
             val uri = runCatching { URI(s.replace(" ", "%20")) }.getOrNull()
                 ?: return ParsedInput(InputKind.INVALID)
             val host = uri.host ?: return ParsedInput(InputKind.INVALID)
-            val file = uri.path.orEmpty().substringAfterLast('/').let { decode(it) }
+            // Path segments are percent-encoded only: '+' is a literal plus there (not a space).
+            val file = uri.rawPath.orEmpty().substringAfterLast('/').let { decode(it.replace("+", "%2B")) }
             val isTorrent = file.endsWith(".torrent", ignoreCase = true)
             return ParsedInput(
                 kind = if (isTorrent) InputKind.TORRENT_URL else InputKind.HTTP_URL,
@@ -58,11 +59,35 @@ object InputParser {
 
     private fun decode(s: String): String = runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
 
-    /** Finds a magnet or URL inside shared text ("Check this out: magnet:?xt=..."). */
+    /**
+     * Finds a magnet or URL inside shared text ("Check this out: magnet:?xt=...", Chrome's
+     * "Page title\nhttps://..."). Sentence punctuation around a link is dropped.
+     */
     fun extractLink(text: String): String? {
-        val tokens = text.split(Regex("\\s+"))
+        val tokens = text.split(Regex("\\s+")).map { trimLinkEnd(it.trimStart('(', '<', '"', '\'', '[')) }
         return tokens.firstOrNull { it.startsWith("magnet:?", true) }
             ?: tokens.firstOrNull { it.startsWith("http://", true) || it.startsWith("https://", true) }
             ?: text.trim().takeIf { parse(it).kind == InputKind.INFO_HASH }
     }
+
+    private val TRAILING = charArrayOf('.', ',', ';', ':', '!', '?', '>', '"', '\'')
+
+    /** Drops sentence punctuation after a link; a ')' or ']' only when the link has no '(' / '[' for it. */
+    private fun trimLinkEnd(token: String): String {
+        var s = token
+        while (s.isNotEmpty()) {
+            val c = s.last()
+            val unmatched = when (c) {
+                ')' -> s.count { it == '(' } < s.count { it == ')' }
+                ']' -> s.count { it == '[' } < s.count { it == ']' }
+                else -> c in TRAILING
+            }
+            if (!unmatched) return s
+            s = s.dropLast(1)
+        }
+        return s
+    }
+
+    /** The link without its #fragment, for duplicate checks. */
+    fun sameLink(a: String, b: String): Boolean = a.trim().substringBefore('#') == b.trim().substringBefore('#')
 }

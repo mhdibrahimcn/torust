@@ -59,7 +59,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** magnet: links, .torrent files (content://) and text shared from a browser open the Add sheet. */
+    /**
+     * magnet: links, .torrent files (content://) and text shared from a browser open the Add sheet.
+     * There is deliberately no VIEW filter for http(s): the browser keeps its links; a link reaches
+     * us only when the user shares it (ACTION_SEND text/plain).
+     */
     private fun handleIntent(intent: Intent?) {
         intent ?: return
         // Reopened from Recents: Android re-delivers the task's original VIEW/SEND intent. Ignore it.
@@ -86,7 +90,8 @@ class MainActivity : ComponentActivity() {
             }
             Intent.ACTION_SEND -> {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
-                requests.value = AddRequest(text = InputParser.extractLink(text) ?: text.trim())
+                // An http(s) link shared from Chrome & co. opens the Add sheet as a direct download.
+                requests.value = AddRequest(text = InputParser.extractLink(text) ?: text.trim(), origin = LinkOrigin.SHARED)
             }
         }
     }

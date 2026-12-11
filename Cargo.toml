@@ -21,6 +21,8 @@ required-features = ["tui"]
 # Terminal UI, CLI and daemon. `--no-default-features` builds the lean core
 # (engine, sources, config) used by the mobile bindings.
 default = ["tui"]
+# The HTTP download tests' file server (`http::testserver`), for other crates' tests.
+testserver = []
 tui = ["dep:ratatui", "dep:crossterm", "dep:clap", "dep:tracing-subscriber", "dep:axum", "dep:tower-http", "dep:notify", "dep:humantime", "dep:arboard", "dep:open", "dep:unicode-width"]
 
 [dependencies]

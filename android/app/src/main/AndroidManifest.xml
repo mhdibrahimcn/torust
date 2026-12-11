@@ -65,13 +65,25 @@
                 <data android:pathPattern=".*\\..*\\..*\\.torrent" />
             </intent-filter>
 
-            <!-- Links shared from a browser -->
+            <!-- Links shared from a browser (magnets, .torrent links, and http(s) links for direct
+                 downloads). No VIEW filter for http(s): the browser keeps handling links. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <!-- content:// uris for "Open" on finished downloads (app-specific storage only). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <service
             android:name=".service.TransferService"

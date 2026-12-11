@@ -360,7 +360,7 @@ fun StatTile(caption: String, value: String, icon: ImageVector?, color: Color, m
             } else if (icon != null) {
                 Icon(icon, null, tint = color, modifier = Modifier.size(20.dp)); Spacer(Modifier.width(6.dp))
             }
-            Text(value, style = TType.tileValue, color = color, maxLines = 1)
+            Text(value, style = TType.tileValue, color = color, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             if (suffix != null) Text(" $suffix", style = TType.bodySmall.merge(TType.num), color = TColors.text2)
         }
     }

@@ -18,7 +18,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-enum class DownloadFilter(val label: String) { ALL("All"), ACTIVE("Active"), QUEUED("Queued"), PAUSED("Paused"), FAILED("Failed") }
+/** [always] false: the segment shows only while something matches (Failed, Done). */
+enum class DownloadFilter(val label: String, val always: Boolean = true) {
+    ALL("All"), ACTIVE("Active"), QUEUED("Queued"), PAUSED("Paused"), DONE("Done", false), FAILED("Failed", false)
+}
 
 data class DownloadsUiState(
     val items: List<DownloadItem> = emptyList(),
@@ -32,6 +35,8 @@ data class DownloadsUiState(
     val activeCount get() = all.count { it.status == DownloadStatus.DOWNLOADING }
     val queuedCount get() = count(DownloadFilter.QUEUED)
     val pausedCount get() = count(DownloadFilter.PAUSED)
+    /** Finished direct downloads (torrents move to Seeding instead). */
+    val doneCount get() = count(DownloadFilter.DONE)
     val totalRate get() = all.filter { it.status == DownloadStatus.DOWNLOADING }.sumOf { it.speedBps }
     /** Nav badge: active + queued. */
     val badge get() = all.count { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }
@@ -42,6 +47,7 @@ data class DownloadsUiState(
             DownloadFilter.ACTIVE -> d.status == DownloadStatus.DOWNLOADING
             DownloadFilter.QUEUED -> d.status == DownloadStatus.QUEUED
             DownloadFilter.PAUSED -> d.status == DownloadStatus.PAUSED
+            DownloadFilter.DONE -> d.status == DownloadStatus.COMPLETED
             DownloadFilter.FAILED -> d.status == DownloadStatus.FAILED
         }
 
@@ -110,7 +116,8 @@ class DownloadsViewModel(
 
     fun commitRemove(id: String, deleteFiles: Boolean = false) {
         viewModelScope.launch {
-            repo.remove(id, deleteFiles)
+            val item = repo.downloads.value.firstOrNull { it.id == id }
+            repo.remove(id, item?.removeDeletes(deleteFiles) ?: deleteFiles)
             hidden.update { it - id }
         }
     }

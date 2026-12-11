@@ -61,6 +61,9 @@ class SettingsViewModel(
     fun setMaxDownloads(n: Int) = engine { it.copy(maxDownloads = n.coerceIn(0, 20)) }
     fun setSeedMinutes(m: Int) = engine { it.copy(seedMinutes = m) }
     fun setDownloadDir(dir: String) = engine { it.copy(downloadDir = dir) }
+    fun setHttpConnections(n: Int) = engine { it.copy(httpConnections = n.coerceIn(1, Settings.MAX_HTTP_CONNECTIONS)) }
+    /** Bytes per second for all direct downloads together; 0 = no limit. */
+    fun setHttpSpeedLimit(bps: Long) = engine { it.copy(httpSpeedLimit = bps.coerceAtLeast(0)) }
 
     fun setPauseOnLowBattery(on: Boolean) = ui { it.copy(pauseOnLowBattery = on) }
     fun setBatteryThreshold(t: Int) = ui { it.copy(batteryThreshold = t) }

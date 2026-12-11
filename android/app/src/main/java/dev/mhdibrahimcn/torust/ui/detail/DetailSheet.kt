@@ -93,6 +93,9 @@ data class DetailActions(
     val copyMagnet: () -> Unit = {},
     val shareMagnet: () -> Unit = {},
     val export: () -> Unit = {},
+    /** Direct downloads: copy the link / open the finished file. */
+    val copyLink: () -> Unit = {},
+    val open: () -> Unit = {},
 )
 
 enum class DetailTab(val label: String) { FILES("Files"), PEERS("Peers"), TRACKERS("Trackers"), SPEED("Speed") }
@@ -112,6 +115,10 @@ fun DetailSheetContent(
     val seed = (item as? DetailItem.Seed)?.s
     val isLink = download?.isLink == true
     val finished = seed != null
+    if (download != null && download.http != null) {
+        HttpDetailContent(download, samples, actions, modifier)
+        return
+    }
 
     Column(
         modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
@@ -238,7 +245,7 @@ fun DetailSheetContent(
 }
 
 @Composable
-private fun StatusFor(item: DetailItem) {
+internal fun StatusFor(item: DetailItem) {
     when (item) {
         is DetailItem.Download -> when (item.d.status) {
             DownloadStatus.DOWNLOADING -> if (item.d.metadataPending) StatusChip("Checking", ChipKind.NEUTRAL) else StatusChip("Downloading", ChipKind.ORANGE, Lucide.ArrowDown)
@@ -264,7 +271,7 @@ private fun FilesTab(item: DetailItem, d: DownloadItem?, s: SeedItem?) {
 }
 
 @Composable
-private fun InfoList(rows: List<Pair<String, String>>, note: String? = null, valueColor: Color = TColors.text2) {
+internal fun InfoList(rows: List<Pair<String, String>>, note: String? = null, valueColor: Color = TColors.text2) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(TColors.surface2)) {
         rows.forEachIndexed { i, (k, v) ->
             if (i > 0) HorizontalDivider(color = TColors.divider)
@@ -279,7 +286,7 @@ private fun InfoList(rows: List<Pair<String, String>>, note: String? = null, val
 }
 
 @Composable
-private fun SpeedCard(samples: List<RateSampler.Sample>, showDown: Boolean) {
+internal fun SpeedCard(samples: List<RateSampler.Sample>, showDown: Boolean, showUp: Boolean = true) {
     var range by remember { mutableStateOf(600) }
     val window = samples.takeLast(range)
     val peak = window.maxOfOrNull { if (showDown) it.down else it.up } ?: 0
@@ -290,12 +297,14 @@ private fun SpeedCard(samples: List<RateSampler.Sample>, showDown: Boolean) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Legend(TColors.orange, "Down")
-            Spacer(Modifier.width(12.dp))
-            Legend(TColors.tan, "Up")
+            if (showUp) {
+                Spacer(Modifier.width(12.dp))
+                Legend(TColors.tan, "Up")
+            }
             Spacer(Modifier.weight(1f))
             Segments(listOf(SegItem(60, "1m", null), SegItem(600, "10m", null), SegItem(3600, "1h", null)), range, { range = it })
         }
-        Graph(window, showDown, Modifier.fillMaxWidth().height(120.dp))
+        Graph(window, showDown, showUp, Modifier.fillMaxWidth().height(120.dp))
         Row {
             Text(if (range >= 3600) "1 h ago" else if (range >= 600) "10 min ago" else "1 min ago", style = TType.labelSmall, color = TColors.text3)
             Spacer(Modifier.weight(1f))
@@ -329,7 +338,7 @@ private fun Legend(color: Color, label: String) {
 
 /** Orange 2.5 down line with a 35%->0 gradient area, tan 2 up line, 3 faint grid lines, end dot. */
 @Composable
-private fun Graph(samples: List<RateSampler.Sample>, showDown: Boolean, modifier: Modifier) {
+private fun Graph(samples: List<RateSampler.Sample>, showDown: Boolean, showUp: Boolean, modifier: Modifier) {
     Canvas(modifier) {
         val grid = Color.White.copy(alpha = 0.05f)
         for (i in 1..3) {
@@ -337,7 +346,7 @@ private fun Graph(samples: List<RateSampler.Sample>, showDown: Boolean, modifier
             drawLine(grid, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
         }
         if (samples.size < 2) return@Canvas
-        val max = samples.maxOf { maxOf(it.down, it.up) }.coerceAtLeast(1).toFloat() * 1.15f
+        val max = samples.maxOf { if (showUp) maxOf(it.down, it.up) else it.down }.coerceAtLeast(1).toFloat() * 1.15f
         val dx = size.width / (samples.size - 1)
         fun line(values: List<Long>): Path = Path().apply {
             values.forEachIndexed { i, v ->
@@ -355,6 +364,6 @@ private fun Graph(samples: List<RateSampler.Sample>, showDown: Boolean, modifier
             val last = downs.last()
             drawCircle(TColors.orangeText, 3.5.dp.toPx(), Offset(size.width, size.height - last / max * size.height))
         }
-        drawPath(line(samples.map { it.up }), TColors.tan, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        if (showUp) drawPath(line(samples.map { it.up }), TColors.tan, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Where finished downloads live (Exporter.defaultDownloadDir and the app's files dir). -->
+<paths>
+    <external-files-path name="downloads" path="." />
+    <files-path name="files" path="." />
+</paths>

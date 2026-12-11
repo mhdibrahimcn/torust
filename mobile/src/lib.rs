@@ -7,6 +7,12 @@
 //!
 //! Android specifics: state lives under the app's `data_dir`, LSD/UPnP are
 //! off (multicast needs a MulticastLock), no interface binding (needs root).
+//!
+//! Direct HTTP/HTTPS downloads run in the core's `HttpManager` on the same
+//! runtime, saved to `<data_dir>/data/http-queue.json` (see `http`). They
+//! show up in `Snapshot::http`; segment bonding over several interfaces is
+//! off on Android.
+mod http;
 mod model;
 mod resolve;
 mod settings;
@@ -23,6 +29,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use torust::engine::{AddOutcome, EngineTuning, Queue, QueueOptions, StartConfig, StateDirs};
+use torust::http::{DownloadRequest, HttpEvent, HttpManager, HttpStatus};
 use torust::types::QueueEvent;
 
 uniffi::setup_scaffolding!("torust");
@@ -45,6 +52,10 @@ pub trait SnapshotListener: Send + Sync {
     fn on_snapshot(&self, snapshot: Snapshot);
     fn on_completed(&self, id: String, name: String);
     fn on_failed(&self, id: String, name: String, error: String);
+    /// A direct download finished; `path` is the saved file.
+    fn on_http_completed(&self, id: String, name: String, path: String);
+    /// A direct download failed (not called for a user cancel).
+    fn on_http_failed(&self, id: String, name: String, error: String);
 }
 
 #[derive(Clone)]
@@ -60,6 +71,9 @@ struct Shared {
     dirs: StateDirs,
     tuning: EngineTuning,
     slot: watch::Sender<Slot>,
+    /// Direct downloads; lives as long as the engine (not restarted with the
+    /// torrent queue).
+    http: Arc<HttpManager>,
     settings: Mutex<Settings>,
     /// Last snapshot built, served while the queue (re)starts.
     last: Mutex<Snapshot>,
@@ -109,28 +123,85 @@ impl Shared {
         }
     }
 
+    /// Torrents from the queue (the last known state while it restarts),
+    /// direct downloads always live.
     fn snapshot(&self) -> Snapshot {
         let q = match &*self.slot.borrow() {
-            Slot::Ready(q) => q.clone(),
-            _ => return self.last.lock().clone(),
+            Slot::Ready(q) => Some(q.clone()),
+            _ => None,
         };
-        let snap = Snapshot::build(&q.items(), &q.seeds(), &q.history());
-        *self.last.lock() = snap.clone();
+        let mut snap = match q {
+            Some(q) => {
+                let snap = Snapshot::build(&q.items(), &q.seeds(), &q.history());
+                *self.last.lock() = snap.clone();
+                snap
+            }
+            None => self.last.lock().clone(),
+        };
+        snap.http = self.http.items().iter().map(http::item).collect();
         snap
+    }
+
+    fn http_event(&self, listener: &dyn SnapshotListener, ev: HttpEvent) {
+        let name = |id: &str| self.http.item(id).map(|it| http::display_name(&it)).unwrap_or_default();
+        match ev {
+            HttpEvent::Completed { id, path } => {
+                let n = name(&id);
+                listener.on_http_completed(id, n, path.to_string_lossy().into_owned());
+            }
+            // A cancel is the user's own doing, not a failure to report.
+            HttpEvent::Failed { id, error } if error != "cancelled" => {
+                let n = name(&id);
+                listener.on_http_failed(id, n, error);
+            }
+            _ => {}
+        }
     }
 
     /// Push snapshots (throttled) + completion/failure events until `cancel`.
     async fn pump(self: Arc<Self>, listener: Arc<dyn SnapshotListener>, cancel: CancellationToken) {
         let mut slots = self.slot.subscribe();
         let mut throttle = throttle::Throttle::new(SNAPSHOT_INTERVAL);
+        let mut http_events = self.http.subscribe();
+        let mut http_open = true;
         loop {
+            // While the torrent queue starts (launch, a settings restart),
+            // direct downloads keep running: keep pushing those.
+            while matches!(&*slots.borrow_and_update(), Slot::Starting) {
+                let due = throttle.deadline();
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    r = slots.changed() => {
+                        if r.is_err() { return; }
+                    }
+                    _ = async { tokio::time::sleep_until(due.unwrap().into()).await }, if due.is_some() => {
+                        throttle.mark(Instant::now());
+                        listener.on_snapshot(self.snapshot());
+                    }
+                    ev = http_events.recv(), if http_open => {
+                        match ev {
+                            Ok(ev) => self.http_event(listener.as_ref(), ev),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => http_open = false,
+                        }
+                        if throttle.changed(Instant::now()) {
+                            listener.on_snapshot(self.snapshot());
+                        }
+                    }
+                }
+            }
             let q = tokio::select! {
                 _ = cancel.cancelled() => return,
                 q = self.queue() => q,
             };
-            let Ok(q) = q else { return };
+            // A torrent queue that failed to start still leaves the direct
+            // downloads running: keep pushing those.
+            let mut events = match q {
+                Ok(q) => Some(q.subscribe()),
+                Err(TorustError::Startup { .. }) => None,
+                Err(_) => return,
+            };
             slots.mark_unchanged();
-            let mut events = q.subscribe();
             throttle.mark(Instant::now());
             listener.on_snapshot(self.snapshot());
             loop {
@@ -146,12 +217,22 @@ impl Shared {
                         throttle.mark(Instant::now());
                         listener.on_snapshot(self.snapshot());
                     }
-                    ev = events.recv() => {
+                    ev = async { events.as_mut().unwrap().recv().await }, if events.is_some() => {
                         match ev {
                             Ok(QueueEvent::Completed { id, name }) => listener.on_completed(id, name),
                             Ok(QueueEvent::Failed { id, name, error }) => listener.on_failed(id, name, error),
                             Ok(QueueEvent::Changed) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                             Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                        if throttle.changed(Instant::now()) {
+                            listener.on_snapshot(self.snapshot());
+                        }
+                    }
+                    ev = http_events.recv(), if http_open => {
+                        match ev {
+                            Ok(ev) => self.http_event(listener.as_ref(), ev),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => http_open = false,
                         }
                         if throttle.changed(Instant::now()) {
                             listener.on_snapshot(self.snapshot());
@@ -221,12 +302,20 @@ impl TorustEngine {
             .build()
             .map_err(|e| TorustError::Io { msg: format!("tokio runtime: {e}") })?;
         let handle = rt.handle().clone();
+        // No segment bonding on Android: binding sockets to interfaces needs
+        // privileges the app doesn't have (and config.json can't turn it on).
+        torust::http::scope::set_bond(vec![]);
+        let http = {
+            let _rt = rt.enter();
+            HttpManager::start(http::config(&settings, &paths.data.join("http-queue.json")))
+        };
         let (slot, _) = watch::channel(Slot::Starting);
         let shared = Arc::new(Shared {
             config_file,
             dirs: StateDirs::under(&data),
             tuning,
             slot,
+            http,
             settings: Mutex::new(settings),
             last: Mutex::new(Snapshot::default()),
             search: Mutex::new(None),
@@ -418,6 +507,104 @@ impl TorustEngine {
         self.with_queue(move |q| async move { q.start_seeding(&id).await }).await
     }
 
+    // ---- direct HTTP/HTTPS downloads ----------------------------------------
+
+    /// Queue a direct download of an http(s) link into the settings' download
+    /// dir. `filename` overrides the name from the server / link;
+    /// `source` tags where the link came from ("link", "shared"; default
+    /// "link"). The same link while still queued / running / paused is a
+    /// `Duplicate`.
+    pub async fn add_http(
+        &self,
+        url: String,
+        filename: Option<String>,
+        referrer: Option<String>,
+        source: Option<String>,
+    ) -> Result<AddResult, TorustError> {
+        let sh = self.shared.clone();
+        self.on_rt(async move {
+            let u = match torust::http::validate_url(&url) {
+                Ok(u) => u,
+                Err(e) => return Ok(AddResult::Invalid { reason: format!("{e:#}") }),
+            };
+            let live = |s: HttpStatus| matches!(s, HttpStatus::Queued | HttpStatus::Running | HttpStatus::Paused);
+            let same = |it: &torust::http::HttpItem| torust::http::validate_url(it.url()).is_ok_and(|x| x == u);
+            if let Some(it) = sh.http.items().iter().find(|it| live(it.status) && same(it)) {
+                return Ok(AddResult::Duplicate { id: it.id.clone() });
+            }
+            let dir = PathBuf::from(sh.settings.lock().download_dir.clone());
+            if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                return Ok(AddResult::Invalid { reason: format!("cannot create {dir:?}: {e}") });
+            }
+            let mut req = DownloadRequest::new(url.trim());
+            req.filename = http::clean_filename(filename);
+            req.referrer = referrer.map(|r| r.trim().to_string()).filter(|r| torust::http::validate_url(r).is_ok());
+            req.source = Some(source.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| http::SOURCE_LINK.into()));
+            req.dir = Some(dir);
+            match sh.http.add(req) {
+                Ok(id) => {
+                    let name = sh.http.item(&id).map(|it| http::display_name(&it)).unwrap_or_default();
+                    Ok(AddResult::Added { id, name })
+                }
+                Err(e) => Ok(AddResult::Invalid { reason: format!("{e:#}") }),
+            }
+        })
+        .await
+    }
+
+    /// Ask the server about a link without queueing it: size, whether ranges
+    /// work (pausing keeps the progress), and the name it would be saved as.
+    /// One request for the first byte, at most ~`timeout_ms`.
+    pub async fn probe_http(&self, url: String, timeout_ms: u64) -> Result<LinkProbe, TorustError> {
+        self.on_rt(async move {
+            let req = DownloadRequest::new(url.trim());
+            let fail = |e: String| LinkProbe { name: String::new(), size: None, resumable: false, error: Some(e) };
+            if let Err(e) = req.validate() {
+                return Ok(fail(format!("{e:#}")));
+            }
+            let t = Duration::from_millis(timeout_ms.clamp(500, 30_000));
+            Ok(match tokio::time::timeout(t, torust::http::download::peek(&req)).await {
+                Ok(Ok(i)) => LinkProbe { name: i.name, size: i.size, resumable: i.resumable, error: None },
+                Ok(Err(e)) => fail(e.to_string()),
+                Err(_) => fail("the server didn't answer in time".into()),
+            })
+        })
+        .await
+    }
+
+    /// Pause a queued or running direct download (progress kept when the
+    /// server takes ranges). False when nothing changed.
+    pub async fn http_pause(&self, id: String) -> Result<bool, TorustError> {
+        let sh = self.shared.clone();
+        self.on_rt(async move { Ok(sh.http.pause(&id)) }).await
+    }
+
+    /// Queue a paused download again.
+    pub async fn http_resume(&self, id: String) -> Result<bool, TorustError> {
+        let sh = self.shared.clone();
+        self.on_rt(async move { Ok(sh.http.resume(&id)) }).await
+    }
+
+    /// Start a failed (or paused) download again, from its saved progress
+    /// when the file is unchanged.
+    pub async fn http_retry(&self, id: String) -> Result<bool, TorustError> {
+        let sh = self.shared.clone();
+        self.on_rt(async move { Ok(sh.http.retry(&id)) }).await
+    }
+
+    /// Stop and discard the partial data; the row stays as failed
+    /// ("cancelled") so it can be retried.
+    pub async fn http_cancel(&self, id: String) -> Result<bool, TorustError> {
+        let sh = self.shared.clone();
+        self.on_rt(async move { Ok(sh.http.cancel(&id)) }).await
+    }
+
+    /// Drop the row; `delete_files` also deletes the file or partial data.
+    pub async fn http_remove(&self, id: String, delete_files: bool) -> Result<bool, TorustError> {
+        let sh = self.shared.clone();
+        self.on_rt(async move { Ok(sh.http.remove(&id, delete_files)) }).await
+    }
+
     pub fn clear_history(&self) {
         if let Slot::Ready(q) = &*self.shared.slot.borrow() {
             q.clear_history();
@@ -464,6 +651,12 @@ impl TorustEngine {
                 if let Slot::Ready(q) = &*sh.slot.borrow() {
                     q.set_trackers(s2.trackers.clone());
                 }
+                sh.http.set_connections(s2.http_connections as usize);
+                sh.http.set_speed_limit(http::speed_limit(&s2));
+                sh.http.set_download_dir(PathBuf::from(&s2.download_dir));
+                if old.max_downloads != s2.max_downloads {
+                    sh.http.set_max_downloads(s2.max_downloads as usize);
+                }
                 Ok(old.max_downloads != s2.max_downloads || old.seed_minutes != s2.seed_minutes)
             })
             .await?;
@@ -483,6 +676,7 @@ impl TorustEngine {
             if let Slot::Ready(q) = slot {
                 q.shutdown().await;
             }
+            sh.http.shutdown().await;
             Ok(())
         })
         .await

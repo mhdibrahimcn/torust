@@ -5,6 +5,8 @@ import dev.mhdibrahimcn.torust.Category
 import dev.mhdibrahimcn.torust.DownloadItem
 import dev.mhdibrahimcn.torust.DownloadStatus
 import dev.mhdibrahimcn.torust.HistoryItem
+import dev.mhdibrahimcn.torust.HttpInfo
+import dev.mhdibrahimcn.torust.LinkOrigin
 import dev.mhdibrahimcn.torust.SearchEvent
 import dev.mhdibrahimcn.torust.SearchResult
 import dev.mhdibrahimcn.torust.SeedItem
@@ -105,10 +107,47 @@ class FakeTorustRepository(
                 p.infoHash!! to (p.name ?: known?.name ?: "Torrent ${p.infoHash.take(8)}")
             }
             InputKind.TORRENT_URL -> sha1(input).let { it to (p.name ?: it.take(8)) }
-            InputKind.HTTP_URL -> return AddResult.Invalid("Direct links are coming soon")
+            InputKind.HTTP_URL -> return addLink(input)
             else -> return AddResult.Invalid("That isn't a magnet, .torrent or link")
         }
         return enqueue(id, name)
+    }
+
+    /** Demo probe: "100MB.bin" is 100 MB, anything else 48 MB; ranges always work. */
+    override suspend fun probeLink(url: String): dev.mhdibrahimcn.torust.LinkProbe? {
+        val p = InputParser.parse(url)
+        if (p.kind != InputKind.HTTP_URL) return dev.mhdibrahimcn.torust.LinkProbe("", null, false, "not a link")
+        val name = p.name ?: p.host ?: "download"
+        val mb = Regex("(\\d+)\\s*MB", RegexOption.IGNORE_CASE).find(name)?.groupValues?.get(1)?.toLongOrNull() ?: 48
+        return dev.mhdibrahimcn.torust.LinkProbe(name, mb * MB, true)
+    }
+
+    override suspend fun addLink(url: String, fileName: String?, referrer: String?, origin: LinkOrigin): AddResult {
+        val p = InputParser.parse(url)
+        if (p.kind != InputKind.HTTP_URL && p.kind != InputKind.TORRENT_URL) return AddResult.Invalid("only http and https links can be downloaded")
+        val clean = url.trim().substringBefore('#')
+        _downloads.value.firstOrNull {
+            it.http?.url == clean && it.status != DownloadStatus.COMPLETED && it.status != DownloadStatus.FAILED
+        }?.let { return AddResult.Duplicate(it.id, it.name, it.progress) }
+        val id = DownloadItem.LINK_KEY + sha1(clean + now()).take(12)
+        val name = fileName?.takeIf { it.isNotBlank() } ?: p.name ?: p.host ?: "download"
+        val active = _downloads.value.count { it.status == DownloadStatus.DOWNLOADING }
+        val canStart = settings.maxDownloads == 0 || active < settings.maxDownloads
+        base[id] = 6 * MB + (id.hashCode().toLong() and 0x7) * MB
+        metadataTicks[id] = 2
+        pendingTotals[id] = 100 * MB + (id.hashCode().toLong() and 0xFFF) * 10_000
+        _downloads.update {
+            listOf(
+                DownloadItem(
+                    id = id, name = name, source = p.host,
+                    status = if (canStart) DownloadStatus.DOWNLOADING else DownloadStatus.QUEUED,
+                    progress = 0.0, totalBytes = 0, downloadedBytes = 0, speedBps = 0, uploadBps = 0, peers = 0,
+                    dir = settings.downloadDir,
+                    http = HttpInfo(clean, p.host.orEmpty(), origin, 0, resumable = false, sizeKnown = false, savedPath = "${settings.downloadDir}/$name"),
+                ),
+            ) + it
+        }
+        return AddResult.Added(id, name)
     }
 
     override suspend fun addTorrentBytes(bytes: ByteArray, name: String?): AddResult {
@@ -150,7 +189,7 @@ class FakeTorustRepository(
         _downloads.update { list ->
             list.map {
                 if (it.id == id && (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED)) {
-                    it.copy(status = DownloadStatus.PAUSED, speedBps = 0, uploadBps = 0, etaSeconds = null)
+                    it.copy(status = DownloadStatus.PAUSED, speedBps = 0, uploadBps = 0, etaSeconds = null, http = it.http?.copy(connections = 0))
                 } else it
             }
         }
@@ -208,6 +247,8 @@ class FakeTorustRepository(
         store.putString("seedMinutes", s.seedMinutes.toString())
         store.putString("wifiOnly", s.wifiOnly.toString())
         store.putString("trackers", s.trackers.joinToString("\n"))
+        store.putString("httpConnections", s.httpConnections.toString())
+        store.putString("httpSpeedLimit", s.httpSpeedLimit.toString())
     }
 
     private fun loadSettings() = Settings(
@@ -216,14 +257,22 @@ class FakeTorustRepository(
         seedMinutes = store.getString("seedMinutes")?.toIntOrNull() ?: 0,
         wifiOnly = store.getString("wifiOnly")?.toBooleanStrictOrNull() ?: true,
         trackers = store.getString("trackers")?.split("\n")?.filter { it.isNotBlank() } ?: DEFAULT_TRACKERS,
+        httpConnections = store.getString("httpConnections")?.toIntOrNull() ?: Settings.DEFAULT_HTTP_CONNECTIONS,
+        httpSpeedLimit = store.getString("httpSpeedLimit")?.toLongOrNull() ?: 0,
     )
 
     // ---- simulation -----------------------------------------------------------------
 
     /** Advances the simulation by [dt] seconds. Public for tests. */
+    /** Screenshot / test hook: replaces (or adds) the row with [item]'s id. */
+    fun put(item: DownloadItem) = _downloads.update { list ->
+        if (list.any { it.id == item.id }) list.map { if (it.id == item.id) item else it } else listOf(item) + list
+    }
+
     fun tick(dt: Double) {
         t++
         val finished = mutableListOf<DownloadItem>()
+        val finishedLinks = mutableListOf<String>()
         _downloads.update { list ->
             var active = list.count { it.status == DownloadStatus.DOWNLOADING }
             list.map { d ->
@@ -232,6 +281,13 @@ class FakeTorustRepository(
                         val left = metadataTicks[d.id]
                         if (left != null && left > 0) {
                             metadataTicks[d.id] = left - 1
+                            if (d.http != null) {
+                                // The probe: size and range support arrive, connections open.
+                                return@map if (left - 1 == 0) d.copy(
+                                    totalBytes = pendingTotals[d.id] ?: d.totalBytes,
+                                    http = d.http.copy(sizeKnown = true, resumable = true, connections = settings.httpConnections),
+                                ) else d.copy(http = d.http.copy(connections = 1))
+                            }
                             if (left - 1 == 0) {
                                 return@map d.copy(totalBytes = pendingTotals[d.id] ?: d.totalBytes, peers = 6)
                             }
@@ -246,11 +302,19 @@ class FakeTorustRepository(
                             downloadedBytes = done,
                             progress = progress,
                             speedBps = speed,
-                            uploadBps = speed / 12,
-                            peers = (d.peers + if (t % 4 == 0) 1 else 0).coerceIn(4, 60),
+                            uploadBps = if (d.http != null) 0 else speed / 12,
+                            peers = if (d.http != null) 0 else (d.peers + if (t % 4 == 0) 1 else 0).coerceIn(4, 60),
                             etaSeconds = if (speed > 0) (d.totalBytes - done) / speed else null,
+                            http = d.http?.copy(connections = settings.httpConnections),
                         )
-                        if (done >= d.totalBytes && d.totalBytes > 0) finished += nd
+                        if (done >= d.totalBytes && d.totalBytes > 0) {
+                            // Direct downloads stay in the list, done; torrents move on to seeding.
+                            if (d.http != null) {
+                                finishedLinks += d.name
+                                return@map nd.copy(status = DownloadStatus.COMPLETED, progress = 1.0, speedBps = 0, etaSeconds = null, http = nd.http?.copy(connections = 0))
+                            }
+                            finished += nd
+                        }
                         nd
                     }
                     DownloadStatus.QUEUED -> {
@@ -274,6 +338,7 @@ class FakeTorustRepository(
             }
             finished.forEach { writeDemoFile(it.name) }
         }
+        finishedLinks.forEach { writeDemoFile(it) }
         _seeds.update { seeds ->
             seeds.map { s ->
                 if (s.status != SeedStatus.SEEDING) s else {
@@ -297,10 +362,15 @@ class FakeTorustRepository(
         dl("ubuntu-26.04-desktop-amd64.iso", "tpb", DownloadStatus.DOWNLOADING, 0.64, 5.91 * GB, 18 * MB, 38, 121),
         dl("Big Buck Bunny (2008) 2160p", "yts", DownloadStatus.DOWNLOADING, 0.87, 4.23 * GB, 4 * MB, 21, 141),
         DownloadItem(
-            id = DownloadItem.LINK_KEY + "download.blender.org/blender-4.3.2-linux-x64.tar.xz",
+            id = DownloadItem.LINK_KEY + "blender43",
             name = "blender-4.3.2-linux-x64.tar.xz", source = "download.blender.org",
             status = DownloadStatus.DOWNLOADING, progress = 0.52, totalBytes = 312 * MB,
             downloadedBytes = 164 * MB, speedBps = (6.2 * MB).toLong(), uploadBps = 0, peers = 0, etaSeconds = 24,
+            dir = defaultDir,
+            http = HttpInfo(
+                "https://download.blender.org/release/Blender4.3/blender-4.3.2-linux-x64.tar.xz", "download.blender.org",
+                LinkOrigin.LINK, connections = 16, resumable = true, sizeKnown = true, savedPath = "$defaultDir/blender-4.3.2-linux-x64.tar.xz",
+            ),
         ),
         dl("debian-13.2.0-amd64-DVD-1.iso", "tpb", DownloadStatus.QUEUED, 0.0, 3.98 * GB, 0, 0, null),
         dl("Night of the Living Dead (1968)", "yts", DownloadStatus.PAUSED, 0.31, 1.67 * GB, 0, 0, null),

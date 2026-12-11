@@ -12,6 +12,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
+ * Why Open won't hand [fileName] to another app, or null when it may. An .apk opened from here
+ * goes to the package installer, which refuses apps without REQUEST_INSTALL_PACKAGES (not
+ * declared: Play reviews it) and offers no "allow from this source" toggle: Export + Files works.
+ */
+fun openRefusal(fileName: String): String? = when (fileName.substringAfterLast('.', "").lowercase()) {
+    "apk", "apks", "xapk", "apkm" -> "Android installs apps only from Files: Export it, then open it in Files"
+    else -> null
+}
+
+/**
  * Downloads land in the app's external files dir (no storage permission). Finished items can be
  * copied into the public Downloads collection through MediaStore (API 29+) without
  * MANAGE_EXTERNAL_STORAGE; API 26-28 use the legacy public dir (WRITE_EXTERNAL_STORAGE, maxSdk 28).
@@ -27,6 +37,28 @@ object Exporter {
         val f = File(path).let { if (it.exists()) it else it.parentFile ?: it }
         StatFs(f.absolutePath).availableBytes
     }.getOrDefault(0L)
+
+    /** FileProvider authority (see AndroidManifest.xml / res/xml/file_paths.xml). */
+    fun authority(context: Context) = "${context.packageName}.files"
+
+    /**
+     * Opens a finished file in whatever app handles its type, through a content:// uri.
+     * Returns an error message for the snackbar, or null when an app was started.
+     */
+    fun open(context: Context, file: File): String? {
+        if (!file.isFile) return "Nothing on disk for ${file.name}"
+        openRefusal(file.name)?.let { return it }
+        val uri = runCatching { androidx.core.content.FileProvider.getUriForFile(context, authority(context), file) }
+            .getOrElse { return "Can't share ${file.name} from here" }
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+        val view = android.content.Intent(android.content.Intent.ACTION_VIEW)
+            .setDataAndType(uri, mime)
+            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(android.content.Intent.createChooser(view, "Open ${file.name}").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            null
+        }.getOrElse { "No app opens ${file.name}" }
+    }
 
     /** Copies [name] (file or folder) from [dir] into Downloads/torust. Returns the number of files copied. */
     suspend fun exportToDownloads(context: Context, dir: String, name: String): Int = withContext(Dispatchers.IO) {

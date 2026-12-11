@@ -46,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mhdibrahimcn.torust.BuildConfig
+import dev.mhdibrahimcn.torust.Settings
 import dev.mhdibrahimcn.torust.ui.Fmt
 import dev.mhdibrahimcn.torust.ui.components.CircleIconButton
 import dev.mhdibrahimcn.torust.ui.components.RowTile
@@ -123,6 +124,18 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, modifier: Modifier
             SwitchRow(Lucide.Plus, "Skip the Add sheet", "Add straight to the queue with defaults", ui.skipAddSheet, vm::setSkipAddSheet)
             Divider()
             SwitchRow(Lucide.Clipboard, "Watch clipboard for magnets", "Offers to add a copied magnet", ui.watchClipboard, vm::setWatchClipboard)
+        }
+
+        SectionHeader("Direct downloads")
+        Group {
+            ListRow(Lucide.Link, "Connections", "Per download, 1–32. More is faster on most servers", Modifier.testTag("httpConnections")) {
+                Stepper(engine?.httpConnections ?: Settings.DEFAULT_HTTP_CONNECTIONS, vm::setHttpConnections, min = 1, max = Settings.MAX_HTTP_CONNECTIONS)
+            }
+            Divider()
+            ChoiceRow(
+                Lucide.Gauge, "Direct link speed", HTTP_LIMITS, engine?.httpSpeedLimit ?: 0L, vm::setHttpSpeedLimit,
+                supporting = "All links together. Torrents use Speed limits above",
+            )
         }
 
         SectionHeader("Seeding")
@@ -213,6 +226,11 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, modifier: Modifier
     }
 }
 
+private const val MIB = 1024L * 1024
+/** Speed-limit choices for direct downloads (all of them together). */
+// Three, so "10 MB/s" fits its segment on a 360 dp phone.
+private val HTTP_LIMITS = listOf(0L to "Off", 2 * MIB to "2 MB/s", 10 * MIB to "10 MB/s")
+
 @Composable
 private fun sliderColors() = SliderDefaults.colors(thumbColor = TColors.orange, activeTrackColor = TColors.orange, inactiveTrackColor = TColors.surface3)
 
@@ -278,12 +296,15 @@ private fun NavRow(icon: ImageVector, title: String, supporting: String, onClick
 }
 
 @Composable
-private fun <T> ChoiceRow(icon: ImageVector, title: String, options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit) {
+private fun <T> ChoiceRow(icon: ImageVector, title: String, options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit, supporting: String? = null) {
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             RowTile(icon, TColors.surface3, TColors.tan, size = 40.dp)
             Spacer(Modifier.width(14.dp))
-            Text(title, style = TType.bodyLarge, color = TColors.text1)
+            Column {
+                Text(title, style = TType.bodyLarge, color = TColors.text1)
+                if (supporting != null) Text(supporting, style = TType.bodySmall, color = TColors.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
         }
         Spacer(Modifier.height(10.dp))
         Segments(options.map { SegItem(it.first, it.second, null) }, value, onChange, Modifier.padding(start = 54.dp), fill = true)

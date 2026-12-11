@@ -1,6 +1,8 @@
 //! Settings <-> config.json. downloadDir + trackers are the shared torust
 //! keys (`config::save_config_to`); the mobile-only knobs live under a
 //! "mobile" object in the same file, which save_config keeps intact.
+//! httpConnections / httpSpeedLimit are top-level keys shared with the
+//! desktop app.
 use crate::model::{Settings, TorustError};
 use std::path::{Path, PathBuf};
 use torust::config;
@@ -30,6 +32,16 @@ pub fn load(file: &Path, fallback_dir: &Path) -> Settings {
         seed_minutes: num("seedMinutes", DEFAULT_SEED_MINUTES),
         wifi_only: m.and_then(|m| m.get("wifiOnly")).and_then(|v| v.as_bool()).unwrap_or(DEFAULT_WIFI_ONLY),
         trackers: cfg.trackers,
+        http_connections: obj
+            .get("httpConnections")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.clamp(1, crate::http::MAX_CONNECTIONS as u64) as u32)
+            .unwrap_or(crate::http::DEFAULT_CONNECTIONS),
+        http_speed_limit: match obj.get("httpSpeedLimit") {
+            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+            Some(serde_json::Value::String(s)) => torust::http::limiter::parse_rate(s).unwrap_or(0),
+            _ => 0,
+        },
     }
 }
 
@@ -41,6 +53,7 @@ pub fn normalize(mut s: Settings) -> Result<Settings, TorustError> {
     }
     s.download_dir = dir.to_string();
     s.trackers = config::parse_trackers(&s.trackers.join("\n"));
+    s.http_connections = s.http_connections.clamp(1, crate::http::MAX_CONNECTIONS);
     Ok(s)
 }
 
@@ -55,6 +68,13 @@ pub fn save(file: &Path, s: &Settings) -> Result<(), TorustError> {
         MOBILE_KEY.into(),
         serde_json::json!({ "maxDownloads": s.max_downloads, "seedMinutes": s.seed_minutes, "wifiOnly": s.wifi_only }),
     );
+    // Top-level keys, the same ones the desktop app reads.
+    obj.insert("httpConnections".into(), s.http_connections.into());
+    if s.http_speed_limit > 0 {
+        obj.insert("httpSpeedLimit".into(), s.http_speed_limit.into());
+    } else {
+        obj.remove("httpSpeedLimit");
+    }
     config::write_json_atomic(file, &serde_json::Value::Object(obj)).map_err(io)
 }
 
