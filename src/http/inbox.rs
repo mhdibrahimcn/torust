@@ -54,7 +54,9 @@ pub fn push_in(dir: &Path, req: &DownloadRequest) -> std::io::Result<PathBuf> {
         o.mode(0o600);
     }
     let mut f = o.open(&tmp)?;
-    let r = f.write_all(&body).and_then(|_| f.sync_all());
+    // No fsync: the file only lives until the app takes it, and the rename
+    // already makes it appear whole to readers.
+    let r = f.write_all(&body);
     drop(f);
     if let Err(e) = r.and_then(|_| std::fs::rename(&tmp, &target)) {
         let _ = std::fs::remove_file(&tmp);

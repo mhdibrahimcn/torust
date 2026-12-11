@@ -286,8 +286,10 @@ impl HttpManager {
             id
         };
         let _ = self.tx.send(HttpEvent::Added { id: id.clone() });
-        self.save();
+        // Start it first; the list write (a few ms with a long history)
+        // then overlaps the download's connect.
         self.pump();
+        self.save();
         Ok(id)
     }
 
@@ -646,7 +648,7 @@ impl HttpManager {
             it.request.cookies = None;
             it.request.referrer = None;
         }
-        if let Err(e) = crate::config::write_json_atomic(&file, &items) {
+        if let Err(e) = crate::config::write_json_atomic_compact(&file, &items) {
             tracing::warn!(target: "torust::http", "saving the download list failed: {e}");
         }
     }
