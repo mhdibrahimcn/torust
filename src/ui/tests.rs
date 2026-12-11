@@ -676,3 +676,20 @@ fn export_marketing() {
     }
     std::fs::write(path, page).unwrap();
 }
+
+#[test]
+fn idle_screen_does_not_animate() {
+    let mut a = browsing_app();
+    assert!(!a.animating(), "finished search, no downloads");
+    a.on_msg(Msg::Snapshot { items: vec![qitem("p", "Paused", DownloadStatus::Paused, 0.3)], seeds: vec![], history: vec![] });
+    assert!(!a.animating(), "a paused bar has no sheen");
+    a.on_msg(Msg::Snapshot { items: vec![qitem("d", "Active", DownloadStatus::Downloading, 0.3)], seeds: vec![], history: vec![] });
+    assert!(a.animating(), "a downloading bar shimmers");
+    let mut s = app();
+    for c in "ubu".chars() {
+        s.on_key(ch(c));
+    }
+    s.on_key(key(KeyCode::Enter));
+    assert!(s.animating(), "search spinner");
+    assert!(!s.on_tick(), "no notice to expire");
+}

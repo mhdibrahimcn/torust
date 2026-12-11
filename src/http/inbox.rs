@@ -226,8 +226,8 @@ pub fn watch_in(dir: PathBuf) -> tokio::sync::mpsc::Receiver<Claim> {
                 _ = tx.closed() => return,
                 _ = poll.tick() => {}
                 _ = nrx.recv() => {
-                    // Let a burst of events settle.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    // Drain now; one pass covers every event already queued
+                    // (a burst costs at most a few extra empty reads).
                     while nrx.try_recv().is_ok() {}
                 }
             }

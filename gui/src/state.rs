@@ -16,6 +16,9 @@ use torust::types::*;
 pub const SAMPLE_CAP: usize = 3600;
 pub const TOAST_MS: u64 = 4000;
 pub const RECENT_CAP: usize = 8;
+/// Eased progress closer than this to the real value snaps to it (and stops
+/// the frame ticks).
+const EASE_SNAP: f32 = 0.002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -421,6 +424,7 @@ pub enum Message {
     PasteShortcut,
     Pasted(Option<String>),
     FileHover(bool),
+    WindowFocus(bool),
     FileDropped(PathBuf),
     TorrentLoaded(Result<LoadedTorrent, String>),
     Added { name: String, result: AddResult },
@@ -521,6 +525,9 @@ pub struct State {
     pub add_open: bool,
     pub magnet_input: String,
     pub file_hover: bool,
+    /// False while the window is unfocused (minimized or behind others):
+    /// no eased frames then, bars show the real progress.
+    pub window_focused: bool,
 
     pub query: String,
     pub searched: Option<String>,
@@ -587,6 +594,7 @@ impl State {
             add_open: false,
             magnet_input: String::new(),
             file_hover: false,
+            window_focused: true,
             query: String::new(),
             searched: None,
             generation: 0,
@@ -683,11 +691,17 @@ impl State {
     }
 
     pub fn shown_progress(&self, item: &QueueItem) -> f32 {
+        if !self.window_focused {
+            return item.progress as f32;
+        }
         self.shown.get(&item.id).copied().unwrap_or(item.progress as f32)
     }
 
+    /// Only the Downloads view draws eased bars; elsewhere nothing needs frames.
     pub fn animating(&self) -> bool {
-        self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > 0.0005))
+        self.window_focused
+            && self.view == View::Downloads
+            && self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > EASE_SNAP))
     }
 
     pub fn groups_of(&self, source: &str) -> &[SourceGroup] {
@@ -844,8 +858,14 @@ impl State {
         let live: HashSet<&str> = s.items.iter().map(|i| i.id.as_str()).chain(self.http.iter().map(|h| h.id.as_str())).collect();
         self.shown.retain(|k, _| live.contains(k.as_str()));
         self.samples.retain(|k, _| live.contains(k.as_str()));
+        // Unfocused windows draw no eased frames, so keep `shown` current too.
+        let easing = self.view == View::Downloads && self.window_focused;
         for it in &s.items {
-            self.shown.entry(it.id.clone()).or_insert(it.progress as f32);
+            let v = self.shown.entry(it.id.clone()).or_insert(it.progress as f32);
+            if !easing {
+                // Not drawn: keep it current so Downloads opens on the real value.
+                *v = it.progress as f32;
+            }
             if sample {
                 let q = self.samples.entry(it.id.clone()).or_default();
                 q.push_back(if it.status == DownloadStatus::Downloading { it.speed as f32 } else { 0.0 });
@@ -938,9 +958,9 @@ impl State {
         let k = 1.0 - (-dt / 0.15).exp();
         for it in &self.items {
             let target = it.progress as f32;
-            let v = self.shown.entry(it.id.clone()).or_insert(target);
+            let Some(v) = self.shown.get_mut(&it.id) else { continue };
             *v += (target - *v) * k;
-            if (target - *v).abs() < 0.0005 {
+            if (target - *v).abs() < EASE_SNAP {
                 *v = target;
             }
         }
@@ -1327,6 +1347,18 @@ impl State {
                 None => out.push(self.toast("Clipboard has no magnet, .torrent or web link", true)),
             },
             Message::FileHover(h) => self.file_hover = h,
+            Message::WindowFocus(f) => {
+                self.window_focused = f;
+                if !f {
+                    // Snap so refocusing doesn't replay a stale ease.
+                    for it in &self.items {
+                        if let Some(v) = self.shown.get_mut(&it.id) {
+                            *v = it.progress as f32;
+                        }
+                    }
+                    self.last_frame = None;
+                }
+            }
             Message::FileDropped(p) => {
                 self.file_hover = false;
                 let is_torrent = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent"));
@@ -1528,6 +1560,25 @@ mod tests {
     }
 
     #[test]
+    fn unfocused_window_stops_easing_and_shows_real_progress() {
+        let mut s = st();
+        s.update(Message::Nav(View::Downloads));
+        let t0 = Instant::now();
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.1, 100)], t0));
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 100)], t0 + Duration::from_secs(1)));
+        assert!(s.animating(), "a jump eases while focused");
+        s.update(Message::WindowFocus(false));
+        assert!(!s.animating(), "no frames while unfocused");
+        assert_eq!(s.shown_progress(&s.items[0].clone()), 0.5);
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.8, 100)], t0 + Duration::from_secs(2)));
+        assert_eq!(s.shown_progress(&s.items[0].clone()), 0.8, "bars follow the real value while unfocused");
+        s.update(Message::WindowFocus(true));
+        assert!(s.window_focused);
+        assert_eq!(s.shown["a"], 0.8, "refocus does not replay a stale ease");
+        assert!(!s.animating());
+    }
+
+    #[test]
     fn speed_samples_are_rate_limited_and_pruned() {
         let mut s = st();
         let t0 = Instant::now();
@@ -1559,6 +1610,23 @@ mod tests {
             s.update(Message::Frame(t));
         }
         assert_eq!(s.shown["a"], 0.5);
+        assert!(!s.animating());
+    }
+
+    #[test]
+    fn easing_only_runs_on_downloads() {
+        let mut s = st();
+        let t0 = Instant::now();
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.1, 1)], t0));
+        s.update(Message::Nav(View::History));
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 1)], t0 + Duration::from_secs(1)));
+        assert!(!s.animating(), "no frames while the bars are not drawn");
+        assert_eq!(s.shown["a"], 0.5, "kept current off-screen");
+        s.update(Message::Nav(View::Downloads));
+        assert!(!s.animating(), "Downloads opens on the real value");
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.9, 1)], t0 + Duration::from_secs(2)));
+        assert!(s.animating());
+        s.update(Message::Nav(View::Search));
         assert!(!s.animating());
     }
 

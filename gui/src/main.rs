@@ -20,6 +20,10 @@ use state::{EngineState, Message, State};
 use std::time::Duration;
 use torust::engine::Queue;
 
+// Faster than the system allocator for view rebuilds and peer churn.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 struct App {
     state: State,
     queue: Option<Queue>,
@@ -121,7 +125,8 @@ impl App {
             subs.push(engine::links_subscription());
         }
         if self.state.animating() {
-            subs.push(window::frames().map(Message::Frame));
+            // ~30 Hz is smooth for a 150 ms ease and half the vsync rebuilds.
+            subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
         }
         Subscription::batch(subs)
     }
@@ -140,6 +145,8 @@ fn on_event(ev: Event, status: event::Status, _: window::Id) -> Option<Message> 
         Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FileHover(false)),
         Event::Window(window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
         Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
+        Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(false)),
         _ => None,
     }
 }
@@ -159,8 +166,9 @@ fn absolute(arg: String) -> String {
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Browsers start the extension's native host through the launcher that
-    // Install (Integration panel) writes: `torust-gui native-host ...`.
-    if args.first().is_some_and(|a| a == "native-host" || a.starts_with("chrome-extension://")) {
+    // Install (Integration panel) writes (`torust-gui native-host ...`), or on
+    // Windows this exe directly with the browser's own arguments.
+    if torust::http::native::is_host_args(&args) {
         std::process::exit(torust::http::native::run_host());
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -171,6 +179,8 @@ fn main() -> iced::Result {
     }
     let demo = args.iter().any(|a| a == "--demo");
     if !demo {
+        // Finder/Dock launches get 256 descriptors; peers need far more.
+        torust::util::rlimit::raise_nofile();
         let opened: Vec<String> = links::links_in_args(&args).into_iter().map(absolute).collect();
         // A second launch hands its links (or just "come to the front") to
         // the running app and exits.
@@ -183,8 +193,10 @@ fn main() -> iced::Result {
         links::first_run();
         #[cfg(target_os = "macos")]
         macos::install();
+        engine::start_early();
     }
     iced::application(move || App::boot(demo), App::update, App::view)
+        .executor::<engine::Executor>()
         .title(|_: &App| "torust".to_string())
         .subscription(App::subscription)
         .theme(|_: &App| theme::theme())

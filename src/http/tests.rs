@@ -549,6 +549,59 @@ fn native_host_messages() {
 }
 
 #[test]
+fn native_host_download_many() {
+    let dir = temp_dir("native-many");
+    let launched = std::sync::atomic::AtomicUsize::new(0);
+    let launch = || {
+        launched.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    };
+    let h = |s: &str| native::handle_message(s.as_bytes(), &dir, &launch);
+    let batch = r#"{"v":1,"type":"download_many","items":[
+        {"v":1,"type":"download","id":"m-1","url":"https://example.com/1.zip"},
+        {"v":1,"type":"download","url":"javascript:alert(1)"},
+        {"v":1,"type":"download","id":"m-3","url":"https://example.com/3.zip"}
+    ]}"#;
+    // No app: one launch attempt for the whole batch, every queued item
+    // taken back, the bad one refused on its own.
+    let r = h(batch);
+    assert_eq!(r["ok"], true, "{r}");
+    let res = r["results"].as_array().unwrap();
+    assert_eq!(res.len(), 3);
+    assert!(res.iter().all(|x| x["ok"] == false), "{r}");
+    assert_eq!(launched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(inbox::drain_in(&dir).is_empty());
+    // An app is draining: results in order, the valid ones queued.
+    std::fs::write(dir.join(".app-alive"), "1").unwrap();
+    let r = h(batch);
+    let res = r["results"].as_array().unwrap();
+    assert_eq!((res[0]["ok"].clone(), res[0]["id"].clone()), (serde_json::json!(true), serde_json::json!("m-1")));
+    assert_eq!(res[1]["ok"], false);
+    assert!(res[1]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(res[2]["id"], "m-3");
+    let mut got: Vec<_> = inbox::drain_in(&dir).into_iter().filter_map(|r| r.id).collect();
+    got.sort();
+    assert_eq!(got, ["m-1", "m-3"]);
+    assert_eq!(launched.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(h(r#"{"v":1,"type":"download_many"}"#)["ok"], false);
+    let too_many = format!(r#"{{"v":1,"type":"download_many","items":[{}]}}"#, vec!["{}"; native::MAX_BATCH + 1].join(","));
+    assert_eq!(h(&too_many)["ok"], false);
+    assert!(inbox::drain_in(&dir).is_empty());
+}
+
+#[test]
+fn native_host_args() {
+    let a = |v: &[&str]| native::is_host_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(a(&["native-host"]));
+    assert!(a(&["chrome-extension://pifnkoklaalmjkpehgeiggnbnchbjhjm/", "--parent-window=0"]));
+    assert!(a(&[r"C:\x\dev.mhdibrahimcn.torust.json", FIREFOX_EXTENSION_ID]));
+    assert!(!a(&[]));
+    assert!(!a(&["config.json"]));
+    assert!(!a(&["a.json", "someone@else"]));
+    assert!(!a(&["magnet:?xt=urn:btih:abc"]));
+}
+
+#[test]
 fn inbox_push_drain_atomic() {
     let dir = temp_dir("inbox");
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -612,6 +665,29 @@ async fn inbox_watch_feeds_requests() {
     assert_eq!(claims(), 1);
     c.done();
     assert_eq!(claims(), 0);
+}
+
+#[tokio::test]
+async fn inbox_watch_takes_a_burst_once_each() {
+    let dir = temp_dir("watch-burst");
+    let mut rx = inbox::watch_in(dir.clone());
+    inbox::push_in(&dir, &DownloadRequest::new("https://example.com/first")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().done();
+    let d = dir.clone();
+    std::thread::spawn(move || {
+        for i in 0..50 {
+            inbox::push_in(&d, &DownloadRequest::new(format!("https://example.com/{i}"))).unwrap();
+        }
+    });
+    let mut got = Vec::new();
+    while got.len() < 50 {
+        let c = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        got.push(c.request.url.clone());
+        c.done();
+    }
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), 50, "every request exactly once");
 }
 
 #[test]
