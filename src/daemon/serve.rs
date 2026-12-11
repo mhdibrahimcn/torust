@@ -173,6 +173,13 @@ pub async fn apply_control<B: Backend>(b: &B, req: &ControlRequest) -> ControlOu
                 ControlOutcome::NotFound
             }
         }
+        "recheck" => {
+            if b.force_recheck(id).await {
+                ControlOutcome::Ok
+            } else {
+                ControlOutcome::NotFound
+            }
+        }
         "seed-time" => match req.seed_time_ms {
             Err(()) => ControlOutcome::InvalidSeedTime,
             Ok(ms) => if b.set_seed_time(id, ms) { ControlOutcome::Ok } else { ControlOutcome::NotFound },

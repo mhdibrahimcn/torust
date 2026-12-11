@@ -207,10 +207,23 @@ fn js_number(value: &str) -> f64 {
 }
 
 pub fn parse_cli_args(argv: &[String]) -> CliCommand {
-    match take_network_flags(argv) {
+    parse_cli_args_with_transfer(argv).0
+}
+
+/// `parse_cli_args` plus the global transfer flags.
+pub fn parse_cli_args_with_transfer(argv: &[String]) -> (CliCommand, TransferFlags) {
+    let (argv, tf) = match take_transfer_flags(argv) {
+        Ok(v) => v,
+        Err(e) => return (CliCommand::Invalid(e), TransferFlags::default()),
+    };
+    let cmd = match take_network_flags(&argv) {
         Err(e) => CliCommand::Invalid(e),
         Ok((rest, network)) => with_network(with_playlist(&rest), network),
+    };
+    if !tf.is_empty() && !transfer_flags_allowed(&cmd) {
+        return (invalid("--down-limit / --up-limit / --seed-ratio / --no-upnp (use with the TUI, watch, serve, or seed)"), tf);
     }
+    (cmd, tf)
 }
 
 fn with_playlist(argv: &[String]) -> CliCommand {
@@ -280,6 +293,99 @@ fn take_network_flags(argv: &[String]) -> Result<(Vec<String>, Option<NetworkOpt
         return Err("--dht-port (must differ from --peer-port)".into());
     }
     Ok((rest, any.then_some(network)))
+}
+
+/// Global transfer flags, laid over config.json's transfer settings
+/// (`config::transfer`). Outer None = flag absent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TransferFlags {
+    /// `--down-limit <rate>`: Some(None) = unlimited ("0" / "off").
+    pub down: Option<Option<u64>>,
+    pub up: Option<Option<u64>>,
+    /// `--seed-ratio <n>`: Some(None) = no ratio limit ("0").
+    pub seed_ratio: Option<Option<f64>>,
+    /// `--no-upnp`.
+    pub no_upnp: bool,
+}
+
+impl TransferFlags {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn apply(&self, t: &mut crate::config::transfer::Transfer) {
+        if let Some(v) = self.down {
+            t.bandwidth.normal.down = v;
+        }
+        if let Some(v) = self.up {
+            t.bandwidth.normal.up = v;
+        }
+        if let Some(v) = self.seed_ratio {
+            t.seed_ratio = v;
+        }
+        if self.no_upnp {
+            t.upnp = false;
+        }
+    }
+}
+
+/// `--down-limit/--up-limit <rate>`, `--seed-ratio <n>`, `--no-upnp`, taken
+/// out before the command is read. Only the TUI, watch, serve and seed run
+/// torrents; `torust get` keeps its own `--limit`.
+pub fn take_transfer_flags(argv: &[String]) -> Result<(Vec<String>, TransferFlags), String> {
+    let mut rest = Vec::new();
+    let mut f = TransferFlags::default();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--no-upnp" {
+            f.no_upnp = true;
+            i += 1;
+            continue;
+        }
+        if !matches!(arg, "--down-limit" | "--up-limit" | "--seed-ratio") {
+            rest.push(argv[i].clone());
+            i += 1;
+            continue;
+        }
+        let value = match argv.get(i + 1) {
+            Some(v) if !v.starts_with("--") && !v.trim().is_empty() => v.trim(),
+            _ => return Err(format!("{arg} (missing value)")),
+        };
+        i += 2;
+        let off = value == "0" || value.eq_ignore_ascii_case("off");
+        match arg {
+            "--seed-ratio" => {
+                let r = if off {
+                    None
+                } else {
+                    Some(value.parse::<f64>().ok().and_then(crate::config::transfer::valid_ratio).ok_or_else(|| format!("{arg} (invalid ratio '{value}')"))?)
+                };
+                f.seed_ratio = Some(r);
+            }
+            _ => {
+                let r = if off {
+                    None
+                } else {
+                    Some(crate::http::limiter::parse_rate(value).ok_or_else(|| format!("{arg} (invalid rate '{value}')"))?)
+                };
+                if arg == "--down-limit" {
+                    f.down = Some(r);
+                } else {
+                    f.up = Some(r);
+                }
+            }
+        }
+    }
+    Ok((rest, f))
+}
+
+/// Transfer flags only go with commands that run torrents.
+pub fn transfer_flags_allowed(cmd: &CliCommand) -> bool {
+    matches!(
+        cmd,
+        CliCommand::Run(_) | CliCommand::Watch(_) | CliCommand::Serve(_) | CliCommand::Seed(_) | CliCommand::Help(_) | CliCommand::Version | CliCommand::Invalid(_)
+    )
 }
 
 fn with_network(cmd: CliCommand, network: Option<NetworkOptions>) -> CliCommand {
@@ -516,6 +622,25 @@ mod tests {
     fn inv(s: &str) -> CliCommand {
         CliCommand::Invalid(s.into())
     }
+    #[test]
+    fn transfer_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let (cmd, tf) = parse_cli_args_with_transfer(&a(&["serve", "--down-limit", "5MB", "--up-limit", "off", "--seed-ratio", "2", "--no-upnp"]));
+        assert!(matches!(cmd, CliCommand::Serve(_)), "{cmd:?}");
+        assert_eq!(tf, TransferFlags { down: Some(Some(5 << 20)), up: Some(None), seed_ratio: Some(Some(2.0)), no_upnp: true });
+        let mut t = crate::config::transfer::Transfer::default();
+        t.bandwidth.normal.up = Some(1);
+        tf.apply(&mut t);
+        assert_eq!((t.bandwidth.normal.down, t.bandwidth.normal.up, t.seed_ratio, t.upnp), (Some(5 << 20), None, Some(2.0), false));
+        assert_eq!(parse_cli_args_with_transfer(&a(&["--down-limit", "fast"])).0, inv("--down-limit (invalid rate 'fast')"));
+        assert_eq!(parse_cli_args_with_transfer(&a(&["--seed-ratio"])).0, inv("--seed-ratio (missing value)"));
+        assert_eq!(parse_cli_args_with_transfer(&a(&["--seed-ratio", "-2"])).0, inv("--seed-ratio (invalid ratio '-2')"));
+        assert!(matches!(parse_cli_args_with_transfer(&a(&["get", "https://e.com/a", "--down-limit", "1MB"])).0, CliCommand::Invalid(_)));
+        // No flags: same as before.
+        assert_eq!(parse_cli_args_with_transfer(&a(&["watch", "./w"])).1, TransferFlags::default());
+        assert!(matches!(parse_cli_args(&a(&["--down-limit", "1MB"])), CliCommand::Run(_)));
+    }
+
     fn net() -> NetworkOptions {
         NetworkOptions { interface: Some("wg0".into()), peer_port: Some(51413), dht_port: Some(6881) }
     }

@@ -45,7 +45,7 @@ fn fail(err: anyhow::Error) -> ! {
 
 pub async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = parse_cli_args(&argv);
+    let (cmd, transfer_flags) = args::parse_cli_args_with_transfer(&argv);
 
     match &cmd {
         CliCommand::Help(topic) => {
@@ -80,7 +80,14 @@ pub async fn main() -> anyhow::Result<()> {
         CliCommand::Get(c) => c.network.as_ref(),
         _ => None,
     };
-    let network = effective_network(flags_net);
+    let mut network = effective_network(flags_net);
+    // config.json transfer settings (speed limits, seed ratio, peerPort,
+    // upnp), then TORUST_DOWNLOAD_LIMIT / TORUST_UPLOAD_LIMIT, then flags.
+    let mut transfer = crate::config::transfer::load_with_env();
+    transfer_flags.apply(&mut transfer);
+    if network.peer_port.is_none() && transfer.peer_port.is_some_and(|p| Some(p) != network.dht_port) {
+        network.peer_port = transfer.peer_port;
+    }
     if let Some(spec) = &network.interface {
         if let Some(ip) = netif::resolve_interface(spec) {
             crate::util::http::set_bind_address(Some(ip));
@@ -93,6 +100,7 @@ pub async fn main() -> anyhow::Result<()> {
         network: network.clone(),
         seed_time_ms: seed,
         delete_files: delete,
+        transfer: transfer.clone(),
     };
 
     let exit = |r: anyhow::Result<()>| -> ! {
@@ -172,12 +180,12 @@ pub async fn main() -> anyhow::Result<()> {
             exit(get::run_get(c).await)
         }
         CliCommand::Browser(c) => exit(get::run_browser(c)),
-        CliCommand::Run(c) => exit(run_tui(c, network).await),
+        CliCommand::Run(c) => exit(run_tui(c, network, transfer).await),
         CliCommand::Help(_) | CliCommand::Version | CliCommand::Invalid(_) | CliCommand::NativeHost => unreachable!(),
     }
 }
 
-async fn run_tui(c: args::RunCmd, network: NetworkOptions) -> anyhow::Result<()> {
+async fn run_tui(c: args::RunCmd, network: NetworkOptions, transfer: crate::config::transfer::Transfer) -> anyhow::Result<()> {
     // A magnet or .torrent given while torust is already open goes to that
     // window; the path is made absolute because that window has its own cwd.
     let handoff = if let Some(m) = &c.initial_magnet {
@@ -196,17 +204,21 @@ async fn run_tui(c: args::RunCmd, network: NetworkOptions) -> anyhow::Result<()>
     }
     let cfg = crate::config::load_config();
     let playlist = c.playlist.unwrap_or_else(daemon::runtime::playlist_default);
-    let queue = crate::engine::Queue::start(crate::engine::QueueOptions {
-        max_downloads: daemon::runtime::max_downloads_from_env(),
-        playlist,
-        network,
-        seed_time_ms: None,
-        delete_files_on_reap: false,
-        restore: true,
-        trackers: cfg.trackers.clone(),
-        default_trackers: cfg.default_trackers,
-    })
+    let queue = crate::engine::Queue::start_with(
+        crate::engine::QueueOptions {
+            max_downloads: daemon::runtime::max_downloads_from_env(),
+            playlist,
+            network,
+            seed_time_ms: None,
+            delete_files_on_reap: false,
+            restore: true,
+            trackers: cfg.trackers.clone(),
+            default_trackers: cfg.default_trackers,
+        },
+        daemon::runtime::start_config(&transfer),
+    )
     .await?;
+    queue.apply_transfer_settings(&transfer).await;
     queue.set_trackers(cfg.trackers);
     let result = crate::ui::run(queue.clone(), crate::ui::LaunchArgs { initial_input: handoff, playlist }).await;
     daemon::runtime::shutdown_queue(&queue).await;

@@ -45,7 +45,7 @@ flags
 
 more
   torust help <command>    search, seed, watch, serve or files in detail
-  torust help network      binding to a VPN or interface
+  torust help network      a VPN, ports, speed limits, seed ratio
   torust help config       your own indexers, square corners
   torust help get          direct downloads (help browser: the extension)
 "#;
@@ -131,7 +131,7 @@ api
                                                 seed limit (0 = never stop)
   POST /control            {{"id":"...","action":"pause"}}
                            actions: pause, resume, start-seed, stop-seed,
-                           remove, delete, seed-time
+                           remove, delete, seed-time, recheck
                            seed-time takes "seedTime":"30d" ("" = inherit)
   GET  /downloads          active downloads and seeds
   GET  /health             liveness (no auth)
@@ -235,6 +235,13 @@ flags (TUI, seed, watch, serve; search takes --interface only)
   environment              TORUST_INTERFACE, TORUST_PEER_PORT,
                            TORUST_DHT_PORT; flags win
 
+speed and seeding (TUI, seed, watch, serve)
+  --down-limit <rate>      torrent download cap (800k, 5MB; 0 = unlimited),
+                           or TORUST_DOWNLOAD_LIMIT
+  --up-limit <rate>        torrent upload cap, or TORUST_UPLOAD_LIMIT
+  --seed-ratio <n>         stop seeding at this upload/size ratio (1, 2.5)
+  --no-upnp                no UPnP port forwarding on the router
+
 bound to an interface
   it drops                 downloads and seeds pause instead of taking another
                            route, and resume on their own when it is back, on
@@ -263,6 +270,16 @@ bound to an interface
   "corners": "square"      square box corners in the TUI, in place of round
   "indexers": [...]        your own search feeds, beside the built-in sources
                            in the TUI and torust search
+  "downloadLimit": "5MB"   torrent download cap ("uploadLimit" for upload);
+                           TORUST_DOWNLOAD_LIMIT / TORUST_UPLOAD_LIMIT and
+                           --down-limit / --up-limit win over it
+  "altDownloadLimit"       alternative caps ("altUploadLimit"), on with
+                           "altSpeed": true or by "altSchedule": {{"enabled":
+                           true, "days": 31, "fromMin": 1320, "toMin": 420}}
+                           (days: Monday = 1, Tuesday = 2, ... Sunday = 64)
+  "seedRatio": 2           stop seeding at this upload/size ratio
+  "peerPort": 51413        fixed listen port (absent = a saved random one)
+  "upnp": false            no UPnP port forwarding
 
 indexers
   {{"indexers": [{{"name": "mine", "url": "https://host/search?q={{query}}",

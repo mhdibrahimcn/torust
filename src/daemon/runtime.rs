@@ -36,21 +36,32 @@ pub struct RuntimeOptions {
     pub network: NetworkOptions,
     pub seed_time_ms: Option<u64>,
     pub delete_files: bool,
+    /// Speed limits, seed ratio and UPnP (config.json + flags).
+    pub transfer: crate::config::transfer::Transfer,
+}
+
+/// librqbit tuning for the transfer settings (UPnP).
+pub fn start_config(t: &crate::config::transfer::Transfer) -> crate::engine::StartConfig {
+    crate::engine::StartConfig { dirs: None, tuning: crate::engine::EngineTuning { upnp: t.upnp, ..Default::default() } }
 }
 
 pub async fn start_runtime(opts: RuntimeOptions) -> anyhow::Result<Runtime> {
     let cfg = crate::config::load_config();
-    let queue = Queue::start(QueueOptions {
-        max_downloads: max_downloads_from_env(),
-        playlist: opts.playlist.unwrap_or_else(playlist_default),
-        network: opts.network.clone(),
-        seed_time_ms: opts.seed_time_ms.filter(|ms| *ms > 0),
-        delete_files_on_reap: opts.delete_files,
-        restore: true,
-        trackers: cfg.trackers.clone(),
-        default_trackers: cfg.default_trackers,
-    })
+    let queue = Queue::start_with(
+        QueueOptions {
+            max_downloads: max_downloads_from_env(),
+            playlist: opts.playlist.unwrap_or_else(playlist_default),
+            network: opts.network.clone(),
+            seed_time_ms: opts.seed_time_ms.filter(|ms| *ms > 0),
+            delete_files_on_reap: opts.delete_files,
+            restore: true,
+            trackers: cfg.trackers.clone(),
+            default_trackers: cfg.default_trackers,
+        },
+        start_config(&opts.transfer),
+    )
     .await?;
+    queue.apply_transfer_settings(&opts.transfer).await;
     queue.set_trackers(cfg.trackers.clone());
     let download_dir = match opts.download_dir.as_deref().map(str::trim) {
         Some(d) if !d.is_empty() => crate::config::normalize_dir(d),
@@ -114,6 +125,10 @@ pub trait Backend: Send + Sync {
     async fn stop_seeding(&self, id: &str);
     async fn remove(&self, id: &str, delete_files: bool) -> bool;
     fn set_seed_time(&self, id: &str, ms: Option<u64>) -> bool;
+    /// Hash the torrent's data on disk again. False = unknown id.
+    async fn force_recheck(&self, _id: &str) -> bool {
+        false
+    }
     fn network_status(&self) -> NetworkStatus;
     async fn reconfigure_network(&self, patch: NetworkPatch) -> Result<NetworkStatus, String>;
     async fn add_input(&self, input: Input, opts: AddOptions) -> AddResult;
@@ -130,6 +145,7 @@ impl Backend for Runtime {
     async fn stop_seeding(&self, id: &str) { self.queue.stop_seeding(id).await }
     async fn remove(&self, id: &str, delete_files: bool) -> bool { self.queue.remove(id, delete_files).await }
     fn set_seed_time(&self, id: &str, ms: Option<u64>) -> bool { self.queue.set_seed_time(id, ms) }
+    async fn force_recheck(&self, id: &str) -> bool { self.queue.force_recheck(id).await }
     fn network_status(&self) -> NetworkStatus { self.queue.network_status() }
     async fn reconfigure_network(&self, patch: NetworkPatch) -> Result<NetworkStatus, String> {
         let next = patch.apply(&self.network.lock());
