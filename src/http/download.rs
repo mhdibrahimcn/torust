@@ -38,11 +38,15 @@ pub const MIN_STEAL: u64 = 256 * 1024;
 const MAX_WRITE: usize = 128 * 1024;
 pub const DEFAULT_CONNECTIONS: usize = 16;
 pub const MAX_CONNECTIONS: usize = 32;
-/// How often a running download saves its resume sidecar. Each save
-/// fdatasyncs the .part first, so the sidecar never claims bytes a power cut
-/// could lose. 15 s keeps that sync rare (the kernel flushes dirty pages
-/// within ~30 s anyway); a crash or power cut redoes at most ~15 s.
-const SIDECAR_EVERY: Duration = Duration::from_secs(15);
+/// How often a running download saves its resume sidecar, so a killed
+/// process (Android does this often) redoes at most ~2 s. The page cache
+/// keeps every byte a plain save claims, so a process crash is safe.
+const SIDECAR_EVERY: Duration = Duration::from_secs(2);
+/// How often that save also fdatasyncs the .part first. Only then is a
+/// claim safe across a power cut; doing it every 2 s pushed the whole file
+/// to disk inside the transfer (seconds per GiB on a busy disk). Between
+/// syncs a power cut can leave claimed ranges unwritten, as with aria2.
+const DURABLE_EVERY: Duration = Duration::from_secs(15);
 /// Split a running segment only when its owner needs at least this long to
 /// finish it at its own speed.
 const STEAL_MIN_SECONDS: f64 = 0.75;
@@ -1189,10 +1193,9 @@ struct SidecarWriter {
 
 impl SidecarWriter {
     /// `durable`: fdatasync the data first, so the sidecar never claims
-    /// bytes the disk lacks even after a power cut. Every write that claims
-    /// progress is durable (the periodic one runs off the scheduler loop,
-    /// every SIDECAR_EVERY); only the up-front writes, which claim nothing,
-    /// skip it.
+    /// bytes the disk lacks even after a power cut. The periodic save (off the
+    /// scheduler loop) asks for it every DURABLE_EVERY, the last save of a
+    /// stopped download always; the up-front writes claim nothing.
     fn job(&self, file: &Arc<std::fs::File>, segs: Vec<SegState>, durable: bool) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
         let mut s = self.base.clone();
         s.segments = segs;
@@ -1385,6 +1388,7 @@ async fn run_segmented(
     let mut hold_until: Option<Instant> = None;
     let mut refused = false;
     let mut saving: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
+    let mut last_durable = Instant::now();
     loop {
         tokio::select! {
             // With every worker gone but a retry pending, wait for the retry.
@@ -1527,7 +1531,11 @@ async fn run_segmented(
                     h.await.map_err(|e| DlError::Io(e.to_string()))??;
                 }
                 let st: Vec<SegState> = segs.iter().map(|s| s.state()).collect();
-                saving = Some(tokio::task::spawn_blocking(sidecar.job(&ctx.file, st, true)));
+                let durable = last_durable.elapsed() >= DURABLE_EVERY;
+                if durable {
+                    last_durable = Instant::now();
+                }
+                saving = Some(tokio::task::spawn_blocking(sidecar.job(&ctx.file, st, durable)));
             }
         }
     }
