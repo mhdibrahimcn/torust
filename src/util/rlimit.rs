@@ -8,6 +8,8 @@ const WANT: u64 = 65536;
 
 /// Raise RLIMIT_NOFILE's soft limit toward the hard limit. Returns the soft
 /// limit in force afterwards; None where there is no such limit.
+// rlim_t is u64 on most unixes, not all.
+#[allow(clippy::unnecessary_cast)]
 pub fn raise_nofile() -> Option<u64> {
     #[cfg(unix)]
     {
@@ -73,6 +75,7 @@ fn max_files_per_proc() -> Option<u64> {
 }
 
 #[cfg(all(test, unix))]
+#[allow(clippy::unnecessary_cast)]
 mod tests {
     #[test]
     fn raise_never_lowers_and_stays_under_hard() {
