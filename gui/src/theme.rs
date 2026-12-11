@@ -86,6 +86,20 @@ pub fn status_bar(_: &Theme) -> container::Style {
     }
 }
 
+/// Settings' save bar, pinned under the scrolling page.
+pub fn save_bar(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(BG.into()),
+        border: Border { color: LINE_SOFT, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    }
+}
+
+/// The picker's loading sweep track.
+pub fn track(_: &Theme) -> container::Style {
+    container::Style { background: Some(TRACK.into()), border: border(Color::TRANSPARENT, 0.0, R_PILL), ..Default::default() }
+}
+
 pub fn inspector(_: &Theme) -> container::Style {
     container::Style { background: Some(INSPECTOR.into()), ..Default::default() }
 }
@@ -320,6 +334,12 @@ pub fn row_btn(marked: bool) -> impl Fn(&Theme, button::Status) -> button::Style
         };
         btn(bgc, TEXT, None, 16.0)
     }
+}
+
+/// A file / folder row in the picker's tree.
+pub fn tree_row(_: &Theme, s: button::Status) -> button::Style {
+    let hovered = matches!(s, button::Status::Hovered | button::Status::Pressed);
+    btn(hovered.then_some(RAISED), TEXT, None, 10.0)
 }
 
 pub fn chip_btn(fg: Color, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {

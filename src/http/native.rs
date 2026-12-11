@@ -79,6 +79,9 @@ pub fn parse_download(v: &Value) -> Result<DownloadRequest, String> {
         return Err("url longer than 8 KB".into());
     }
     let lower = url.to_ascii_lowercase();
+    if lower.starts_with("magnet:") {
+        return parse_magnet(v, url);
+    }
     for bad in ["file:", "javascript:", "data:", "blob:", "about:", "chrome:", "vbscript:"] {
         if lower.starts_with(bad) {
             return Err(format!("{bad} links are not downloadable"));
@@ -124,6 +127,24 @@ pub fn parse_download(v: &Value) -> Result<DownloadRequest, String> {
         connections: None,
         sha256: None,
     })
+}
+
+/// A magnet from the extension: checked here, then handed to the app's
+/// torrent side through the inbox (`HttpManager::watch_inbox_with`), where it
+/// waits for the user to pick files. Only id, source and private are kept.
+fn parse_magnet(v: &Value, url: String) -> Result<DownloadRequest, String> {
+    if crate::sources::magnet::parse_input(&url).is_none() {
+        return Err("this magnet link has no valid info hash".into());
+    }
+    let source = opt_str(v, "source", 32)?.filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    let id = opt_str(v, "id", 64)?.filter(|i| i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    let private = matches!(v.get("private"), Some(Value::Bool(true)));
+    Ok(DownloadRequest { id: Some(id.unwrap_or_else(super::new_id)), private, source, ..DownloadRequest::new(url) })
+}
+
+/// A request that is a magnet (goes to the torrent engine, not the HTTP queue).
+pub fn is_magnet(url: &str) -> bool {
+    url.trim_start().get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
 }
 
 /// Handle one message. `inbox_dir` is where downloads go; `launch` is called

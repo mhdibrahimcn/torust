@@ -445,10 +445,23 @@ impl HttpManager {
     /// Feed browser hand-offs from the inbox into the queue until the
     /// manager is dropped. Marks the app as running for the native host.
     pub fn watch_inbox(self: &Arc<Self>) {
+        self.watch_inbox_with(|url| {
+            tracing::warn!(target: "torust::http", "inbox magnet refused (no torrent handler): {}", crate::util::format::truncate(&url, 80));
+        });
+    }
+
+    /// `watch_inbox`, with magnets (the browser extension sends those too)
+    /// handed to `on_magnet` instead of the HTTP queue.
+    pub fn watch_inbox_with(self: &Arc<Self>, on_magnet: impl Fn(String) + Send + Sync + 'static) {
         let weak = Arc::downgrade(self);
         let mut rx = super::inbox::watch();
         tokio::spawn(async move {
             while let Some(claim) = rx.recv().await {
+                if super::native::is_magnet(&claim.request.url) {
+                    on_magnet(claim.request.url.trim().to_string());
+                    claim.done();
+                    continue;
+                }
                 // Dropping a claim unfinished keeps its file: it is picked up
                 // again later, so a hand-off is never lost.
                 let Some(m) = weak.upgrade() else { break };

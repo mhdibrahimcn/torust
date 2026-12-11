@@ -546,6 +546,17 @@ fn native_host_messages() {
     // Already claimed by the app: not withdrawn.
     assert_eq!(h(r#"{"v":1,"type":"withdraw","id":"rq-2"}"#)["withdrawn"], false);
     assert_eq!(h(r#"{"v":1,"type":"download","url":"https://e.com/x","private":"yes"}"#)["ok"], false);
+
+    // Extension magnets are queued for the app's torrent side (cookies and
+    // file names are dropped); a magnet without a valid hash is refused.
+    let m = r#"{"v":1,"type":"download","id":"mg-1","url":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=x","cookies":"k=v","filename":"evil","source":"chrome"}"#;
+    assert_eq!(h(m)["ok"], true);
+    let got = inbox::drain_in(&dir);
+    assert_eq!(got.len(), 1);
+    assert!(native::is_magnet(&got[0].url));
+    assert_eq!((got[0].cookies.as_deref(), got[0].filename.as_deref(), got[0].source.as_deref()), (None, None, Some("chrome")));
+    assert_eq!(h(r#"{"v":1,"type":"download","url":"magnet:?xt=urn:btih:nothex"}"#)["ok"], false);
+    assert!(!native::is_magnet("https://e.com/magnet:"));
 }
 
 #[test]

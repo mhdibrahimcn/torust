@@ -15,6 +15,7 @@ use torust::util::format::{format_bytes_per_sec, format_eta_short, format_relati
 
 mod http;
 mod integration;
+mod picker;
 use http::{http_card, http_inspector, incoming_sheet};
 use integration::integration_view;
 
@@ -177,7 +178,8 @@ fn ago_ms(ms: i64) -> String {
     }
 }
 
-fn short_dir(p: &str) -> String {
+/// "~/Downloads/torust" for a folder under home.
+pub(crate) fn short_dir(p: &str) -> String {
     let home = torust::config::home();
     let h = home.to_string_lossy();
     match p.strip_prefix(h.as_ref()) {
@@ -326,10 +328,11 @@ fn empty_state<'a>(ic: Icon, title: &'a str, body: &'a str, action: Option<El<'a
 pub const COMPACT_BELOW: f32 = 1100.0;
 
 pub fn view(s: &State) -> El<'_> {
-    responsive(move |size| shell(s, size.width < COMPACT_BELOW)).into()
+    responsive(move |size| shell(s, size)).into()
 }
 
-fn shell(s: &State, compact: bool) -> El<'_> {
+fn shell(s: &State, size: iced::Size) -> El<'_> {
+    let compact = size.width < COMPACT_BELOW;
     let main: El<'_> = match s.view {
         View::Search => search_view(s, compact),
         View::Downloads => downloads_view(s, compact),
@@ -348,7 +351,10 @@ fn shell(s: &State, compact: bool) -> El<'_> {
     if s.add_open {
         layers.push(modal(add_dialog(s), Message::CloseAdd));
     }
-    if let Some(i) = s.incoming.front() {
+    // A torrent picker comes first; links waiting behind it show after.
+    if let Some(p) = &s.picker {
+        layers.push(modal(picker::picker_dialog(s, p, size.height), Message::PickerCancel));
+    } else if let Some(i) = s.incoming.front() {
         layers.push(modal(incoming_sheet(s, i), Message::IncomingSkip));
     }
     if let Some(c) = &s.confirm {
@@ -372,7 +378,7 @@ fn drop_overlay<'a>() -> El<'a> {
     let content = column![
         container(icon(Icon::File, 34.0, TAN)).padding(20).style(theme::tile(TAN)),
         ts("Drop to add", 26.0, TEXT),
-        t(".torrent files start downloading right away", 14.0, TEXT2),
+        t("You choose the files and the folder before a .torrent starts", 14.0, TEXT2),
     ]
     .spacing(16)
     .align_x(Alignment::Center);
@@ -433,7 +439,14 @@ fn add_dialog(s: &State) -> El<'_> {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            t(format!("Saves to {}", short_dir(&s.prefs.download_dir.to_string_lossy())), 12.0, TEXT3),
+            t(
+                format!(
+                    "Torrents show their files first, so you can pick what to get and where. Default folder: {}",
+                    short_dir(&s.prefs.download_dir.to_string_lossy())
+                ),
+                12.0,
+                TEXT3
+            ),
         ]
         .spacing(18),
     )
@@ -444,7 +457,17 @@ fn add_dialog(s: &State) -> El<'_> {
 }
 
 fn check_box<'a>(on: bool) -> El<'a> {
-    let inner: El<'a> = if on { icon_w(Icon::Check, 12.0, Color::WHITE, 2.8).into() } else { space().into() };
+    check_tri(if on { Tri::On } else { Tri::Off })
+}
+
+/// A checkbox that can also show "some" (a dash), for folders.
+fn check_tri<'a>(v: Tri) -> El<'a> {
+    let on = v != Tri::Off;
+    let inner: El<'a> = match v {
+        Tri::On => icon_w(Icon::Check, 12.0, Color::WHITE, 2.8).into(),
+        Tri::Partial => container(space()).width(8).height(2).style(theme::dot(Color::WHITE)).into(),
+        Tri::Off => space().into(),
+    };
     container(center(inner)).width(18).height(18).style(move |_| container::Style {
         background: on.then_some(ORANGE.into()),
         border: iced::Border { color: if on { ORANGE } else { color_hex(0x55555c) }, width: 1.5, radius: 6.0.into() },
@@ -1718,13 +1741,38 @@ fn settings_view(s: &State) -> El<'_> {
     ]
     .spacing(16)
     .max_width(760);
-    let mut save_row = Row::new().spacing(12).align_y(Alignment::Center);
-    if let Some(e) = &s.form_error {
-        save_row = save_row.push(row![icon_w(Icon::Alert, 15.0, RED_TEXT, 2.0), t(e, 13.0, RED_TEXT)].spacing(8).align_y(Alignment::Center));
-    }
-    save_row = save_row.push(hfill()).push(pill(Some(Icon::Check), "Save settings", Some(Message::SaveSettings), theme::primary, Color::WHITE));
-    col = col.push(save_row);
-    vscroll(container(col).padding(Padding { top: 30.0, right: 24.0, bottom: 32.0, left: 32.0 }))
-        .height(FILL)
-        .into()
+    col = col.push(gap(4.0));
+    // The save bar stays in view (a change far down the page is never lost
+    // below the fold); it says when something is unsaved.
+    let dirty = s.settings_dirty();
+    let note: El<'_> = match &s.form_error {
+        Some(e) => row![icon_w(Icon::Alert, 15.0, RED_TEXT, 2.0), container(t(e, 13.0, RED_TEXT)).width(FILL)]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(FILL)
+            .into(),
+        None if dirty => row![container(space()).width(8).height(8).style(theme::dot(ORANGE)), t("Unsaved changes", 13.0, TEXT)]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(FILL)
+            .into(),
+        None => container(t("All changes saved. A new download folder applies as soon as you pick it.", 12.5, TEXT3)).width(FILL).into(),
+    };
+    let save_bar = container(
+        container(
+            row![note, pill(Some(Icon::Check), "Save settings", dirty.then_some(Message::SaveSettings), theme::primary, Color::WHITE)]
+                .spacing(12)
+                .align_y(Alignment::Center),
+        )
+        .max_width(760),
+    )
+    .padding(Padding { top: 12.0, right: 24.0, bottom: 12.0, left: 32.0 })
+    .width(FILL)
+    .style(theme::save_bar);
+    column![
+        vscroll(container(col).padding(Padding { top: 30.0, right: 24.0, bottom: 20.0, left: 32.0 })).height(FILL),
+        save_bar,
+    ]
+    .height(FILL)
+    .into()
 }

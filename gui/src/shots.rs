@@ -2,6 +2,7 @@
 //! Run with `TORUST_GUI_SHOTS=1 cargo test -p torust-gui shots`; PNGs go to
 //! `report/gui-shots/` next to the repo (TORUST_GUI_SHOTS_DIR overrides).
 use crate::state::{InspTab, Message, View};
+use std::time::Duration;
 use crate::{demo, theme, view};
 use std::path::PathBuf;
 
@@ -133,4 +134,60 @@ fn screenshots() {
     s.view = View::Downloads;
     s.update(Message::LinksOpened(vec!["https://dl.example.com/very/long/path/Some-Really-Long-Installer-Name-For-Testing-Ellipsis-2026.12.01-x86_64.AppImage".into()]));
     render_at("narrow-add-link-sheet", &s, &dir, narrow);
+    s.incoming.clear();
+    picker_shots(&dir);
+}
+
+/// The "Choose files" picker: loading, slow, file list, low space, failed,
+/// the smallest window, and Settings after a folder was picked.
+fn picker_shots(dir: &std::path::Path) {
+    let narrow = (960.0, 620.0);
+    let mut s = demo::state();
+    s.selected = None;
+    s.engine = crate::state::EngineState::Ready; // keep the picker loading
+    s.update(Message::Pasted(Some(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Pioneer%20One%20(2010)%20Season%201%201080p%20WEB-DL".into(),
+    )));
+    let gen = s.picker_gen;
+    s.update(Message::PickerDirChecked(gen, Ok(torust::config::default_download_dir()), Some(demo::DISK)));
+    let since = s.picker.as_ref().unwrap().since;
+    s.update(Message::Frame(since + Duration::from_millis(700)));
+    render("picker-loading", &s, dir);
+    s.update(Message::PickerSlow(gen));
+    render("picker-slow", &s, dir);
+
+    s.update(Message::PickerResolved(gen, Ok(Box::new(demo::preview()))));
+    // skip the sample and one featurette
+    let files = demo::preview().files;
+    for (i, f) in files.iter().enumerate() {
+        if f.path.starts_with("Sample/") || f.path.contains("Cast.Interviews") || f.path.contains("Commentary") {
+            s.update(Message::PickerToggle(i));
+        }
+    }
+    s.update(Message::PickerCollapse("Subs/Commentary".into()));
+    render("picker-files", &s, dir);
+    render_at("narrow-picker-files", &s, dir, narrow);
+
+    // another folder, on a nearly full drive
+    s.update(Message::PickerDirPicked(gen, Some("/Volumes/Media/TV".into())));
+    s.update(Message::PickerDirChecked(gen, Ok("/Volumes/Media/TV".into()), Some((3 * 1024 * 1024 * 1024, 500 * 1024 * 1024 * 1024))));
+    render("picker-lowspace", &s, dir);
+    render_at("narrow-picker-lowspace", &s, dir, narrow);
+
+    s.update(Message::PickerCancel);
+    s.update(Message::Pasted(Some("magnet:?xt=urn:btih:89abcdef0123456789abcdef0123456789abcdef&dn=rare.collection.1987".into())));
+    let gen = s.picker_gen;
+    s.update(Message::PickerDirChecked(gen, Ok(torust::config::default_download_dir()), Some(demo::DISK)));
+    s.update(Message::PickerResolved(gen, Err(crate::engine::preview_error(torust::engine::PreviewError::Timeout))));
+    render("picker-failed", &s, dir);
+    s.update(Message::PickerCancel);
+
+    // Settings: a folder picked with Browse… was applied; another change is unsaved
+    s.view = View::Settings;
+    s.update(Message::Nav(View::Settings));
+    s.update(Message::DirApplied(Ok("/Volumes/Media/torust".into())));
+    s.toasts.clear();
+    s.update(Message::FormSeedTime("2h".into()));
+    render_at("tall-settings-dir", &s, dir, (1200.0, 1500.0));
+    render_at("narrow-settings-dir", &s, dir, narrow);
 }
