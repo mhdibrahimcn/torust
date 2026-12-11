@@ -345,6 +345,12 @@ async fn preview_bytes_then_add_selected_survives_restart() {
     assert_eq!(saved.get(&p.info_hash), Some(&want));
     // librqbit got the selection.
     assert_eq!(live_only_files(&q, &p.info_hash).await, Some(Some(want.clone())));
+    // The details panel's files: torrent order, the left-out one marked, none started.
+    let fl = q.file_progress(&p.info_hash).unwrap();
+    assert_eq!(fl.total, 3);
+    assert_eq!(fl.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>());
+    assert!(fl.files.iter().all(|f| f.done == 0 && f.selected == (f.path != "b.nfo")), "{fl:?}");
+    assert_eq!(q.file_progress(&"0".repeat(40)), None);
     // A second add is a duplicate and keeps the folder + selection.
     assert_eq!(q.add_selected(input(), root.join("other"), None).await, AddOutcome::Duplicate);
     assert_eq!(q.selection(&p.info_hash), Some(want.clone()));
@@ -519,6 +525,12 @@ async fn preview_magnet_and_download_selected_over_localhost() {
         v.sort_unstable();
         v
     }));
+    // Per-file progress: the picked files complete, the left-out one marked.
+    let fl = qb.file_progress(&id).unwrap();
+    assert_eq!(fl.files.len(), 3);
+    for f in &fl.files {
+        assert!(if f.path == "b.nfo" { !f.selected } else { f.selected && f.done == f.size }, "{f:?}");
+    }
     // The seed keeps the selection, so it stays a healthy seed (no stray).
     assert!(wait_for(20, || qb.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding)).await);
     tokio::time::sleep(Duration::from_secs(3)).await;

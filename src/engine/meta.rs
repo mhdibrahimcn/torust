@@ -1,5 +1,6 @@
 //! .torrent / magnet helpers the engine needs on its own (independent of
 //! sources::magnet so the engine stays testable).
+use crate::types::{FileList, FileProgress};
 use librqbit::dht::Id20;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -104,6 +105,33 @@ pub fn selected_paths(info: &TorrentInfo, sel: Option<&[usize]>) -> Vec<String> 
 
 pub fn selected_count(info: &TorrentInfo, sel: Option<&[usize]>) -> usize {
     info.entries.iter().filter(|e| picked(sel, e.index)).count()
+}
+
+/// Most files `file_progress` lists; the rest are only counted, so a torrent
+/// with thousands of files stays cheap to show.
+pub const FILE_LIST_CAP: usize = 200;
+
+/// The first `cap` files in torrent order with their progress. `have` is
+/// librqbit's bytes on disk per file id (`TorrentStats::file_progress`, padding
+/// files counted). A file it does not cover (torrent not in the session, or
+/// still checking) counts as done when `complete` and picked, else as not
+/// started.
+pub fn file_progress(info: &TorrentInfo, sel: Option<&[usize]>, have: Option<&[u64]>, complete: bool, cap: usize) -> FileList {
+    let files = info
+        .entries
+        .iter()
+        .take(cap)
+        .map(|e| {
+            let selected = picked(sel, e.index);
+            let done = match have.and_then(|h| h.get(e.index)) {
+                Some(d) => (*d).min(e.size),
+                None if complete && selected => e.size,
+                None => 0,
+            };
+            FileProgress { path: e.path.clone(), size: e.size, done, selected }
+        })
+        .collect();
+    FileList { files, total: info.entries.len() }
 }
 
 /// librqbit creates every file of a torrent, picked or not. Once the picked
@@ -274,6 +302,42 @@ mod tests {
         assert_eq!(selected_bytes(&info, None), 60);
         assert_eq!(selected_paths(&info, Some(&[2])), vec!["T/b".to_string()]);
         assert_eq!(selected_count(&info, Some(&[2, 3])), 2);
+    }
+
+    #[test]
+    fn file_progress_maps_librqbit_ids_selection_and_the_cap() {
+        // id 1 is a padding file: librqbit's per-file bytes count it, the list does not.
+        let e = |index, path: &str, size| FileEntry { index, path: path.into(), size };
+        let info = TorrentInfo {
+            info_hash: "a".repeat(40),
+            name: Some("T".into()),
+            private: false,
+            total_bytes: 60,
+            multi_file: true,
+            files: vec!["T/a".into(), "T/d/b".into(), "T/c".into()],
+            entries: vec![e(0, "a", 10), e(2, "d/b", 20), e(3, "c", 30)],
+            trackers: vec![],
+        };
+        let f = |path: &str, size, done, selected| FileProgress { path: path.into(), size, done, selected };
+        // live: bytes by librqbit id (the padding's 5 is skipped), clamped to the size
+        let l = file_progress(&info, Some(&[0, 3]), Some(&[10, 5, 4, 12]), false, FILE_LIST_CAP);
+        assert_eq!(l.files, vec![f("a", 10, 10, true), f("d/b", 20, 4, false), f("c", 30, 12, true)]);
+        assert_eq!(l.total, 3);
+        assert_eq!(file_progress(&info, None, Some(&[99, 0, 0, 0]), false, 9).files[0].done, 10);
+        // not in the session: a finished torrent has its picked files, others none
+        let l = file_progress(&info, Some(&[2]), None, true, FILE_LIST_CAP);
+        assert_eq!(l.files.iter().map(|x| x.done).collect::<Vec<_>>(), vec![0, 20, 0]);
+        let l = file_progress(&info, None, None, false, FILE_LIST_CAP);
+        assert!(l.files.iter().all(|x| x.done == 0 && x.selected));
+        // still checking (no per-file bytes yet) counts like not in the session
+        assert_eq!(file_progress(&info, None, Some(&[]), true, FILE_LIST_CAP).files[2].done, 30);
+
+        // a big torrent lists the first `cap` files and counts the rest
+        let many: Vec<FileEntry> = (0..450).map(|i| e(i, &format!("f{i}"), 1)).collect();
+        let big = TorrentInfo { files: many.iter().map(|x| format!("T/{}", x.path)).collect(), entries: many, total_bytes: 450, ..info };
+        let l = file_progress(&big, None, Some(&[1; 450]), false, FILE_LIST_CAP);
+        assert_eq!((l.files.len(), l.total), (200, 450));
+        assert_eq!(l.files.last().unwrap().path, "f199", "torrent order");
     }
 
     #[test]

@@ -510,6 +510,9 @@ struct Inner {
     write_lock: Mutex<()>,
     /// State changed since the last write (see `persist`).
     dirty: std::sync::atomic::AtomicBool,
+    /// The parsed .torrent of the last `file_progress` call: the details
+    /// panel shows one torrent's files at a time and asks every second.
+    file_info: Mutex<Option<(String, Arc<meta::TorrentInfo>)>>,
 }
 
 struct Spec {
@@ -556,6 +559,22 @@ fn hash_of(id: &str) -> Option<TorrentIdOrHash> {
 }
 
 impl Inner {
+    /// A torrent's parsed metadata: from its handle, else the cached .torrent.
+    /// None while a magnet is still fetching it.
+    fn file_info(&self, id: &str, h: Option<&ManagedTorrent>) -> Option<Arc<meta::TorrentInfo>> {
+        if let Some((k, v)) = &*self.file_info.lock() {
+            if k == id {
+                return Some(v.clone());
+            }
+        }
+        let info = h
+            .and_then(|h| h.with_metadata(|m| meta::parse_torrent(&m.torrent_bytes)).ok().flatten())
+            .or_else(|| std::fs::read(self.dirs.torrent_meta(id)).ok().and_then(|b| meta::parse_torrent(&b)))?;
+        let info = Arc::new(info);
+        *self.file_info.lock() = Some((id.to_string(), info.clone()));
+        Some(info)
+    }
+
     fn emit(&self, ev: QueueEvent) {
         let _ = self.tx.send(ev);
     }
@@ -1716,6 +1735,7 @@ impl Queue {
             cancel: CancellationToken::new(),
             write_lock: Mutex::new(()),
             dirty: std::sync::atomic::AtomicBool::new(false),
+            file_info: Mutex::new(None),
         });
         {
             let mut s = inner.st.lock();
@@ -1804,6 +1824,30 @@ impl Queue {
     /// (None = every file).
     pub fn selection(&self, id: &str) -> Option<Vec<usize>> {
         self.inner.st.lock().selection(id).map(|v| v.to_vec())
+    }
+
+    /// Per-file progress of a queue item, seed or history entry for the
+    /// details panel: the first `meta::FILE_LIST_CAP` files in torrent order,
+    /// skipped ones marked. A torrent in the session (live or paused) reports
+    /// librqbit's bytes per file; one that is not counts its picked files done
+    /// when finished, else not started. None = unknown id, or a magnet whose
+    /// metadata has not arrived yet. Cheap enough to call every second for one
+    /// torrent (its metadata is parsed once).
+    pub fn file_progress(&self, id: &str) -> Option<FileList> {
+        let i = &self.inner;
+        let (handle, sel, complete) = {
+            let s = i.st.lock();
+            let complete = match s.items.get(id) {
+                Some(it) => it.status == DownloadStatus::Completed,
+                None if s.seed(id).is_some() || s.hist(id).is_some() => true,
+                None => return None,
+            };
+            (s.handles.get(id).cloned(), s.selection(id).map(|v| v.to_vec()), complete)
+        };
+        let h = handle.or_else(|| i.session().and_then(|s| hash_of(id).and_then(|k| s.get(k))));
+        let info = i.file_info(id, h.as_deref())?;
+        let have = h.map(|h| h.stats().file_progress);
+        Some(meta::file_progress(&info, sel.as_deref(), have.as_deref(), complete, meta::FILE_LIST_CAP))
     }
 
     /// Add with every file selected. Same as `add_selected(input, dir, None)`.
