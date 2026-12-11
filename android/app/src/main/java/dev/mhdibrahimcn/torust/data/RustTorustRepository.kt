@@ -132,6 +132,12 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
         return r
     }
 
+    override suspend fun probeLink(url: String): dev.mhdibrahimcn.torust.LinkProbe? = guard(null) {
+        engine.probeHttp(url.trim(), 6_000uL).let {
+            dev.mhdibrahimcn.torust.LinkProbe(it.name, it.size?.clampToLong(), it.resumable, it.error)
+        }
+    }
+
     /** [prefix]: what the app puts before the engine's id ([DownloadItem.LINK_KEY] for direct downloads). */
     private inline fun addResult(prefix: String = "", block: () -> dev.mhdibrahimcn.torust.ffi.AddResult): AddResult = try {
         when (val r = block()) {

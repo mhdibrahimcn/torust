@@ -385,7 +385,11 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
                     remove = { delete ->
                         detailId = null
                         scope.launch {
-                            if (detail is DetailItem.Seed && !delete) repo.stopSeeding(detail.id) else repo.remove(detail.id, delete)
+                            when {
+                                detail is DetailItem.Seed && !delete -> repo.stopSeeding(detail.id)
+                                detail is DetailItem.Download -> repo.remove(detail.id, detail.d.removeDeletes(delete))
+                                else -> repo.remove(detail.id, delete)
+                            }
                             snackbar.showSnackbar("Removed ${detail.name}")
                         }
                     },

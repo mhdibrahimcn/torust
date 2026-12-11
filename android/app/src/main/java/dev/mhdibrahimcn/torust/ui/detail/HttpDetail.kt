@@ -48,7 +48,7 @@ import dev.mhdibrahimcn.torust.ui.components.StatTile
 import dev.mhdibrahimcn.torust.ui.components.TorustProgress
 import dev.mhdibrahimcn.torust.ui.components.WavyProgress
 import dev.mhdibrahimcn.torust.ui.downloads.barKind
-import dev.mhdibrahimcn.torust.ui.downloads.linkTag
+import dev.mhdibrahimcn.torust.ui.downloads.originTag
 import dev.mhdibrahimcn.torust.ui.downloads.sizeUnknown
 import dev.mhdibrahimcn.torust.ui.icons.Lucide
 import dev.mhdibrahimcn.torust.ui.theme.TColors
@@ -77,7 +77,7 @@ fun HttpDetailContent(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             StatusFor(DetailItem.Download(d))
-            d.linkTag?.let {
+            d.originTag?.let {
                 Spacer(Modifier.width(8.dp))
                 SourceBadge(it)
             }
@@ -91,38 +91,45 @@ fun HttpDetailContent(
                         DropdownMenuItem(text = { Text("Export to Downloads") }, leadingIcon = { Icon(Lucide.Export, null) }, onClick = { menu = false; actions.export() })
                     }
                     DropdownMenuItem(text = { Text("Copy link") }, leadingIcon = { Icon(Lucide.Link, null) }, onClick = { menu = false; actions.copyLink() })
-                    DropdownMenuItem(
-                        text = { Text(if (done) "Remove and delete file" else "Remove and delete data", color = TColors.red) },
-                        leadingIcon = { Icon(Lucide.Trash, null, tint = TColors.red) },
-                        onClick = { menu = false; confirmDelete = true },
-                    )
+                    // Unfinished: plain Remove already drops the partial data (DownloadItem.removeDeletes).
+                    if (done) {
+                        DropdownMenuItem(
+                            text = { Text("Remove and delete file", color = TColors.red) },
+                            leadingIcon = { Icon(Lucide.Trash, null, tint = TColors.red) },
+                            onClick = { menu = false; confirmDelete = true },
+                        )
+                    }
                 }
             }
         }
         Text(d.name, style = TType.titleLarge, color = TColors.text1, maxLines = 2, overflow = TextOverflow.Ellipsis)
 
         // Big number: percent when the size is known, bytes so far otherwise.
-        Row(verticalAlignment = Alignment.Bottom) {
-            if (d.sizeUnknown && !done) {
-                Text(Fmt.bytes(d.downloadedBytes), style = TType.display, color = TColors.text1, maxLines = 1)
-                Spacer(Modifier.width(10.dp))
-                Text("size not known yet", style = TType.bodyMedium, color = TColors.text2, modifier = Modifier.padding(bottom = 10.dp))
-            } else {
+        if (d.sizeUnknown && !done) {
+            // Bytes so far can be wide ("123.4 MB" at display size): the caption goes underneath.
+            Column {
+                Text(Fmt.bytes(d.downloadedBytes), style = TType.display.merge(TType.num), color = TColors.text1, maxLines = 1, softWrap = false)
                 Text(
-                    buildAnnotatedString {
-                        append("${(if (done) 100 else (d.progress * 100).toInt())}")
-                        withStyle(SpanStyle(fontSize = 28.sp, fontWeight = FontWeight.SemiBold)) { append("%") }
-                    },
-                    style = TType.display, color = TColors.text1,
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    (if (done) Fmt.bytes(d.downloadedBytes) else Fmt.bytesOf(d.downloadedBytes, d.totalBytes)) +
-                        (d.etaSeconds?.takeIf { running }?.let { " · ${Fmt.eta(it)} left" } ?: ""),
-                    style = TType.bodyMedium.merge(TType.num), color = TColors.text2, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(bottom = 10.dp),
+                    "so far · size not known yet" + (d.etaSeconds?.takeIf { running }?.let { " · ${Fmt.eta(it)} left" } ?: ""),
+                    style = TType.bodyMedium, color = TColors.text2, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("httpSoFar"),
                 )
             }
+        } else Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                buildAnnotatedString {
+                    append("${(if (done) 100 else (d.progress * 100).toInt())}")
+                    withStyle(SpanStyle(fontSize = 28.sp, fontWeight = FontWeight.SemiBold)) { append("%") }
+                },
+                style = TType.display, color = TColors.text1,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                (if (done) Fmt.bytes(d.downloadedBytes) else Fmt.bytesOf(d.downloadedBytes, d.totalBytes)) +
+                    (d.etaSeconds?.takeIf { running }?.let { " · ${Fmt.eta(it)} left" } ?: ""),
+                style = TType.bodyMedium.merge(TType.num), color = TColors.text2, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(bottom = 10.dp),
+            )
         }
         if (d.sizeUnknown && running) WavyProgress(Modifier.height(12.dp))
         else TorustProgress(if (done) 1f else d.progress.toFloat(), d.barKind(), height = 12.dp)
@@ -153,9 +160,23 @@ fun HttpDetailContent(
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatTile("Download", Fmt.rate(d.speedBps), Lucide.ArrowDown, TColors.orangeText, Modifier.weight(1f))
+            // Orange only while bytes move (spec 1.1); a finished file shows its average instead.
+            val avg = if (done) averageRate(samples) else null
+            when {
+                running -> StatTile("Download", Fmt.rate(d.speedBps), Lucide.ArrowDown, TColors.orangeText, Modifier.weight(1f))
+                done -> StatTile("Average", avg?.let { Fmt.rate(it) } ?: "–", Lucide.ArrowDown, if (avg != null) TColors.text1 else TColors.text3, Modifier.weight(1f))
+                else -> StatTile("Download", "–", Lucide.ArrowDown, TColors.text3, Modifier.weight(1f))
+            }
             StatTile(
-                "Connections", if (running) "${http.connections}" else "–", Lucide.Zap, TColors.text1, Modifier.weight(1f),
+                "Connections",
+                when (d.status) {
+                    DownloadStatus.DOWNLOADING -> "${http.connections}"
+                    DownloadStatus.PAUSED -> "paused"
+                    DownloadStatus.COMPLETED -> "done"
+                    DownloadStatus.QUEUED -> "waiting"
+                    DownloadStatus.FAILED -> "none"
+                },
+                Lucide.Link, if (running) TColors.text1 else TColors.text2, Modifier.weight(1f),
                 suffix = if (running) "open" else null,
             )
         }
@@ -193,13 +214,17 @@ fun HttpDetailContent(
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             containerColor = TColors.surface1,
-            title = { Text(if (done) "Remove and delete the file?" else "Remove and delete the data?") },
+            title = { Text("Remove and delete the file?") },
             text = { Text("${d.name} will be gone from this phone.", color = TColors.text2, maxLines = 3, overflow = TextOverflow.Ellipsis) },
             confirmButton = { TextButton({ confirmDelete = false; actions.remove(true) }) { Text("Delete", color = TColors.red) } },
             dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel", color = TColors.text2) } },
         )
     }
 }
+
+/** Mean of the non-zero download samples (the time bytes moved), or null when none were kept. */
+internal fun averageRate(samples: List<RateSampler.Sample>): Long? =
+    samples.map { it.down }.filter { it > 0 }.takeIf { it.isNotEmpty() }?.average()?.toLong()
 
 /** App-storage paths without the long Android prefix: "Download/torust/file.bin". */
 internal fun shortPath(p: String): String = p.substringAfter("/files/", p)

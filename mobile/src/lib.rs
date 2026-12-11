@@ -527,6 +527,26 @@ impl TorustEngine {
         .await
     }
 
+    /// Ask the server about a link without queueing it: size, whether ranges
+    /// work (pausing keeps the progress), and the name it would be saved as.
+    /// One request for the first byte, at most ~`timeout_ms`.
+    pub async fn probe_http(&self, url: String, timeout_ms: u64) -> Result<LinkProbe, TorustError> {
+        self.on_rt(async move {
+            let req = DownloadRequest::new(url.trim());
+            let fail = |e: String| LinkProbe { name: String::new(), size: None, resumable: false, error: Some(e) };
+            if let Err(e) = req.validate() {
+                return Ok(fail(format!("{e:#}")));
+            }
+            let t = Duration::from_millis(timeout_ms.clamp(500, 30_000));
+            Ok(match tokio::time::timeout(t, torust::http::download::peek(&req)).await {
+                Ok(Ok(i)) => LinkProbe { name: i.name, size: i.size, resumable: i.resumable, error: None },
+                Ok(Err(e)) => fail(e.to_string()),
+                Err(_) => fail("the server didn't answer in time".into()),
+            })
+        })
+        .await
+    }
+
     /// Pause a queued or running direct download (progress kept when the
     /// server takes ranges). False when nothing changed.
     pub async fn http_pause(&self, id: String) -> Result<bool, TorustError> {

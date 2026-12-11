@@ -855,6 +855,8 @@ internal open class UniffiVTableCallbackInterfaceSnapshotListener(
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -907,6 +909,8 @@ fun uniffi_torust_mobile_checksum_method_torustengine_http_retry(
 fun uniffi_torust_mobile_checksum_method_torustengine_is_ready(
 ): Short
 fun uniffi_torust_mobile_checksum_method_torustengine_pause(
+): Short
+fun uniffi_torust_mobile_checksum_method_torustengine_probe_http(
 ): Short
 fun uniffi_torust_mobile_checksum_method_torustengine_remove(
 ): Short
@@ -1044,6 +1048,8 @@ fun uniffi_torust_mobile_fn_method_torustengine_http_retry(`ptr`: Pointer,`id`: 
 fun uniffi_torust_mobile_fn_method_torustengine_is_ready(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
 fun uniffi_torust_mobile_fn_method_torustengine_pause(`ptr`: Pointer,`id`: RustBuffer.ByValue,
+): Long
+fun uniffi_torust_mobile_fn_method_torustengine_probe_http(`ptr`: Pointer,`url`: RustBuffer.ByValue,`timeoutMs`: Long,
 ): Long
 fun uniffi_torust_mobile_fn_method_torustengine_remove(`ptr`: Pointer,`id`: RustBuffer.ByValue,`deleteFiles`: Byte,
 ): Long
@@ -1250,6 +1256,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_torust_mobile_checksum_method_torustengine_pause() != 50749.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_torust_mobile_checksum_method_torustengine_probe_http() != 9882.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_torust_mobile_checksum_method_torustengine_remove() != 30770.toShort()) {
@@ -2782,6 +2791,13 @@ public interface TorustEngineInterface {
     suspend fun `pause`(`id`: kotlin.String)
     
     /**
+     * Ask the server about a link without queueing it: size, whether ranges
+     * work (pausing keeps the progress), and the name it would be saved as.
+     * One request for the first byte, at most ~`timeout_ms`.
+     */
+    suspend fun `probeHttp`(`url`: kotlin.String, `timeoutMs`: kotlin.ULong): LinkProbe
+    
+    /**
      * Remove a download, seed or history row. False when nothing matched.
      */
     suspend fun `remove`(`id`: kotlin.String, `deleteFiles`: kotlin.Boolean): kotlin.Boolean
@@ -3184,6 +3200,32 @@ open class TorustEngine: Disposable, AutoCloseable, TorustEngineInterface
         // lift function
         { Unit },
         
+        // Error FFI converter
+        TorustException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Ask the server about a link without queueing it: size, whether ranges
+     * work (pausing keeps the progress), and the name it would be saved as.
+     * One request for the first byte, at most ~`timeout_ms`.
+     */
+    @Throws(TorustException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `probeHttp`(`url`: kotlin.String, `timeoutMs`: kotlin.ULong) : LinkProbe {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_torust_mobile_fn_method_torustengine_probe_http(
+                thisPtr,
+                FfiConverterString.lower(`url`),FfiConverterULong.lower(`timeoutMs`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_torust_mobile_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeLinkProbe.lift(it) },
         // Error FFI converter
         TorustException.ErrorHandler,
     )
@@ -3756,6 +3798,51 @@ public object FfiConverterTypeHttpDownload: FfiConverterRustBuffer<HttpDownload>
             FfiConverterOptionalString.write(value.`error`, buf)
             FfiConverterLong.write(value.`addedAt`, buf)
             FfiConverterOptionalLong.write(value.`completedAt`, buf)
+    }
+}
+
+
+
+/**
+ * `TorustEngine::probe_http`: what a link would download, for the add
+ * preview. `error` is set (and the rest empty) when the server could not be
+ * asked; the link may still be added.
+ */
+data class LinkProbe (
+    var `name`: kotlin.String, 
+    var `size`: kotlin.ULong?, 
+    var `resumable`: kotlin.Boolean, 
+    var `error`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeLinkProbe: FfiConverterRustBuffer<LinkProbe> {
+    override fun read(buf: ByteBuffer): LinkProbe {
+        return LinkProbe(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: LinkProbe) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterOptionalULong.allocationSize(value.`size`) +
+            FfiConverterBoolean.allocationSize(value.`resumable`) +
+            FfiConverterOptionalString.allocationSize(value.`error`)
+    )
+
+    override fun write(value: LinkProbe, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterOptionalULong.write(value.`size`, buf)
+            FfiConverterBoolean.write(value.`resumable`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
     }
 }
 

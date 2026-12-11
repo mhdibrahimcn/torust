@@ -7,6 +7,7 @@ import dev.mhdibrahimcn.torust.AddResult
 import dev.mhdibrahimcn.torust.DownloadItem
 import dev.mhdibrahimcn.torust.DownloadStatus
 import dev.mhdibrahimcn.torust.LinkOrigin
+import dev.mhdibrahimcn.torust.LinkProbe
 import dev.mhdibrahimcn.torust.Settings
 import dev.mhdibrahimcn.torust.TorustRepository
 import dev.mhdibrahimcn.torust.data.InputKind
@@ -21,7 +22,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private const val PROBE_DEBOUNCE_MS = 350L
 
 const val INVALID_INPUT = "That isn't a magnet, .torrent or link"
 
@@ -39,23 +44,32 @@ data class AddUiState(
     val origin: LinkOrigin = LinkOrigin.LINK,
     /** Connections a direct download will use (Settings > Direct downloads). */
     val connections: Int = Settings.DEFAULT_HTTP_CONNECTIONS,
+    /** What the server said about the link ([probeFor] = the text it was asked for). */
+    val probe: LinkProbe? = null,
+    val probeFor: String? = null,
 ) {
     val parsed: ParsedInput get() = InputParser.parse(text)
     val hasFile get() = torrentBytes != null
     val isEmpty get() = text.isBlank() && !hasFile
-    val knownSize: Long? get() = torrentInfo?.totalBytes
+    /** The probe of the link as typed now (a stale one is ignored). */
+    val linkProbe: LinkProbe? get() = probe?.takeIf { isHttp && probeFor == text.trim() }
+    val probing: Boolean get() = isHttp && linkProbe == null
+    val knownSize: Long? get() = torrentInfo?.totalBytes ?: linkProbe?.size
     val notEnoughSpace get() = knownSize != null && knownSize!! > freeBytes
     val isHttp get() = !hasFile && parsed.kind == InputKind.HTTP_URL
     val canSubmit get() = !isEmpty && !busy && !notEnoughSpace && duplicate == null
     /** The file name a direct download starts with (the server may still name it). */
     val linkFileName: String? get() = if (isHttp) parsed.name else null
+    /** Preview title: the server's name once probed, else the link's last segment, else the host. */
+    val linkTitle: String get() = linkProbe?.takeIf { it.error == null }?.name?.ifBlank { null } ?: linkFileName ?: parsed.host ?: "Download"
     val displayName: String?
         get() = torrentInfo?.name ?: torrentName?.removeSuffix(".torrent") ?: parsed.name
 
     override fun equals(other: Any?): Boolean = other is AddUiState && text == other.text &&
         torrentName == other.torrentName && torrentBytes.contentEqualsNullable(other.torrentBytes) &&
         error == other.error && busy == other.busy && duplicate == other.duplicate && dir == other.dir &&
-        freeBytes == other.freeBytes && origin == other.origin && connections == other.connections
+        freeBytes == other.freeBytes && origin == other.origin && connections == other.connections &&
+        probe == other.probe && probeFor == other.probeFor
 
     override fun hashCode(): Int = text.hashCode() * 31 + (torrentName?.hashCode() ?: 0)
 }
@@ -116,7 +130,23 @@ class AddViewModel(
         }
     }
 
+    private var probeJob: Job? = null
+
+    /** Asks the server about a direct link (debounced while typing); the card shows size + resumability. */
+    private fun probeLink() {
+        val s = _state.value
+        val url = s.text.trim()
+        if (!s.isHttp || (s.probeFor == url && s.probe != null)) return
+        probeJob?.cancel()
+        probeJob = viewModelScope.launch {
+            delay(PROBE_DEBOUNCE_MS)
+            val p = runCatching { repo.probeLink(url) }.getOrNull() ?: LinkProbe("", null, false, "not checked")
+            _state.update { if (it.text.trim() == url) it.copy(probe = p, probeFor = url) else it }
+        }
+    }
+
     private fun checkDuplicate() {
+        probeLink()
         val s = _state.value
         val hash = s.parsed.infoHash
         val dup = if (s.isHttp) {
@@ -150,7 +180,9 @@ class AddViewModel(
         viewModelScope.launch {
             val res = when {
                 s.torrentBytes != null -> repo.addTorrentBytes(s.torrentBytes, s.torrentName)
-                s.isHttp -> repo.addLink(s.text.trim(), fileName = s.linkFileName, origin = s.origin)
+                // No name of our own: the engine picks Content-Disposition, the final redirect URL
+                // and the MIME type. linkFileName only labels the preview.
+                s.isHttp -> repo.addLink(s.text.trim(), fileName = null, origin = s.origin)
                 else -> repo.add(s.text.trim(), s.dir.ifBlank { null })
             }
             when (res) {

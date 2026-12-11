@@ -10,10 +10,15 @@ import dev.mhdibrahimcn.torust.ui.downloads.bytesText
 import dev.mhdibrahimcn.torust.ui.downloads.connText
 import dev.mhdibrahimcn.torust.ui.downloads.describe
 import dev.mhdibrahimcn.torust.ui.downloads.linkTag
+import dev.mhdibrahimcn.torust.ui.downloads.originTag
+import dev.mhdibrahimcn.torust.ui.detail.averageRate
+import dev.mhdibrahimcn.torust.service.openRefusal
+import dev.mhdibrahimcn.torust.data.RateSampler
 import dev.mhdibrahimcn.torust.ui.downloads.metadataPending
 import dev.mhdibrahimcn.torust.ui.downloads.sizeUnknown
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -75,6 +80,10 @@ class InputParserTest {
         assertEquals(InputKind.HTTP_URL, p.kind)
         assertEquals("My File.iso", p.name)
         assertEquals("example.com", p.host)
+        // '+' in a path is a plus, and a path is decoded once.
+        assertEquals("c++-guide.pdf", InputParser.parse("https://x.org/c++-guide.pdf").name)
+        assertEquals("a+b.pdf", InputParser.parse("https://x.org/a%2Bb.pdf").name)
+        assertEquals("50%20off.pdf", InputParser.parse("https://x.org/50%2520off.pdf").name)
     }
 }
 
@@ -133,10 +142,13 @@ class FormatAndNotificationTest {
         // Unknown size: counts toward speed and connections, not the percentage.
         val c = NotificationText.ongoing(listOf(torrent, link(DownloadStatus.DOWNLOADING, 0, 4000, 16)), emptyList(), null)
         assertEquals("2 downloading · 50%", c.title)
-        assertTrue(c.text, c.text.endsWith("· 16 conn"))
+        assertTrue(c.text, c.text.startsWith("↓ ") && c.text.contains(" · ↑ "))
+        assertFalse(c.text, c.text.contains("conn"))
         assertEquals(0.5, c.progress!!, 1e-9)
         val known = NotificationText.ongoing(listOf(link(DownloadStatus.DOWNLOADING, 1000, 250, 8)), emptyList(), null)
         assertEquals("1 downloading · 25%", known.title)
+        // Links only: no meaningless "↑ 0 B/s".
+        assertFalse(known.text, known.text.contains("↑"))
         assertEquals(listOf(DownloadItem.LINK_KEY + "abc"), NotificationText.finishedLinks(listOf(torrent, link(DownloadStatus.COMPLETED, 10, 10, 0))))
         assertTrue(NotificationText.finishedLinks(listOf(link(DownloadStatus.PAUSED, 10, 5, 0))).isEmpty())
     }
@@ -153,10 +165,40 @@ class FormatAndNotificationTest {
         assertEquals("3 MB", probing.bytesText())
         assertEquals("0 conn", probing.connText())
         assertEquals("connecting", probing.copy(downloadedBytes = 0).connText())
-        assertEquals("Shared", probing.linkTag)
+        // Rows always say what it is; where it came from shows in the sheets only.
+        assertEquals("Link", probing.linkTag)
+        assertEquals("Shared", probing.originTag)
+        assertEquals("Link", running.originTag)
         assertTrue(probing.describe().contains("3 MB") && probing.describe().contains("0 conn"))
         assertNull(DownloadItem("t", "x", null, DownloadStatus.QUEUED, 0.0, 1, 0, 0, 0, 0).linkTag)
         assertEquals(LinkOrigin.SHARED, LinkOrigin.of("Shared"))
         assertEquals(LinkOrigin.LINK, LinkOrigin.of(null))
+    }
+
+    @Test
+    fun removingUnfinishedLinkDropsPartialData() {
+        val paused = link(DownloadStatus.PAUSED, 100, 60, 0)
+        assertTrue("unfinished link: the .part goes too", paused.removeDeletes(false))
+        assertTrue(link(DownloadStatus.FAILED, 100, 60, 0).removeDeletes(false))
+        assertTrue(link(DownloadStatus.QUEUED, 0, 0, 0).removeDeletes(false))
+        assertFalse("finished file stays unless asked", link(DownloadStatus.COMPLETED, 100, 100, 0).removeDeletes(false))
+        assertTrue(link(DownloadStatus.COMPLETED, 100, 100, 0).removeDeletes(true))
+        val torrent = DownloadItem("a", "Sintel", "yts", DownloadStatus.PAUSED, 0.5, 1000, 500, 0, 0, 0)
+        assertFalse("torrents keep their pieces", torrent.removeDeletes(false))
+    }
+
+    @Test
+    fun apkOpenIsRefusedWithAHint() {
+        assertNotNull(openRefusal("app-release.apk"))
+        assertNotNull(openRefusal("Thing.APK"))
+        assertNull(openRefusal("report.pdf"))
+        assertNull(openRefusal("noext"))
+    }
+
+    @Test
+    fun averageRateIgnoresIdleSamples() {
+        assertNull(averageRate(emptyList()))
+        assertNull(averageRate(listOf(RateSampler.Sample(0, 0))))
+        assertEquals(200L, averageRate(listOf(RateSampler.Sample(100, 0), RateSampler.Sample(0, 0), RateSampler.Sample(300, 5))))
     }
 }

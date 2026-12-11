@@ -614,6 +614,27 @@ async fn probe(
     }
 }
 
+/// What a link gives before it is queued (an app's add preview).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkInfo {
+    /// None when the server sends no length (chunked body).
+    pub size: Option<u64>,
+    /// The server answered a byte range: pausing keeps the progress.
+    pub resumable: bool,
+    /// The name the download would get: `req.filename`, else
+    /// Content-Disposition, else the final URL, plus a MIME extension.
+    pub name: String,
+}
+
+/// One request for the first byte (redirects followed): size, ranges and
+/// name, without reading the body. No retries; the caller shows the error.
+pub async fn peek(req: &DownloadRequest) -> Result<LinkInfo, DlError> {
+    let origin = req.validate().map_err(|e| DlError::Fatal(e.to_string()))?;
+    let p = probe_once(req, &origin, Some(1)).await?;
+    let name = names::choose_name(req.filename.as_deref(), p.disposition.as_deref(), Some(&p.final_url), p.mime.as_deref());
+    Ok(LinkInfo { size: p.total(), resumable: p.ranged_total.is_some(), name })
+}
+
 // --- zero-RTT start ----------------------------------------------------------
 
 /// A spawned request that is aborted (and its connection closed) when

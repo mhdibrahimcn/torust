@@ -289,10 +289,10 @@ object NotificationText {
         val title = "${active.size} downloading · ${Fmt.percent(p)}"
         val expanded = active.first().name + if (active.size > 1) " and ${active.size - 1} more" else ""
         val text = buildString {
-            append("↓ ${Fmt.rate(down)} · ↑ ${Fmt.rate(up)}")
+            // Spec 2.15: "↓ rate · ↑ rate · ETA". Links never upload: no "↑ 0 B/s" when only links run.
+            append("↓ ${Fmt.rate(down)}")
+            if (up > 0 || seeding.isNotEmpty() || active.any { !it.isLink }) append(" · ↑ ${Fmt.rate(up)}")
             if (eta != null) append(" · ${Fmt.etaShort(eta)}")
-            val conns = active.sumOf { it.http?.connections ?: 0 }
-            if (conns > 0) append(" · $conns conn")
         }
         return Content(title, expanded, text, p, true, seeding.isNotEmpty())
     }

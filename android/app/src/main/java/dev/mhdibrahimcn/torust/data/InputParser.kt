@@ -29,7 +29,8 @@ object InputParser {
             val uri = runCatching { URI(s.replace(" ", "%20")) }.getOrNull()
                 ?: return ParsedInput(InputKind.INVALID)
             val host = uri.host ?: return ParsedInput(InputKind.INVALID)
-            val file = uri.path.orEmpty().substringAfterLast('/').let { decode(it) }
+            // Path segments are percent-encoded only: '+' is a literal plus there (not a space).
+            val file = uri.rawPath.orEmpty().substringAfterLast('/').let { decode(it.replace("+", "%2B")) }
             val isTorrent = file.endsWith(".torrent", ignoreCase = true)
             return ParsedInput(
                 kind = if (isTorrent) InputKind.TORRENT_URL else InputKind.HTTP_URL,

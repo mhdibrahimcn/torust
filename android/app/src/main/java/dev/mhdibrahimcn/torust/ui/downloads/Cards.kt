@@ -107,9 +107,12 @@ fun DownloadItem.bytesText(): String = when {
     else -> Fmt.bytesOf(downloadedBytes, totalBytes)
 }
 
-/** "LINK" / "SHARED" tag of a direct download. */
-val DownloadItem.linkTag: String? get() = http?.origin?.let { if (it == dev.mhdibrahimcn.torust.LinkOrigin.SHARED) "Shared" else "Link" }
-    ?: if (isLink) "Link" else null
+/** Row badge: what the item is ("LINK" for every direct download, wherever it came from). */
+val DownloadItem.linkTag: String? get() = if (isLink) "Link" else null
+
+/** Detail / Add sheet badge: where the link came from ("SHARED" from another app, else "LINK"). */
+val DownloadItem.originTag: String? get() = if (!isLink) null
+    else if (http?.origin == dev.mhdibrahimcn.torust.LinkOrigin.SHARED) "Shared" else "Link"
 
 /** Live connection count of a direct download: "16 conn"; "connecting" before any byte arrived. */
 fun DownloadItem.connText(): String = (http?.connections ?: 0).let { if (it > 0 || downloadedBytes > 0) "$it conn" else "connecting" }
@@ -130,6 +133,7 @@ fun DownloadItem.describe(): String = buildString {
 
 /**
  * Swipe container (spec 2.8): start->end pauses/resumes and settles back; end->start removes.
+ * [canToggle] false (a finished file): only the remove swipe and action are offered.
  */
 @Composable
 fun SwipeRow(
@@ -137,6 +141,7 @@ fun SwipeRow(
     onToggle: () -> Unit,
     onRemove: () -> Unit,
     modifier: Modifier = Modifier,
+    canToggle: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val state = rememberSwipeToDismissBoxState(positionalThreshold = { it * 0.35f })
@@ -175,11 +180,12 @@ fun SwipeRow(
     SwipeToDismissBox(
         state = state,
         modifier = modifier.semantics {
-            customActions = listOf(
-                CustomAccessibilityAction(if (paused) "Resume" else "Pause") { onToggle(); true },
+            customActions = listOfNotNull(
+                CustomAccessibilityAction(if (paused) "Resume" else "Pause") { onToggle(); true }.takeIf { canToggle },
                 CustomAccessibilityAction("Remove") { onRemove(); true },
             )
         },
+        enableDismissFromStartToEnd = canToggle,
         onDismiss = dismiss,
         backgroundContent = {
             val dir = state.dismissDirection
@@ -267,12 +273,13 @@ fun DownloadCard(
                 } else {
                     TorustProgress(if (d.sizeUnknown && d.status != DownloadStatus.COMPLETED) 0f else d.progress.toFloat(), d.barKind(), Modifier.weight(1f))
                 }
+                Spacer(Modifier.width(8.dp))
                 Text(
                     if (d.metadataPending || d.sizeUnknown && d.status != DownloadStatus.COMPLETED) "" else Fmt.percent(if (d.status == DownloadStatus.COMPLETED) 1.0 else d.progress),
                     style = TType.bodyMedium.merge(TType.num).copy(fontWeight = FontWeight.SemiBold),
                     color = if (d.status == DownloadStatus.QUEUED) TColors.text3 else TColors.text1,
                     textAlign = TextAlign.End,
-                    modifier = Modifier.width(44.dp),
+                    modifier = Modifier.width(48.dp),
                 )
             }
         }
@@ -291,22 +298,25 @@ private fun MetaLine(d: DownloadItem, heldByRule: Boolean) {
             d.metadataPending -> "Fetching metadata · ${d.peers} peers"
             d.isLink && d.status == DownloadStatus.QUEUED -> (if (d.sizeUnknown) host else Fmt.bytes(d.totalBytes)) + " · waits for a free slot"
             d.status == DownloadStatus.QUEUED -> "${Fmt.bytes(d.totalBytes)} · waits for a free slot"
-            d.isLink && d.status == DownloadStatus.DOWNLOADING -> "${d.bytesText()} · "
+            d.isLink && d.status == DownloadStatus.DOWNLOADING -> "${d.bytesText()} · $host"
             d.isLink && d.status == DownloadStatus.COMPLETED -> "${Fmt.bytes(d.downloadedBytes)} · $host"
             d.status == DownloadStatus.PAUSED -> "${d.bytesText()} · " + if (heldByRule) "Wi-Fi only" else "paused"
             d.isLink -> "${d.bytesText()} · $host"
             d.status == DownloadStatus.FAILED -> "${Fmt.bytesOf(d.downloadedBytes, d.totalBytes)}"
             else -> "${Fmt.bytesOf(d.downloadedBytes, d.totalBytes)} · "
         }
-        Text(text, style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        // A link's bytes never ellipsize; its host gives way instead ("164/312 MB · downl…").
+        val keep = if (d.isLink && text.contains(" · ")) text.substringBefore(" · ") else null
+        if (keep != null) {
+            Text(keep, style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1, softWrap = false)
+            Text(" · " + text.substringAfter(" · "), style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        } else {
+            Text(text, style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        }
         if (d.status == DownloadStatus.DOWNLOADING && !d.isLink && !d.metadataPending) {
             HealthBars(healthFor(d.peers))
             Spacer(Modifier.width(4.dp))
             Text("${d.peers} peers", style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1)
-        }
-        // Direct downloads show their parallel connections where torrents show peers.
-        if (d.status == DownloadStatus.DOWNLOADING && d.isLink) {
-            Text(d.connText(), style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1, softWrap = false)
         }
     }
 }
@@ -321,7 +331,9 @@ private fun Trailing(d: DownloadItem) {
                 Text(num, style = TType.rate, color = TColors.orangeText)
                 Text(unit, style = TType.labelSmall, color = TColors.text2, modifier = Modifier.padding(start = 2.dp, bottom = 2.dp))
             }
-            Text(Fmt.etaShort(d.etaSeconds).ifEmpty { " " }, style = TType.labelSmall.merge(TType.num).copy(fontWeight = FontWeight.Normal), color = TColors.text2)
+            // Direct downloads add their parallel connections here (the meta line carries the host).
+            val eta = Fmt.etaShort(d.etaSeconds)
+            Text((if (d.isLink) listOf(eta.removeSuffix(" left"), d.connText()).filter { it.isNotEmpty() }.joinToString(" · ") else eta).ifEmpty { " " }, style = TType.labelSmall.merge(TType.num).copy(fontWeight = FontWeight.Normal), color = TColors.text2)
         }
         DownloadStatus.QUEUED -> StatusChip("Queued", ChipKind.NEUTRAL)
         DownloadStatus.PAUSED -> StatusChip("Paused", ChipKind.TAN, Lucide.Pause)

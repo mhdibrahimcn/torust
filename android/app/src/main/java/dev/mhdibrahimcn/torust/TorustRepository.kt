@@ -30,6 +30,12 @@ interface TorustRepository {
      */
     suspend fun addLink(url: String, fileName: String? = null, referrer: String? = null, origin: LinkOrigin = LinkOrigin.LINK): AddResult
 
+    /**
+     * Asks the server about [url] without queueing it (the Add sheet's preview): size, whether
+     * pausing keeps the progress, and the name it would be saved as. Null when not supported.
+     */
+    suspend fun probeLink(url: String): LinkProbe? = null
+
     suspend fun pause(id: String)
     suspend fun resume(id: String)
     suspend fun retry(id: String)
@@ -40,6 +46,9 @@ interface TorustRepository {
     /** Throws when the engine could not apply or persist [s]. */
     suspend fun updateSettings(s: Settings)
 }
+
+/** `LinkProbe` in Rust. [error] set = the server couldn't be asked (the link may still be added). */
+data class LinkProbe(val name: String, val size: Long?, val resumable: Boolean, val error: String? = null)
 
 /** `SourceGroup` in Rust. Order = `SourceGroup::ORDER`. */
 enum class Category(val label: String) {
@@ -76,6 +85,12 @@ data class DownloadItem(
     val http: HttpInfo? = null,
 ) {
     val isLink: Boolean get() = id.startsWith(LINK_KEY)
+
+    /**
+     * deleteFiles for removing this row. An unfinished direct download always drops its `.part`
+     * and sidecar: once the row is gone nothing in the app could resume, export or delete them.
+     */
+    fun removeDeletes(requested: Boolean): Boolean = requested || (isLink && status != DownloadStatus.COMPLETED)
 
     companion object {
         const val LINK_KEY = "link:"

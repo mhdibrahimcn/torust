@@ -5,8 +5,10 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
@@ -41,6 +43,11 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-xxhdpi", application = Application::class)
 class ScreenshotTest {
+    companion object {
+        const val LAND = "w915dp-h412dp-land-xxhdpi"
+        const val NARROW = "w360dp-h800dp-xxhdpi"
+    }
+
     @get:Rule
     val rule = createComposeRule()
 
@@ -135,28 +142,109 @@ class ScreenshotTest {
         shot("04b_add_sheet_invalid")
     }
 
-    @Test
-    fun add_sheet_link() {
+    private fun openLinkSheet() {
         show(Tab.DOWNLOADS)
         container.addRequests.value = AddRequest(text = "https://ash-speed.hetzner.com/100MB.bin", origin = LinkOrigin.SHARED)
         waitForTag("linkCard")
+        rule.waitUntil(10_000) { rule.onAllNodesWithText("Resumable").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test
+    fun add_sheet_link() {
+        openLinkSheet()
         shot("04c_add_sheet_link")
     }
 
     @Test
-    fun http_detail_sheet() {
+    @Config(qualifiers = LAND)
+    fun add_sheet_link_land() {
+        openLinkSheet()
+        shot("04d_add_sheet_link_land")
+    }
+
+    private fun openBlender() {
         show(Tab.DOWNLOADS)
         rule.onNodeWithTag("download:blender-4.3.2-linux-x64.tar.xz").performClick()
         waitForTag("httpDetail")
+    }
+
+    @Test
+    fun http_detail_sheet() {
+        openBlender()
         shot("03b_http_detail_sheet")
     }
 
     @Test
+    @Config(qualifiers = LAND)
+    fun http_detail_sheet_land() {
+        openBlender()
+        shot("03c_http_detail_sheet_land")
+    }
+
+    @Test
+    fun http_detail_done() {
+        repeat(80) { repo.tick(1.0) }
+        openBlender()
+        shot("03e_http_detail_done")
+    }
+
+    /** A server without Content-Length, 123.4 MB in. */
+    private fun openSizeUnknown() {
+        val url = "https://cdn.example.org/live/stream-capture.ts"
+        repo.put(
+            DownloadItem(
+                DownloadItem.LINK_KEY + "nolength", "stream-capture.ts", "cdn.example.org", DownloadStatus.DOWNLOADING, 0.0,
+                0, (123.4 * 1024 * 1024).toLong(), (2.1 * 1024 * 1024).toLong(), 0, 0,
+                http = HttpInfo(url, "cdn.example.org", LinkOrigin.LINK, 8, resumable = false, sizeKnown = false),
+            ),
+        )
+        show(Tab.DOWNLOADS)
+        rule.onNodeWithTag("download:stream-capture.ts").performClick()
+        waitForTag("httpSoFar")
+    }
+
+    @Test
+    @Config(qualifiers = NARROW)
+    fun http_detail_size_unknown_w360() {
+        openSizeUnknown()
+        shot("03d_http_detail_size_unknown_w360")
+    }
+
+    @Test
+    @Config(qualifiers = LAND)
+    fun http_detail_size_unknown_land() {
+        openSizeUnknown()
+        shot("03f_http_detail_size_unknown_land")
+    }
+
+    @Test
+    @Config(qualifiers = LAND)
+    fun downloads_land() {
+        show(Tab.DOWNLOADS)
+        shot("02c_downloads_land")
+    }
+
+    @Test
+    @Config(qualifiers = NARROW)
+    fun downloads_w360() {
+        show(Tab.DOWNLOADS)
+        shot("02d_downloads_w360")
+    }
+
+    @Test
+    fun downloads_with_done_link() {
+        repeat(80) { repo.tick(1.0) }
+        show(Tab.DOWNLOADS)
+        shot("02e_downloads_done_link")
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h1400dp-xxhdpi")
     fun settings_direct_downloads() {
         show()
         rule.onAllNodesWithContentDescription("Settings").onFirst().performClick()
         waitForTag("httpConnections")
-        rule.onNodeWithTag("httpConnections").performScrollTo()
+        rule.onNodeWithText("Direct link speed").performScrollTo()
         shot("06b_settings_direct_downloads")
     }
 

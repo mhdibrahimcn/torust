@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -69,6 +70,11 @@ class HttpDownloadE2ETest {
     @Test
     fun downloadsInSegmentsPausesResumesFinishesAndExports() = runBlocking {
         repo.downloads.value.filter { it.http?.url == url }.forEach { repo.remove(it.id, deleteFiles = true) }
+        // The Add sheet's probe: size, ranges and the server's name, nothing queued.
+        val probe = repo.probeLink(url)
+        log("probe: $probe")
+        assertEquals(LinkProbe(url.substringAfterLast('/'), size, true, null), probe)
+        assertTrue(repo.downloads.value.none { it.http?.url == url })
         val res = repo.addLink(url)
         assertTrue("added: $res", res is AddResult.Added)
         val id = (res as AddResult.Added).id
@@ -148,6 +154,8 @@ class HttpDownloadE2ETest {
         compose.runOnUiThread { InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(compose.activity, send) }
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("linkPreview", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("linkPreview", useUnmergedTree = true).assertTextContains("Direct download · 16 connections")
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("Resumable", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithText("100 MB", useUnmergedTree = true).fetchSemanticsNodes().let { assertTrue("size shown", it.isNotEmpty()) }
         compose.onNodeWithTag("addPaused").performClick()
         compose.waitUntil(10_000) { repo.downloads.value.any { it.http?.url == url } }
         val d = repo.downloads.value.first { it.http?.url == url }

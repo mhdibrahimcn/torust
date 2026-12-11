@@ -594,3 +594,47 @@ fn http_rows_map() {
     assert_eq!(http::clean_filename(Some("  ../evil/x.bin ".into())).as_deref(), Some("x.bin"));
     assert_eq!(http::clean_filename(Some("   ".into())), None);
 }
+
+/// probe_http reads size / ranges / the server's name without queueing, and a
+/// link added without a filename is saved under the server's name (not the
+/// script's path segment).
+#[test]
+fn http_probe_and_server_name() {
+    use futures::executor::block_on;
+    const LEN: u64 = 5000;
+    let mut redirects = std::collections::HashMap::new();
+    redirects.insert("/download.php".to_string(), "/files/blob".to_string());
+    let (_srv_rt, srv) = serve(ServerCfg {
+        body: Body::Pattern { len: LEN, seed: 3 },
+        disposition: Some("attachment; filename=\"report.pdf\"".into()),
+        redirects,
+        ..Default::default()
+    });
+    let root = tmp("http-probe");
+    let e = engine_at(&root);
+
+    let p = block_on(e.probe_http(srv.url("/download.php?id=42"), 5000)).unwrap();
+    assert_eq!(p, LinkProbe { name: "report.pdf".into(), size: Some(LEN), resumable: true, error: None });
+    assert!(e.snapshot().http.is_empty(), "a probe queues nothing");
+
+    let AddResult::Added { id, .. } = block_on(e.add_http(srv.url("/download.php?id=42"), None, None, None)).unwrap() else { panic!() };
+    assert!(wait(30, || http_row(&e, &id).is_some_and(|h| h.status == DownloadStatus::Completed)), "{:?}", http_row(&e, &id));
+    let h = http_row(&e, &id).unwrap();
+    assert_eq!(h.name, "report.pdf");
+    assert_eq!(PathBuf::from(h.saved_path.unwrap()), root.join("dl").join("report.pdf"));
+
+    // No ranges, no Content-Disposition: the URL's name plus the MIME extension.
+    srv.set(|c| {
+        c.ranges = false;
+        c.disposition = None;
+        c.content_type = Some("application/pdf".into());
+    });
+    let p = block_on(e.probe_http(srv.url("/uc?export=download"), 5000)).unwrap();
+    assert_eq!((p.name.as_str(), p.size, p.resumable, p.error), ("uc.pdf", Some(LEN), false, None));
+
+    let bad = block_on(e.probe_http("ftp://x/y".into(), 5000)).unwrap();
+    assert!(bad.error.is_some() && bad.size.is_none());
+    let dead = block_on(e.probe_http("http://127.0.0.1:9/x.bin".into(), 3000)).unwrap();
+    assert!(dead.error.is_some(), "closed port: {dead:?}");
+    block_on(e.shutdown()).unwrap();
+}

@@ -113,6 +113,15 @@ class FakeTorustRepository(
         return enqueue(id, name)
     }
 
+    /** Demo probe: "100MB.bin" is 100 MB, anything else 48 MB; ranges always work. */
+    override suspend fun probeLink(url: String): dev.mhdibrahimcn.torust.LinkProbe? {
+        val p = InputParser.parse(url)
+        if (p.kind != InputKind.HTTP_URL) return dev.mhdibrahimcn.torust.LinkProbe("", null, false, "not a link")
+        val name = p.name ?: p.host ?: "download"
+        val mb = Regex("(\\d+)\\s*MB", RegexOption.IGNORE_CASE).find(name)?.groupValues?.get(1)?.toLongOrNull() ?: 48
+        return dev.mhdibrahimcn.torust.LinkProbe(name, mb * MB, true)
+    }
+
     override suspend fun addLink(url: String, fileName: String?, referrer: String?, origin: LinkOrigin): AddResult {
         val p = InputParser.parse(url)
         if (p.kind != InputKind.HTTP_URL && p.kind != InputKind.TORRENT_URL) return AddResult.Invalid("only http and https links can be downloaded")
@@ -255,6 +264,11 @@ class FakeTorustRepository(
     // ---- simulation -----------------------------------------------------------------
 
     /** Advances the simulation by [dt] seconds. Public for tests. */
+    /** Screenshot / test hook: replaces (or adds) the row with [item]'s id. */
+    fun put(item: DownloadItem) = _downloads.update { list ->
+        if (list.any { it.id == item.id }) list.map { if (it.id == item.id) item else it } else listOf(item) + list
+    }
+
     fun tick(dt: Double) {
         t++
         val finished = mutableListOf<DownloadItem>()

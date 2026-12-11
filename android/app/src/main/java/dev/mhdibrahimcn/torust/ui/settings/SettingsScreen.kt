@@ -128,11 +128,14 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, modifier: Modifier
 
         SectionHeader("Direct downloads")
         Group {
-            ListRow(Lucide.Zap, "Connections", "Per download, 1–32. More is faster on most servers", Modifier.testTag("httpConnections")) {
+            ListRow(Lucide.Link, "Connections", "Per download, 1–32. More is faster on most servers", Modifier.testTag("httpConnections")) {
                 Stepper(engine?.httpConnections ?: Settings.DEFAULT_HTTP_CONNECTIONS, vm::setHttpConnections, min = 1, max = Settings.MAX_HTTP_CONNECTIONS)
             }
             Divider()
-            ChoiceRow(Lucide.Gauge, "Speed limit", HTTP_LIMITS, engine?.httpSpeedLimit ?: 0L, vm::setHttpSpeedLimit)
+            ChoiceRow(
+                Lucide.Gauge, "Direct link speed", HTTP_LIMITS, engine?.httpSpeedLimit ?: 0L, vm::setHttpSpeedLimit,
+                supporting = "All links together. Torrents use Speed limits above",
+            )
         }
 
         SectionHeader("Seeding")
@@ -293,12 +296,15 @@ private fun NavRow(icon: ImageVector, title: String, supporting: String, onClick
 }
 
 @Composable
-private fun <T> ChoiceRow(icon: ImageVector, title: String, options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit) {
+private fun <T> ChoiceRow(icon: ImageVector, title: String, options: List<Pair<T, String>>, value: T, onChange: (T) -> Unit, supporting: String? = null) {
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             RowTile(icon, TColors.surface3, TColors.tan, size = 40.dp)
             Spacer(Modifier.width(14.dp))
-            Text(title, style = TType.bodyLarge, color = TColors.text1)
+            Column {
+                Text(title, style = TType.bodyLarge, color = TColors.text1)
+                if (supporting != null) Text(supporting, style = TType.bodySmall, color = TColors.text2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
         }
         Spacer(Modifier.height(10.dp))
         Segments(options.map { SegItem(it.first, it.second, null) }, value, onChange, Modifier.padding(start = 54.dp), fill = true)

@@ -208,6 +208,17 @@ pub struct HttpDownload {
     pub completed_at: Option<i64>,
 }
 
+/// `TorustEngine::probe_http`: what a link would download, for the add
+/// preview. `error` is set (and the rest empty) when the server could not be
+/// asked; the link may still be added.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct LinkProbe {
+    pub name: String,
+    pub size: Option<u64>,
+    pub resumable: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
 pub struct Snapshot {
     pub downloads: Vec<DownloadItem>,

@@ -207,7 +207,7 @@ private fun LinkCard(s: AddUiState) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    s.linkFileName ?: p.host ?: "Download",
+                    s.linkTitle,
                     style = TType.bodyLarge.copy(fontWeight = FontWeight.Bold),
                     color = TColors.text1, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
@@ -231,11 +231,39 @@ private fun LinkCard(s: AddUiState) {
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("linkPreview"),
             )
         }
-        Text(
-            "The size is checked when it starts. Pausing keeps the progress when the server allows it.",
-            style = TType.bodySmall, color = TColors.text2,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
-        )
+        // What the server said (spec 3.4 state 7): size, resumable, room on the phone.
+        val probe = s.linkProbe
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp).testTag("linkProbe"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when {
+                probe == null -> {
+                    WavyProgress(Modifier.width(48.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("Checking the size…", style = TType.bodySmall, color = TColors.text2, maxLines = 1)
+                }
+                probe.error != null -> Text(
+                    "Size unknown: the server will tell when it starts",
+                    style = TType.bodySmall, color = TColors.text2, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                else -> {
+                    Text(
+                        probe.size?.let { Fmt.bytes(it) } ?: "Size unknown",
+                        style = TType.bodyMedium.merge(TType.num).copy(fontWeight = FontWeight.SemiBold),
+                        color = if (s.notEnoughSpace) TColors.red else if (probe.size != null) TColors.text1 else TColors.text2,
+                        maxLines = 1, softWrap = false,
+                    )
+                    Text(" · ", style = TType.bodySmall, color = TColors.text2)
+                    Text(
+                        if (probe.resumable) "Resumable" else "Not resumable: pausing starts over",
+                        style = TType.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (probe.resumable) TColors.tan else TColors.text2,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            }
+        }
     }
 }
 

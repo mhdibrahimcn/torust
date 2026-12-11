@@ -42,6 +42,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
+/** Passes everything to [inner] and records the arguments of addLink / remove. */
+class RecordingRepo(private val inner: TorustRepository) : TorustRepository by inner {
+    val addLinkNames = mutableListOf<String?>()
+    val removes = mutableListOf<Pair<String, Boolean>>()
+    override suspend fun addLink(url: String, fileName: String?, referrer: String?, origin: LinkOrigin): AddResult {
+        addLinkNames += fileName
+        return inner.addLink(url, fileName, referrer, origin)
+    }
+    override suspend fun remove(id: String, deleteFiles: Boolean) {
+        removes += id to deleteFiles
+        inner.remove(id, deleteFiles)
+    }
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 abstract class VmTest {
     protected val dispatcher = StandardTestDispatcher()
@@ -279,6 +293,38 @@ class DownloadsViewModelTest : VmTest() {
         advanceUntilIdle()
         assertTrue(repo.downloads.value.none { it.id == link.id })
     }
+
+    @Test
+    fun swipeRemovingUnfinishedLinkDeletesItsPartialData() = test {
+        val rec = RecordingRepo(repo)
+        val vm = DownloadsViewModel(rec)
+        advanceUntilIdle()
+        val link = repo.downloads.value.first { it.isLink }
+        val torrent = repo.downloads.value.first { !it.isLink && it.status == DownloadStatus.PAUSED }
+        vm.togglePause(link.id)
+        advanceUntilIdle()
+        vm.remove(link.id)
+        vm.commitRemove(link.id)
+        vm.remove(torrent.id)
+        vm.commitRemove(torrent.id)
+        advanceUntilIdle()
+        assertEquals(listOf(link.id to true, torrent.id to false), rec.removes)
+    }
+
+    @Test
+    fun finishedLinksHaveADoneSegment() = test {
+        val vm = DownloadsViewModel(repo)
+        advanceUntilIdle()
+        assertEquals(0, vm.state.value.doneCount)
+        repeat(80) { repo.tick(1.0) }
+        advanceUntilIdle()
+        val s = vm.state.value
+        assertEquals(1, s.doneCount)
+        vm.setFilter(DownloadFilter.DONE)
+        advanceUntilIdle()
+        assertEquals(listOf("blender-4.3.2-linux-x64.tar.xz"), vm.state.value.items.map { it.name })
+        assertFalse(DownloadFilter.DONE.always)
+    }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -346,6 +392,42 @@ class AddViewModelTest : VmTest() {
         // Three downloads already run (max 3): it waits its turn like a torrent would.
         assertEquals(DownloadStatus.QUEUED, d.status)
         job.cancel()
+    }
+
+    @Test
+    fun linkIsAddedWithoutANameSoTheServerNamesIt() = test {
+        val rec = RecordingRepo(repo)
+        val vm = AddViewModel(rec)
+        vm.open(null)
+        advanceUntilIdle()
+        vm.paste("https://example.com/download.php?id=42")
+        advanceUntilIdle()
+        assertEquals("download.php", vm.state.value.linkFileName)
+        vm.submit(paused = false)
+        advanceUntilIdle()
+        assertEquals(listOf<String?>(null), rec.addLinkNames)
+    }
+
+    @Test
+    fun linkPreviewShowsProbedSizeAndBlocksWhenItDoesNotFit() = test {
+        val vm = AddViewModel(repo, freeBytes = { 50L * 1024 * 1024 })
+        vm.open(null)
+        advanceUntilIdle()
+        vm.paste("https://ash-speed.hetzner.com/100MB.bin")
+        assertTrue("probing first", vm.state.value.probing)
+        advanceUntilIdle()
+        val s = vm.state.value
+        assertEquals(100L * 1024 * 1024, s.linkProbe?.size)
+        assertTrue(s.linkProbe!!.resumable)
+        assertTrue(s.notEnoughSpace)
+        assertFalse(s.canSubmit)
+        // A different link drops the old probe at once.
+        vm.setText("https://ash-speed.hetzner.com/10MB.bin")
+        assertNull(vm.state.value.linkProbe)
+        assertFalse(vm.state.value.notEnoughSpace)
+        advanceUntilIdle()
+        assertEquals(10L * 1024 * 1024, vm.state.value.linkProbe?.size)
+        assertTrue(vm.state.value.canSubmit)
     }
 
     @Test
