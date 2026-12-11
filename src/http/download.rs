@@ -390,6 +390,50 @@ fn write_at(f: &std::fs::File, mut buf: &[u8], mut off: u64) -> std::io::Result<
     Ok(())
 }
 
+/// Make the .part sparse before it is sized, so NTFS does not zero-fill up
+/// to each far-offset segment write (a full extra write of the file for
+/// multi-connection downloads). Best effort; other filesystems already
+/// leave holes.
+#[cfg(windows)]
+fn set_sparse(f: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            device: *mut std::ffi::c_void,
+            code: u32,
+            in_buf: *const std::ffi::c_void,
+            in_len: u32,
+            out_buf: *mut std::ffi::c_void,
+            out_len: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let mut returned = 0u32;
+    // SAFETY: a valid open file handle; no buffers; synchronous call.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle().cast(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        tracing::debug!(target: "torust::http", "sparse .part: {}", std::io::Error::last_os_error());
+    }
+}
+
+#[cfg(not(windows))]
+fn set_sparse(_f: &std::fs::File) {}
+
 // --- names in use ------------------------------------------------------------
 
 fn reserved() -> &'static Mutex<HashSet<PathBuf>> {
@@ -1879,6 +1923,7 @@ async fn attempt(
                 let p = part.clone();
                 let file = blocking(move || {
                     let f = open_part(&p, true)?;
+                    set_sparse(&f);
                     f.set_len(total)?;
                     Ok(f)
                 })
