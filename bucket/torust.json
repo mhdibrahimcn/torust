@@ -1,0 +1,47 @@
+{
+    "version": "0.3.0",
+    "description": "Torrent search and downloads, plus fast direct downloads: desktop app and terminal app.",
+    "homepage": "https://github.com/mhdibrahimcn/torust",
+    "license": "MIT",
+    "notes": "Run 'torust-gui' or open torust from the Start menu; 'torust' is the terminal app.",
+    "architecture": {
+        "64bit": {
+            "url": [
+                "https://github.com/mhdibrahimcn/torust/releases/download/v0.3.0/torust-gui-x86_64-pc-windows-msvc.zip",
+                "https://github.com/mhdibrahimcn/torust/releases/download/v0.3.0/torust-x86_64-pc-windows-msvc.zip"
+            ],
+            "hash": [
+                "53accbdec608ddf84b746e3e6d9fb9f0029429b82de62cc2d9c05cf8dcf60113",
+                "3422573d4e17b9bbb9a13053e4a6c0cfd29ad1f9a245709feeb80c7c40019d20"
+            ],
+            "extract_dir": [
+                "torust-gui-x86_64-pc-windows-msvc",
+                "torust-x86_64-pc-windows-msvc"
+            ]
+        }
+    },
+    "bin": [
+        "torust.exe",
+        "torust-gui.exe"
+    ],
+    "shortcuts": [
+        [
+            "torust-gui.exe",
+            "torust"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": [
+                    "https://github.com/mhdibrahimcn/torust/releases/download/v$version/torust-gui-x86_64-pc-windows-msvc.zip",
+                    "https://github.com/mhdibrahimcn/torust/releases/download/v$version/torust-x86_64-pc-windows-msvc.zip"
+                ],
+                "hash": {
+                    "url": "https://github.com/mhdibrahimcn/torust/releases/download/v$version/SHA256SUMS"
+                }
+            }
+        }
+    }
+}

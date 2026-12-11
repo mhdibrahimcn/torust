@@ -307,6 +307,14 @@ jobs:
 
           Windows: \`torust-setup-*-x64.exe\` installs the desktop app and \`torust.exe\` (on your PATH) together; see Desktop app below. Or unzip \`torust-x86_64-pc-windows-msvc.zip\` and put \`torust.exe\` on your PATH yourself.
 
+          **Windows** (PowerShell; run it again to update):
+
+          \`\`\`powershell
+          irm https://mhdibrahimcn.github.io/torust/install.ps1 | iex
+          \`\`\`
+
+          Or with Scoop: \`scoop bucket add torust https://github.com/mhdibrahimcn/torust\`, then \`scoop install torust/torust\` (\`scoop update torust\` later).
+
           Verify downloads with \`SHA256SUMS\` (\`sha256sum -c SHA256SUMS --ignore-missing\`).
           NOTES
           if [ -n "$(find dist -name 'torust-gui*' -print -quit)" ]; then
@@ -344,3 +352,59 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*
+
+  # ---------------------------------------------------------------- package managers
+  # After the release is out: point the Scoop manifest (bucket/torust.json) at
+  # it, send it to winget, then install it the Windows ways to check.
+  scoop:
+    name: Scoop manifest
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && !contains(github.event.inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+      - name: Bump bucket/torust.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$RUNNER_TEMP"
+          python3 packaging/scoop/bump.py "$TAG" "$RUNNER_TEMP/SHA256SUMS"
+          git add bucket/torust.json
+          if git diff --cached --quiet; then echo "manifest already at $TAG"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "scoop: torust $TAG"
+          for _ in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          exit 1
+
+  winget:
+    name: winget (pull request to microsoft/winget-pkgs)
+    needs: publish
+    # Off until the first version is in winget-pkgs (sent by hand with
+    # packaging/winget/make-manifests.py); then set the repository variable
+    # WINGET=on and the secret WINGET_TOKEN (classic token, public_repo).
+    if: ${{ !cancelled() && needs.publish.result == 'success' && vars.WINGET == 'on' && !contains(github.event.inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: mhdibrahimcn.torust
+          installers-regex: 'torust-setup-.*-x64\.exe$'
+          release-tag: ${{ env.TAG }}
+          token: ${{ secrets.WINGET_TOKEN }}
+
+  windows-install:
+    name: Windows install check
+    needs: scoop
+    if: ${{ !cancelled() && needs.scoop.result == 'success' }}
+    uses: ./.github/workflows/windows-install.yml
+    with:
+      tag: ${{ github.event.inputs.tag || github.ref_name }}
+      ref: main

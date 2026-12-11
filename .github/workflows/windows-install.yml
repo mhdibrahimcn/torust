@@ -1,0 +1,99 @@
+name: Windows install
+
+# Checks the Windows ways to install and update torust against a published
+# release: docs/install.ps1 (the one-line command, from Windows PowerShell
+# 5.1, PowerShell 7 and cmd) and the Scoop manifest in bucket/. Runs when they
+# change, and from the release workflow after each release.
+on:
+  push:
+    paths: [docs/install.ps1, bucket/**, packaging/scoop/**, .github/workflows/windows-install.yml]
+  pull_request:
+    paths: [docs/install.ps1, bucket/**, packaging/scoop/**, .github/workflows/windows-install.yml]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release to install, e.g. v0.5.0 (empty = latest)"
+        required: false
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: false
+      ref:
+        description: "Branch to take install.ps1 and bucket/ from (the release workflow passes main, where the Scoop bump lands)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  TORUST_VERSION: ${{ inputs.tag }}
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  install-ps1:
+    name: install.ps1
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Dry runs
+        shell: powershell
+        run: |
+          $env:TORUST_DRY_RUN = '1'
+          Get-Content -Raw docs\install.ps1 | Invoke-Expression
+          $env:TORUST_CLI = '1'
+          Get-Content -Raw docs\install.ps1 | Invoke-Expression
+
+      - name: Desktop app (Windows PowerShell 5.1, as users run it)
+        shell: powershell
+        run: |
+          Get-Content -Raw docs\install.ps1 | Invoke-Expression
+          $k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1D2C3A-8B7E-4F5A-9C21-7D3E0B9A4C55}_is1'
+          "installed $($k.DisplayVersion) at $($k.InstallLocation)"
+          if (-not (Test-Path "$($k.InstallLocation)\torust-gui.exe")) { throw 'torust-gui.exe missing' }
+          & "$($k.InstallLocation)\torust.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'torust --version failed' }
+          # A second run is the update path: same version = nothing to do.
+          $out = Get-Content -Raw docs\install.ps1 | Invoke-Expression 6>&1 | Out-String
+          $out
+          if ($out -notmatch 'up to date') { throw 'second run did not say up to date' }
+
+      - name: Terminal app only (PowerShell 7)
+        shell: pwsh
+        run: |
+          $env:TORUST_CLI = '1'
+          $env:TORUST_INSTALL_DIR = "$env:RUNNER_TEMP\torust-bin"
+          Get-Content -Raw docs\install.ps1 | Invoke-Expression
+          & "$env:RUNNER_TEMP\torust-bin\torust.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'torust --version failed' }
+          $p = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($p -notlike "*$env:RUNNER_TEMP\torust-bin*") { throw 'not added to the user PATH' }
+
+      - name: From cmd
+        shell: cmd
+        run: |
+          set TORUST_FORCE=1
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content -Raw docs\install.ps1 | Invoke-Expression"
+
+  scoop:
+    name: Scoop manifest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - name: scoop install from bucket/torust.json
+        shell: powershell
+        run: |
+          Invoke-RestMethod -Uri https://get.scoop.sh -OutFile "$env:RUNNER_TEMP\get-scoop.ps1"
+          & "$env:RUNNER_TEMP\get-scoop.ps1" -RunAsAdmin
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          scoop install .\bucket\torust.json
+          if ($LASTEXITCODE -ne 0) { throw 'scoop install failed' }
+          torust --version
+          if ($LASTEXITCODE -ne 0) { throw 'torust --version failed' }
+          if (-not (Get-Command torust-gui -ErrorAction SilentlyContinue)) { throw 'torust-gui shim missing' }

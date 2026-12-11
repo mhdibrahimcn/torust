@@ -49,8 +49,8 @@ case "$os" in
     Linux) os_part="unknown-linux-gnu" ;;
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
         say "Windows detected. This script installs on macOS and Linux only."
-        say "Download torust-x86_64-pc-windows-msvc.zip from:"
-        say "  https://github.com/${REPO}/releases/latest"
+        say "In PowerShell, run:"
+        say "  irm https://mhdibrahimcn.github.io/torust/install.ps1 | iex"
         exit 1
         ;;
     *) err "unsupported OS: $os (supported: macOS, Linux; see https://github.com/${REPO}/releases)" ;;
