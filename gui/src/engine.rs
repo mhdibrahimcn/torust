@@ -99,7 +99,7 @@ pub fn start_http() -> Task<Message> {
         let cfg = tokio::task::spawn_blocking(HttpConfig::from_config).await.unwrap_or_else(|_| HttpConfig::from_config());
         let m = HttpManager::start(cfg);
         // Magnets from the browser extension open the picker like any link.
-        m.watch_inbox_with(|url| crate::links::post(vec![url]));
+        m.watch_inbox_with(crate::links::post_claim);
         Message::HttpReady(HttpHandle(m))
     })
 }
@@ -156,8 +156,12 @@ fn link_events() -> impl Stream<Item = Message> {
     iced::stream::channel(16, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
         let Some(mut rx) = crate::links::take_receiver() else { return };
         tokio::spawn(crate::links::serve());
-        while let Some(batch) = rx.recv().await {
-            if out.send(Message::LinksOpened(batch)).await.is_err() {
+        while let Some(posted) = rx.recv().await {
+            let msg = match posted {
+                crate::links::Posted::Links(batch) => Message::LinksOpened(batch),
+                crate::links::Posted::Inbox(url, ack) => Message::InboxLink(url, ack),
+            };
+            if out.send(msg).await.is_err() {
                 break;
             }
         }
@@ -754,6 +758,10 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
                 let r = tokio::task::spawn_blocking(crate::links::register_handlers).await.unwrap_or_else(|e| Err(e.to_string()));
                 Message::HandlersDone(r)
             })
+        }
+        Effect::InboxDone(ack) => {
+            ack.done();
+            Task::none()
         }
         Effect::Raise => iced::window::latest().and_then(iced::window::gain_focus),
     }

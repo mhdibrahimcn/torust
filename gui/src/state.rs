@@ -526,6 +526,9 @@ pub enum Message {
     HttpItems(Vec<HttpItem>, Instant),
     // links opened from outside
     LinksOpened(Vec<String>),
+    /// A magnet from the browser extension; its inbox file goes once the
+    /// link was taken (not when the rate limit dropped it).
+    InboxLink(String, crate::links::InboxAck),
     IncomingAdd,
     IncomingAddAll,
     IncomingSkip,
@@ -623,6 +626,8 @@ pub enum Effect {
     RemoveHistory(String),
     ClearHistory,
     Search { generation: u64, query: String },
+    /// Delete the inbox file of a browser-extension link the app took.
+    InboxDone(crate::links::InboxAck),
     /// Read a torrent's file list for the picker (abortable).
     Preview { gen: u64, source: PickSource },
     /// Stop a running preview (the picker closed).
@@ -1219,7 +1224,8 @@ impl State {
 
     /// Links from argv, a second launch or the OS: each valid one waits for
     /// "Add download?"; bad ones and a flood past the rate limit are dropped.
-    fn links_opened(&mut self, batch: Vec<String>, now: Instant, out: &mut Vec<Effect>) {
+    /// Returns how many the rate limit dropped.
+    fn links_opened(&mut self, batch: Vec<String>, now: Instant, out: &mut Vec<Effect>) -> usize {
         out.push(Effect::Raise);
         while self.link_times.front().is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(60)) {
             self.link_times.pop_front();
@@ -1246,6 +1252,7 @@ impl State {
         if dropped > 0 {
             out.push(self.toast(format!("Too many links at once: {dropped} ignored"), true));
         }
+        dropped
     }
 
     /// Ease the drawn progress toward the real one (~150ms time constant).
@@ -1495,6 +1502,12 @@ impl State {
             Message::HttpItems(items, at) => self.apply_http(items, at),
             Message::LinksOpened(batch) => {
                 self.links_opened(batch, Instant::now(), &mut out);
+                self.pump_incoming(&mut out);
+            }
+            Message::InboxLink(url, ack) => {
+                if self.links_opened(vec![url], Instant::now(), &mut out) == 0 {
+                    out.push(Effect::InboxDone(ack));
+                }
                 self.pump_incoming(&mut out);
             }
             Message::IncomingAdd => {
@@ -2688,6 +2701,36 @@ mod tests {
         s.update(Message::LinksOpened(batch));
         assert_eq!(s.incoming.len(), LINKS_PER_MINUTE);
         assert!(s.toasts.last().unwrap().text.contains("10 ignored"));
+    }
+
+    #[test]
+    fn extension_magnets_leave_the_inbox_only_once_taken() {
+        use torust::http::{inbox, DownloadRequest};
+        let dir = std::env::temp_dir().join(format!("torust-gui-inbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let magnet = format!("magnet:?xt=urn:btih:{HASH}&dn=Pack");
+        let claim = || {
+            inbox::push_in(&dir, &DownloadRequest::new(magnet.clone())).unwrap();
+            crate::links::InboxAck::new(inbox::drain_claims_in(&dir).pop().unwrap())
+        };
+        let claims = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".claim-")).count();
+        let mut s = st();
+        // taken: it opens the picker and its inbox file goes
+        let ack = claim();
+        let fx = s.update(Message::InboxLink(magnet.clone(), ack.clone()));
+        assert!(fx.contains(&Effect::InboxDone(ack.clone())));
+        assert!(s.picker.is_some());
+        ack.done();
+        assert_eq!(claims(), 0);
+        // past the rate limit: the user is told and the file stays for later
+        s.update(Message::LinksOpened((0..LINKS_PER_MINUTE).map(|i| format!("https://a.example/{i}.zip")).collect()));
+        let ack = claim();
+        let fx = s.update(Message::InboxLink(magnet.clone(), ack.clone()));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::InboxDone(_))));
+        assert!(s.toasts.last().unwrap().text.contains("1 ignored"));
+        drop(ack);
+        assert_eq!(claims(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

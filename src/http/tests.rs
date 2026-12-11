@@ -625,6 +625,34 @@ async fn inbox_watch_feeds_requests() {
     assert_eq!(claims(), 0);
 }
 
+#[tokio::test]
+async fn inbox_magnets_stay_until_the_app_takes_them() {
+    let root = temp_dir("inbox-magnet");
+    let dir = root.join("inbox");
+    let m = HttpManager::start(HttpConfig::under(&root));
+    let (tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    m.feed_from(inbox::watch_in(dir.clone()), move |c| {
+        let _ = tx.send(c);
+    });
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    inbox::push_in(&dir, &DownloadRequest::new(magnet)).unwrap();
+    let c = tokio::time::timeout(Duration::from_secs(5), got.recv()).await.unwrap().unwrap();
+    assert_eq!(c.request.url, magnet);
+    assert!(m.items().is_empty(), "a magnet is not an HTTP download");
+    let files = || std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".claim-")).count();
+    // not taken yet (the app dropped it or quit): the claim file stays and
+    // is read again once stale
+    assert_eq!(files(), 1);
+    drop(c);
+    assert_eq!(files(), 1);
+    inbox::push_in(&dir, &DownloadRequest::new(magnet)).unwrap();
+    let c = tokio::time::timeout(Duration::from_secs(5), got.recv()).await.unwrap().unwrap();
+    assert_eq!(files(), 2);
+    c.done();
+    assert_eq!(files(), 1, "only the taken one is gone");
+    m.shutdown().await;
+}
+
 #[test]
 fn browser_manifests() {
     let id = browser::extension_id_from_key(browser::EXTENSION_PUBLIC_KEY).unwrap();
