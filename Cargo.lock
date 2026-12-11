@@ -7577,14 +7577,17 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures",
+ "hex",
  "parking_lot 0.12.5",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "torust",
  "tracing",
  "uniffi",
+ "url",
 ]
 
 [[package]]
