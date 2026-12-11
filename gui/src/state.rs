@@ -479,6 +479,17 @@ pub struct RowMenu {
     pub at: (f32, f32),
 }
 
+/// The inspector's Files tab: per-file progress of one torrent, read from
+/// the engine only while the tab is on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileTab {
+    pub id: String,
+    /// None = no metadata yet (a magnet still asking peers).
+    pub list: Option<FileList>,
+    /// Per file: bytes arrived since the last read (its bar glints).
+    pub moving: Vec<bool>,
+}
+
 /// Keep awake lets go after this long without a byte downloaded.
 pub const AWAKE_IDLE: Duration = Duration::from_secs(180);
 
@@ -560,6 +571,16 @@ pub fn http_status(s: HttpStatus) -> DownloadStatus {
 pub fn http_name(it: &HttpItem) -> String {
     let n = it.name.clone().or_else(|| it.request.filename.clone()).unwrap_or_else(|| crate::links::url_name(it.url()));
     crate::links::display_safe(&n)
+}
+
+/// Files that got bytes since the last read (same list order; a new or
+/// different list has none moving yet).
+fn files_moving(before: Option<&FileList>, now: &FileList) -> Vec<bool> {
+    now.files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| before.and_then(|b| b.files.get(i)).is_some_and(|b| b.path == f.path && f.done > b.done && f.done < f.size))
+        .collect()
 }
 
 /// A direct download's progress for its bar (finished = full, unknown size = 0).
@@ -807,6 +828,8 @@ pub enum Message {
     MenuClose,
     /// A menu item: close the menu, then run it.
     MenuPick(Box<Message>),
+    /// A torrent's per-file progress for the Files tab.
+    Files(String, Option<FileList>),
 }
 
 /// Side effects requested by `update`; executed by the app shell.
@@ -854,6 +877,8 @@ pub enum Effect {
     ApplyTransfer { old: Box<Transfer>, new: Box<Transfer> },
     SetAltSpeed(bool),
     SetTorrentLimits { id: String, limits: SpeedLimits },
+    /// Read a torrent's per-file progress (the Files tab is on screen).
+    FileProgress(String),
     /// Hash a torrent's data again.
     Recheck(String),
     /// Every download finished: quit, sleep or shut down (after the countdown).
@@ -1023,6 +1048,10 @@ pub struct State {
     /// Downloads the engine runs at once (0 = no limit), for a resume's
     /// first guess at Downloading or Queued.
     pub run_max: usize,
+    /// The Files tab's list, while that tab is on screen.
+    pub files: Option<FileTab>,
+    /// The torrent whose files were last asked for.
+    files_asked: Option<String>,
 }
 
 impl State {
@@ -1106,6 +1135,8 @@ impl State {
             pointer: (0.0, 0.0),
             refused: vec![],
             run_max,
+            files: None,
+            files_asked: None,
         }
     }
 
@@ -1881,6 +1912,28 @@ impl State {
         self.starting.retain(|p| now.saturating_duration_since(p.at) < motion::STARTING_MAX);
     }
 
+    /// The torrent whose Files tab is on screen.
+    pub fn files_tab(&self) -> Option<&str> {
+        if self.view != View::Downloads || self.tab != InspTab::Files || self.window_hidden {
+            return None;
+        }
+        self.selected_item().map(|i| i.id.as_str())
+    }
+
+    /// Per-file progress is read only for the torrent whose Files tab is on
+    /// screen: when the tab shows up, then with each engine snapshot. The
+    /// list is dropped when the tab goes away.
+    fn ask_files(&mut self, tick: bool, out: &mut Vec<Effect>) {
+        let want = self.files_tab().map(str::to_string);
+        if self.files.as_ref().is_some_and(|f| Some(&f.id) != want.as_ref()) {
+            self.files = None;
+        }
+        if let Some(id) = want.as_ref().filter(|w| tick || self.files_asked.as_ref() != Some(*w)) {
+            out.push(Effect::FileProgress(id.clone()));
+        }
+        self.files_asked = want;
+    }
+
     /// Adds just asked for get their "Starting…" row at once (not when
     /// they can't run: demo, a failed engine, direct downloads still
     /// starting).
@@ -2218,8 +2271,10 @@ impl State {
 
     pub fn update(&mut self, msg: Message) -> Vec<Effect> {
         let counting = self.finish.is_some();
+        let tick = matches!(msg, Message::Snapshot(_));
         let mut out = self.update_msg(msg);
         self.note_starting(&out);
+        self.ask_files(tick, &mut out);
         // The countdown just started: the window may be in the tray or behind
         // another app, so bring it up and say so where it shows.
         if let (false, Some(f)) = (counting, self.finish) {
@@ -3041,6 +3096,13 @@ impl State {
                 }
             }
             Message::MenuClose => self.menu = None,
+            Message::Files(id, list) => {
+                if self.files_tab() == Some(id.as_str()) {
+                    let before = self.files.take().filter(|f| f.id == id).and_then(|f| f.list);
+                    let moving = list.as_ref().map(|l| files_moving(before.as_ref(), l)).unwrap_or_default();
+                    self.files = Some(FileTab { id, list, moving });
+                }
+            }
             Message::MenuPick(m) => {
                 self.menu = None;
                 out = self.update_msg(*m);
@@ -3472,6 +3534,47 @@ mod tests {
         s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.98, 5_000)], t0));
         s.update(list(vec![], vec![h], t0 + Duration::from_secs(1)));
         assert!(s.finishing.is_empty());
+    }
+
+    #[test]
+    fn file_progress_is_read_only_while_the_files_tab_shows() {
+        let asks = |fx: &[Effect]| fx.iter().filter(|e| matches!(e, Effect::FileProgress(_))).count();
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let items = || vec![item("a", DownloadStatus::Downloading, 0.3, 5), item("b", DownloadStatus::Paused, 0.5, 0)];
+        let mut s = st();
+        s.update(snap(items(), t0));
+        s.update(Message::Select("a".into()));
+        assert_eq!(asks(&s.update(snap(items(), at(1)))), 0, "Speed tab: never read");
+        // opening Files reads at once, then once per engine snapshot
+        assert_eq!(s.update(Message::Tab(InspTab::Files)), vec![Effect::FileProgress("a".into())]);
+        assert_eq!(asks(&s.update(Message::Hover("b".into()))), 0);
+        assert_eq!(asks(&s.update(snap(items(), at(2)))), 1);
+        // the next list shows which files got bytes since the last
+        let f = |path: &str, done, selected| FileProgress { path: path.into(), size: 100, done, selected };
+        let l = |d| Some(FileList { files: vec![f("x/1.mkv", d, true), f("2.nfo", 100, true), f("3.txt", 0, false)], total: 3 });
+        s.update(Message::Files("a".into(), l(10)));
+        assert_eq!(s.files.as_ref().unwrap().moving, vec![false; 3]);
+        s.update(Message::Files("a".into(), l(40)));
+        assert_eq!(s.files.as_ref().unwrap().moving, vec![true, false, false]);
+        // a late answer for another torrent is dropped
+        s.update(Message::Files("b".into(), l(50)));
+        assert_eq!(s.files.as_ref().unwrap().id, "a");
+        // another torrent: read at once, the old list not shown for it
+        assert_eq!(s.update(Message::Select("b".into())), vec![Effect::FileProgress("b".into())]);
+        assert!(s.files.is_none());
+        s.update(Message::Files("b".into(), None));
+        assert!(s.files.as_ref().is_some_and(|f| f.id == "b" && f.list.is_none()), "no metadata yet");
+        // another tab, view or a closed inspector: no reads, the list dropped
+        s.update(Message::Tab(InspTab::Peers));
+        assert!(s.files.is_none());
+        assert_eq!(asks(&s.update(snap(items(), at(3)))), 0);
+        assert_eq!(asks(&s.update(Message::Tab(InspTab::Files))), 1);
+        s.update(Message::Nav(View::History));
+        assert_eq!(asks(&s.update(snap(items(), at(4)))), 0);
+        assert_eq!(asks(&s.update(Message::Nav(View::Downloads))), 1);
+        s.update(Message::CloseInspector);
+        assert_eq!(asks(&s.update(snap(items(), at(5)))), 0);
     }
 
     #[test]

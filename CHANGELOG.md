@@ -7,6 +7,7 @@
 - **Right-click a download** (desktop app, torrents and direct downloads): Pause or Resume, Speed limit…, Open folder, Copy magnet or link, Remove. Esc or a click outside closes it.
 - **A torrent's own speed cap shows on its row** as a small tag, for example "↓ 2 MB/s ↑ 256 KB/s" (only the directions it caps).
 - **Motion effects** (Settings > System, on by default): turn off the motion below; numbers and bars still update.
+- **Progress per file** (desktop app, torrent details > Files): every file of the torrent with its size, its own bar and percent; files left out when adding say "Skipped". Long lists scroll inside the tab; a torrent with more than 200 files lists the first 200 and "+N more". It is read only while the tab is open.
 
 ### Faster
 

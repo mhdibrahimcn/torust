@@ -15,6 +15,7 @@ use iced::{Alignment, Color, Element, Font, Length, Padding};
 use torust::types::*;
 use torust::util::format::{format_bytes_per_sec, format_eta_short, format_relative};
 
+mod files;
 mod fx;
 mod http;
 mod integration;
@@ -1335,25 +1336,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
 
     let tab_body: El<'a> = match s.tab {
         InspTab::Speed => speed_chart(s, &it.id, s.shown_speed(&it.id, it.speed)),
-        InspTab::Files => {
-            let n = it.files.unwrap_or(1);
-            column![
-                container(
-                    row![
-                        icon_w(picker::file_icon(&it.name), 15.0, TEXT3, 1.9),
-                        one_line(clip(&it.name, 30), 13.0, TEXT, INTER_MEDIUM).width(FILL),
-                        one_line(size(it.total_bytes), 13.0, TEXT2, INTER),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                )
-                .padding([12, 14])
-                .style(theme::well(R_MD)),
-                t(if n > 1 { format!("{n} files in this torrent") } else { "Single-file torrent".to_string() }, 12.5, TEXT3),
-            ]
-            .spacing(10)
-            .into()
-        }
+        InspTab::Files => files::files_body(s, it, fill_color(status_fill(it.status, true)), lv.glint),
         InspTab::Peers => kv_list(vec![
             kv("Connected", row![health_bars(it.peers), kv_text(it.peers.to_string())].spacing(8).align_y(Alignment::Center).into()),
             kv("Listen port", kv_text(s.net.listen_port.map(|p| p.to_string()).unwrap_or_else(|| "—".into()))),

@@ -236,6 +236,21 @@ fn motion_shots(dir: &std::path::Path) {
     s.rolls.get_mut(&b).unwrap().glint = 0.3;
     render("motion-glint", &s, dir);
 
+    // the Files tab: a bar per file, the film glinting (it got bytes since
+    // the last read), the extras done, the sample left out
+    let (sel, tab) = (s.selected.clone(), s.tab);
+    s.selected = Some(b.clone());
+    s.update(Message::Tab(InspTab::Files));
+    let mut list = demo::files(&b);
+    s.update(Message::Files(b.clone(), list.clone()));
+    if let Some(f) = list.as_mut().and_then(|l| l.files.first_mut()) {
+        f.done += 6 * 1024 * 1024;
+    }
+    s.update(Message::Files(b.clone(), list));
+    render("motion-files-tab", &s, dir);
+    (s.selected, s.tab) = (sel, tab);
+    s.files = None;
+
     // just resumed: no byte yet, 3 peers connected of 9 found
     let keep = s.items.clone();
     if let Some(it) = s.items.iter_mut().find(|i| i.id == a) {

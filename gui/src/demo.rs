@@ -189,14 +189,8 @@ fn wave(n: usize, base: f32, amp: f32, seed: f32, end: f32) -> VecDeque<f32> {
         .collect()
 }
 
-pub fn state() -> State {
-    let prefs = Prefs {
-        recent: vec!["fedora 43".into(), "sintel".into(), "debian dvd".into(), "public domain noir".into()],
-        vpn_interface: Some("wg0".into()),
-        ..Prefs::default()
-    };
-    let mut s = State::new(prefs, sources(), EngineState::Demo);
-    let items = vec![
+fn items() -> Vec<QueueItem> {
+    vec![
         item(1, "ubuntu-26.04-desktop-amd64.iso", "tpb-movies", DownloadStatus::Downloading, 0.64, gb(5.91), 18 * MB, 38, 4),
         item(2, "Big Buck Bunny (2008) 2160p 60fps", "yts", DownloadStatus::Downloading, 0.87, gb(4.23), 4 * MB + 100 * 1024, 21, 9),
         item(3, "debian-13.2.0-amd64-DVD-1.iso", "tpb-movies", DownloadStatus::Queued, 0.0, gb(3.98), 0, 0, 12),
@@ -206,7 +200,35 @@ pub fn state() -> State {
             f.error = Some("Disk full: 410 MB short on Media".into());
             f
         },
-    ];
+    ]
+}
+
+/// The Files tab of a demo torrent: the 4K film has a few files (one left
+/// out), the rest one file each.
+pub fn files(id: &str) -> Option<FileList> {
+    let it = items().into_iter().find(|i| i.id == id)?;
+    let f = |path: &str, size: u64, done: u64, selected: bool| FileProgress { path: path.into(), size, done, selected };
+    let files = if it.name.contains("Bunny") {
+        vec![
+            f("Big Buck Bunny (2008) 2160p 60fps HDR10 10bit x265 [Blender Foundation].mkv", gb(4.05), gb(3.49), true),
+            f("Extras/Behind the Scenes/The Making of Big Buck Bunny.mkv", gb(0.18), gb(0.18), true),
+            f("Subs/English (SDH).srt", 96 * 1024, 96 * 1024, true),
+            f("Sample/bbb-sample.mkv", 48 * MB, 0, false),
+        ]
+    } else {
+        vec![f(&it.name, it.total_bytes, it.downloaded_bytes, true)]
+    };
+    Some(FileList { total: files.len(), files })
+}
+
+pub fn state() -> State {
+    let prefs = Prefs {
+        recent: vec!["fedora 43".into(), "sintel".into(), "debian dvd".into(), "public domain noir".into()],
+        vpn_interface: Some("wg0".into()),
+        ..Prefs::default()
+    };
+    let mut s = State::new(prefs, sources(), EngineState::Demo);
+    let items = items();
     let seeds = vec![
         seed(20, "Sintel (2010) 1080p", "yts", SeedStatus::Seeding, gb(1.12), 1100 * 1024, gb(1.59), 9),
         seed(21, "Fedora-Workstation-Live-x86_64-43.iso", "tpb-movies", SeedStatus::Seeding, gb(2.31), 820 * 1024, gb(2.03), 14),
