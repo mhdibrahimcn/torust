@@ -15,6 +15,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "torust"
 path = "src/main.rs"
+required-features = ["tui"]
+
+[features]
+# Terminal UI, CLI and daemon. `--no-default-features` builds the lean core
+# (engine, sources, config) used by the mobile bindings.
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm", "dep:clap", "dep:tracing-subscriber", "dep:axum", "dep:tower-http", "dep:notify", "dep:humantime", "dep:arboard", "dep:open", "dep:unicode-width"]
 
 [dependencies]
 anyhow = "1"
@@ -26,9 +33,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "json", "stream"] }
 librqbit = { version = "9", default-features = false, features = ["rust-tls"] }
-ratatui = "0.30"
-crossterm = { version = "0.29", features = ["event-stream"] }
-clap = { version = "4", features = ["derive"] }
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.29", features = ["event-stream"], optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
 directories = "6"
 quick-xml = "0.38"
 scraper = "0.24"
@@ -41,23 +48,23 @@ sha2 = "0.10"
 hex = "0.4"
 data-encoding = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-axum = "0.8"
-tower-http = { version = "0.6", features = ["fs"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+axum = { version = "0.8", optional = true }
+tower-http = { version = "0.6", features = ["fs"], optional = true }
 natord = "1"
-notify = "8"
-humantime = "2"
+notify = { version = "8", optional = true }
+humantime = { version = "2", optional = true }
 chrono = "0.4"
-arboard = { version = "3", default-features = false }
-open = "5"
+arboard = { version = "3", default-features = false, optional = true }
+open = { version = "5", optional = true }
 parking_lot = "0.12"
 encoding_rs = "0.8"
 network-interface = "2"
-unicode-width = "0.2"
+unicode-width = { version = "0.2", optional = true }
 psl = "2"
 
 [workspace]
-members = [".", "gui"]
+members = [".", "gui", "mobile"]
 
 [profile.release]
 lto = "thin"

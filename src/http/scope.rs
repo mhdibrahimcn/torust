@@ -149,7 +149,7 @@ pub fn bond_setting() -> Vec<String> {
 pub fn bond_candidates() -> Vec<String> {
     let skip = ["lo", "utun", "awdl", "llw", "bridge", "docker", "veth", "br-", "virbr", "vbox", "vmnet", "tun", "tap", "wg", "zt", "tailscale", "anpi", "ap", "gif", "stf", "p2p", "ipsec"];
     let mut out: Vec<String> = Vec::new();
-    for (name, ip) in crate::cli::netif::ipv4_table() {
+    for (name, ip) in crate::util::netif::ipv4_table() {
         let lower = name.to_ascii_lowercase();
         if skip.iter().any(|p| lower.starts_with(p)) || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
             continue;
@@ -169,7 +169,7 @@ pub fn paths() -> Vec<Path> {
     let mut out = Vec::new();
     if want.len() >= 2 {
         for name in want {
-            let Some(ip) = crate::cli::netif::resolve_interface(&name) else { continue };
+            let Some(ip) = crate::util::netif::resolve_interface(&name) else { continue };
             if let Some(c) = bound_client(&name, ip) {
                 out.push(Path { name, client: c });
             }

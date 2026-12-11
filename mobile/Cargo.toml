@@ -1,0 +1,35 @@
+[package]
+name = "torust-mobile"
+version = "0.1.0"
+edition = "2021"
+description = "UniFFI bindings (Kotlin/Android) for the torust core: search, download queue, settings."
+license = "MIT"
+repository = "https://github.com/mhdibrahimcn/torust"
+publish = false
+
+[lib]
+name = "torust_mobile"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Host-only: the `uniffi-bindgen` CLI (kept out of the Android .so build).
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+torust = { path = "..", default-features = false }
+uniffi = "0.29"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
+tokio-util = "0.7"
+parking_lot = "0.12"
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+futures = { version = "0.3", features = ["executor"] }
