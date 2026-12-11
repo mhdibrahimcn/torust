@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### New
+
+- **Speed limits for torrents** (desktop app, TUI, daemon): a global download and upload limit in Settings, `config.json` (`downloadLimit`, `uploadLimit`), `TORUST_DOWNLOAD_LIMIT` / `TORUST_UPLOAD_LIMIT` or `--down-limit` / `--up-limit`. Changes apply at once, without a restart. Direct (web-link) downloads keep their own limit.
+- **Alternative speed limits** with a weekly schedule: "Alt speed" in the status bar switches to a second pair of limits by hand; a schedule (days, from and to, past midnight works) switches by itself. The alternative download limit also caps direct downloads while it is on.
+- **Per-torrent speed limits** (desktop app, torrent details): on top of the global ones, kept across restarts. Changing one restarts that torrent without hashing its data again.
+- **Stop seeding at a share ratio** (Settings, `seedRatio`, `--seed-ratio`), next to the seed time. The ratio counts upload since the torrent last started (the torrent library keeps no lifetime total).
+- **Listening port and UPnP** in Settings (`peerPort`, `upnp`, `--no-upnp`). Empty port = automatic, as before.
+- **Recheck files** (desktop app, `recheck` in the serve API): hash every piece on disk again.
+- **Refresh link** (desktop app): a direct download whose link expired (HTTP 401, 403, 404, 410) takes a new link and continues in the same partial file when the server sends the same file (same size and ETag or Last-Modified).
+- **When all downloads finish** (desktop app): quit, sleep or shut down, after a 30-second countdown you can cancel.
+
 ### Fixed
 
 - **Private torrents announced only to their own tracker again.** In 0.3.0 the trackers from Settings applied to the whole session, and the torrent library also added them to private torrents that list one tracker, so a private torrent could be announced to public trackers. Trackers from Settings are now added to each public torrent only. Editing them still keeps saved progress: a torrent is re-added without hashing its data again.

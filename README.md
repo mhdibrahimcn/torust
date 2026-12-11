@@ -146,6 +146,7 @@ When no app is running, the host starts `torust-gui` if it is installed. Otherwi
 - `--daemon` is not supported on Windows yet.
 - On Windows, only the installer is tested (a silent install, check and uninstall on GitHub's Windows runners for every push). The desktop app and its link handling have not been tried by hand on a real Windows machine.
 - Android: the detail sheet's Files, Peers and Trackers tabs show summaries only, there is no folder picker, and the speed-limit and encryption settings are saved but not applied yet.
+- The desktop app can't tell whether its listening port is reachable from outside: the torrent library reports no incoming connections.
 - Tracker error messages don't show on rows yet, and the incoming-peer count always reads 0.
 - In a localhost test, WebTorrent (torlink) could not download from a torust seeder. Under investigation.
 
