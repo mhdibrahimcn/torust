@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **Download progress on the app icon** (desktop app): one bar for every unfinished torrent and direct download. On macOS the Dock icon fills with color from the bottom, a badge counts the downloads running, and the icon bounces once when everything has finished. On Windows the taskbar button shows the bar: yellow when everything left is paused, red when nothing downloads and a download failed. On Linux docks that read the Unity launcher API (Ubuntu dock, KDE, Plank) show the bar and the count.
+
 ## 0.4.0 (2026-12-11)
 
 ### New

@@ -1,9 +1,11 @@
-//! Desktop shell: open at login, the tray / menu bar icon, notifications and
-//! keeping the computer awake. Nothing here blocks the UI thread: file and
-//! registry writes, D-Bus calls and notifications run on other threads.
+//! Desktop shell: open at login, the tray / menu bar icon, notifications,
+//! keeping the computer awake and download progress on the app icon.
+//! Nothing here blocks the UI thread: file and registry writes, D-Bus calls
+//! and notifications run on other threads.
 pub mod autostart;
 pub mod awake;
 pub mod notify;
+pub mod progress;
 pub mod tray;
 
 /// The argument a login start passes: open to the tray without a window.

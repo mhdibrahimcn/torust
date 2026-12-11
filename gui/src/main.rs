@@ -17,6 +17,7 @@ mod view;
 
 use iced::keyboard::{self, key::Named, Key};
 use iced::{event, window, Element, Event, Size, Subscription, Task};
+use shell::progress::ProgressIcon;
 use shell::tray::{Tray, TrayAction};
 use prefs::FinishAction;
 use state::{EngineState, Message, State};
@@ -42,11 +43,14 @@ struct App {
     /// Making the icon failed: not tried again this run.
     tray_failed: bool,
     awake: Option<shell::awake::Awake>,
+    /// Download progress on the Dock icon / taskbar button / launcher
+    /// (main thread only).
+    progress: Option<ProgressIcon>,
 }
 
 impl App {
     fn new(state: State) -> Self {
-        Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None, tray: None, tray_failed: false, awake: None }
+        Self { state, queue: None, http: None, http_handle: None, handle: None, search: None, preview: None, tray: None, tray_failed: false, awake: None, progress: None }
     }
 
     /// `hidden`: a login start opens to the tray without a window.
@@ -75,6 +79,7 @@ impl App {
         state.window_focused = !hidden;
         let mut app = Self::new(state);
         app.awake = Some(shell::awake::Awake::new());
+        app.progress = Some(ProgressIcon::new());
         (app, Task::batch([start, engine::saved_lists(), engine::start_http(), disk, writable, login, engine::probe_tray()]))
     }
 
@@ -105,15 +110,25 @@ impl App {
         Task::batch([task, shell])
     }
 
-    /// Tray icon, keep-awake lock: follow the prefs and the downloads. Cheap
-    /// when nothing changed (runs after every update).
+    /// Tray icon, keep-awake lock, progress on the app icon: follow the
+    /// prefs and the downloads. Cheap when nothing changed (runs after every
+    /// update).
     fn sync_shell(&mut self) -> Task<Message> {
         if self.state.engine == EngineState::Demo {
             return Task::none();
         }
+        let now = Instant::now();
         let d = self.state.prefs.desktop;
         if let Some(a) = self.awake.as_mut() {
-            a.set(d.keep_awake && self.state.holds_awake(Instant::now()));
+            a.set(d.keep_awake && self.state.holds_awake(now));
+        }
+        // Windows asks iced for the window's handle first (an update follows).
+        let mut find = Task::none();
+        if let Some(p) = self.progress.as_mut() {
+            p.update(self.state.icon_progress(), self.state.completed, self.state.window_hidden, now);
+            if p.wants_window(now) {
+                find = shell::progress::find_window().map(|()| Message::Noop);
+            }
         }
         let want = d.tray && self.state.tray_host == Some(true);
         match (&mut self.tray, want) {
@@ -132,9 +147,9 @@ impl App {
         // Hidden with no icon to bring it back (no tray here, or it was
         // turned off): show the window.
         if self.state.window_hidden && !self.state.tray_shown && self.state.tray_host.is_some() {
-            return self.run(state::Effect::Raise);
+            return Task::batch([find, self.run(state::Effect::Raise)]);
         }
-        Task::none()
+        find
     }
 
     /// The alternative download limit also caps direct downloads.
@@ -146,6 +161,9 @@ impl App {
 
     /// Flush both queues, run `then` (shut down), and exit.
     fn close(&mut self, then: Option<FinishAction>) -> Task<Message> {
+        if let Some(p) = self.progress.as_mut() {
+            p.clear();
+        }
         for h in [self.search.take(), self.preview.take()].into_iter().flatten() {
             h.abort();
         }
@@ -244,6 +262,10 @@ impl App {
         }
         if self.state.finish.is_some() {
             subs.push(iced::time::every(Duration::from_millis(500)).map(Message::FinishTick));
+        }
+        if self.progress.as_ref().is_some_and(ProgressIcon::waiting) {
+            // A change to the icon's bar was held back: apply it soon.
+            subs.push(iced::time::every(shell::progress::MIN_GAP).map(|_| Message::Noop));
         }
         if self.state.animating() {
             // ~30 Hz is smooth for a 150 ms ease and half the vsync rebuilds.

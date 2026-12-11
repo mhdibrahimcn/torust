@@ -30,11 +30,18 @@ notify-rust = "4.19"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 # Draws the tray icon from assets/logo.svg (iced's svg feature already uses it).
 resvg = { version = "0.45", default-features = false }
+# The Dock icon's progress fill (iced's image feature already builds it).
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSString", "NSObject", "NSNotification", "NSAppleEventDescriptor", "NSAppleEventManager", "NSURL", "NSOperation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSString", "NSObject", "NSNotification", "NSAppleEventDescriptor", "NSAppleEventManager", "NSURL", "NSOperation", "NSData"] }
 block2 = "0.6"
+
+# The taskbar button's progress bar (ITaskbarList3). The version keepawake
+# and librqbit already use.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 # The .exe's icon (Explorer, Start menu, taskbar).
 [target.'cfg(windows)'.build-dependencies]

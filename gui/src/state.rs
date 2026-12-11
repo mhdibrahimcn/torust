@@ -3,6 +3,7 @@
 //! keeps everything below unit-testable without a running Queue.
 use crate::links::Link;
 use crate::prefs::{Desktop, FinishAction, Form, Prefs};
+use crate::shell::progress::IconProgress;
 use crate::shell::tray::{TrayAction, TrayView};
 use torust::config::transfer::Transfer;
 use torust::engine::bandwidth::{BandwidthStatus, SpeedLimits};
@@ -1264,6 +1265,11 @@ impl State {
             None => (tooltip, None),
         };
         TrayView { tooltip, can_pause: pausable, can_resume: resumable, alt: self.bw.alt_active, cancel }
+    }
+
+    /// The app icon's progress: one bar over every unfinished download.
+    pub fn icon_progress(&self) -> IconProgress {
+        IconProgress::of(&crate::shell::progress::overall(&self.items, &self.http))
     }
 
     /// A torrent or direct download is transferring or waiting for a slot.
@@ -3784,6 +3790,20 @@ mod tests {
         // the shell handles these two
         assert!(s.update(Message::Tray(TrayAction::Show)).is_empty());
         assert!(s.update(Message::Tray(TrayAction::Quit)).is_empty());
+    }
+
+    #[test]
+    fn icon_progress_follows_the_downloads() {
+        use crate::shell::progress::Tone;
+        let mut s = st();
+        s.http_ready = true;
+        assert_eq!(s.icon_progress(), IconProgress::Idle);
+        s.update(snap(vec![item("a", DownloadStatus::Downloading, 0.5, 100), item("b", DownloadStatus::Queued, 0.0, 0)], Instant::now()));
+        s.update(Message::HttpItems(vec![hitem("h", HttpStatus::Running, 50, 1), hitem("d", HttpStatus::Completed, 0, 2)], Instant::now()));
+        // 500 + 0 + 400 of 3000 bytes; the finished direct download is out
+        assert_eq!(s.icon_progress(), IconProgress::Bar { percent: 30, downloading: 2, tone: Tone::Normal });
+        s.update(Message::Tray(TrayAction::PauseAll));
+        assert_eq!(s.icon_progress(), IconProgress::Bar { percent: 30, downloading: 0, tone: Tone::Paused }, "paused at once");
     }
 
     #[test]

@@ -7954,6 +7954,7 @@ dependencies = [
  "block2 0.6.2",
  "iced",
  "iced_test",
+ "image",
  "keepawake",
  "libc",
  "mimalloc",
@@ -7970,6 +7971,7 @@ dependencies = [
  "torust",
  "tray-icon",
  "url",
+ "windows 0.62.2",
  "winresource",
  "zbus 5.19.0",
 ]
