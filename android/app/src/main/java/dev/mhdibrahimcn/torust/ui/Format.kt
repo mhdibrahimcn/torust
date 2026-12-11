@@ -7,20 +7,37 @@ import kotlin.math.roundToInt
 object Fmt {
     private const val K = 1024.0
 
+    /** Precision scales with size: "218 GB", "41.2 GB", "1.98 GB". */
     fun bytes(b: Long): String {
         val v = b.toDouble()
         return when {
-            v >= K * K * K * K -> "%.2f TB".format(Locale.US, v / (K * K * K * K))
-            v >= K * K * K -> "%.2f GB".format(Locale.US, v / (K * K * K))
+            v >= K * K * K * K -> scaled(v / (K * K * K * K), "TB")
+            v >= K * K * K -> scaled(v / (K * K * K), "GB")
             v >= K * K -> "${(v / (K * K)).roundToInt()} MB"
             v >= K -> "${(v / K).roundToInt()} KB"
             else -> "$b B"
         }
     }
 
+    private fun scaled(g: Double, unit: String): String = when {
+        g >= 100 -> "${g.roundToInt()} $unit"
+        g >= 10 -> "%.1f $unit".format(Locale.US, g)
+        else -> "%.2f $unit".format(Locale.US, g)
+    }
+
+    /** Fixed 2 decimals for GB/TB so "x of y" progress text keeps its width. */
+    private fun bytesFixed(b: Long): String {
+        val v = b.toDouble()
+        return when {
+            v >= K * K * K * K -> "%.2f TB".format(Locale.US, v / (K * K * K * K))
+            v >= K * K * K -> "%.2f GB".format(Locale.US, v / (K * K * K))
+            else -> bytes(b)
+        }
+    }
+
     /** "3.78 of 5.91 GB" — shares the larger unit. */
     fun bytesOf(done: Long, total: Long): String {
-        val t = bytes(total)
+        val t = bytesFixed(total)
         val unit = t.substringAfter(' ')
         val div = when (unit) {
             "TB" -> K * K * K * K

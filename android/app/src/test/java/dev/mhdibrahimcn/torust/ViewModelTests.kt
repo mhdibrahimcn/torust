@@ -93,6 +93,27 @@ class SearchViewModelTest : VmTest() {
     }
 
     @Test
+    fun restoresQueryCategoryAndResultsFromSavedState() = test {
+        val handle = androidx.lifecycle.SavedStateHandle()
+        val first = SearchViewModel(repo, prefs, saved = handle)
+        advanceUntilIdle()
+        first.onQueryChange("ubuntu")
+        first.submit()
+        advanceUntilIdle()
+        val key = first.state.value.results.first().key
+        first.toggleSelect(key)
+        advanceUntilIdle()
+        // Process death: a new ViewModel gets the same saved state and re-runs the search.
+        val restored = SearchViewModel(repo, prefs, saved = androidx.lifecycle.SavedStateHandle(handle.keys().associateWith { handle.get<Any?>(it) }))
+        advanceUntilIdle()
+        val s = restored.state.value
+        assertEquals("ubuntu", s.query)
+        assertEquals("ubuntu", s.submitted)
+        assertTrue(s.results.isNotEmpty())
+        assertEquals(setOf(key), s.selected)
+    }
+
+    @Test
     fun markTwoAndBatchDownload() = test {
         val vm = SearchViewModel(repo, prefs) { Long.MAX_VALUE }
         val messages = mutableListOf<SearchMessage>()
@@ -369,6 +390,26 @@ class TransferRulesTest : VmTest() {
     }
 
     @Test
+    fun ruleHoldsSurviveAProcessRestart() = test {
+        val conditions = FixedDeviceConditions(metered = true)
+        val firstRun = CoroutineScope(SupervisorJob() + dispatcher)
+        TransferRules(repo, EngineSettings(repo, firstRun), prefs, conditions, firstRun).start()
+        advanceUntilIdle()
+        val held = repo.downloads.value.filter { it.status == DownloadStatus.PAUSED }.map { it.id }.toSet()
+        assertTrue(held.size >= 3)
+        firstRun.cancel() // process killed: in-memory state is gone, the engine keeps PAUSED
+        // Relaunch on Wi-Fi: a fresh TransferRules must resume what the rule paused, not the user's pause.
+        conditions.metered.value = false
+        val rules = TransferRules(repo, EngineSettings(repo, repoScope), prefs, conditions, repoScope)
+        assertTrue(repo.downloads.value.filter { it.status == DownloadStatus.PAUSED }.all { rules.isHeldByRule(it.id) || it.name.startsWith("Night") })
+        rules.start()
+        advanceUntilIdle()
+        assertEquals(3, repo.downloads.value.count { it.status == DownloadStatus.DOWNLOADING })
+        assertEquals(DownloadStatus.PAUSED, repo.downloads.value.first { it.name.startsWith("Night") }.status)
+        assertTrue(prefs.idSet(TransferRules.KEY_HELD).isEmpty())
+    }
+
+    @Test
     fun lowBatteryPauses() = test {
         val conditions = FixedDeviceConditions(battery = 12, charging = false)
         val rules = TransferRules(repo, EngineSettings(repo, repoScope), prefs, conditions, repoScope)
@@ -378,6 +419,27 @@ class TransferRulesTest : VmTest() {
         conditions.charging.value = true
         advanceUntilIdle()
         assertNull(rules.reason.value)
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class EngineSettingsFailureTest : VmTest() {
+    @Test
+    fun failedSaveKeepsOldValueAndReportsIt() = test {
+        val failing = object : TorustRepository by repo {
+            override suspend fun updateSettings(s: Settings) = throw IllegalStateException("config.json: read-only")
+        }
+        val engine = EngineSettings(failing, repoScope)
+        val vm = SettingsViewModel(failing, engine, prefs)
+        val errors = mutableListOf<String>()
+        val job = launch { vm.errors.collect { errors += it } }
+        advanceUntilIdle()
+        val before = engine.state.value!!.wifiOnly
+        vm.setWifiOnly(!before)
+        advanceUntilIdle()
+        assertEquals(before, engine.state.value!!.wifiOnly)
+        assertTrue(errors.single().contains("read-only"))
+        job.cancel()
     }
 }
 

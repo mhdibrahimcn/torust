@@ -1,6 +1,11 @@
 package dev.mhdibrahimcn.torust
 
+import android.Manifest
+import android.os.Build
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.rule.GrantPermissionRule
+import org.junit.rules.RuleChain
+import org.junit.rules.TestRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -20,8 +25,16 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class RustEngineE2ETest {
+    private val compose = createAndroidComposeRule<MainActivity>()
+
+    // Without it the notification prompt covers the activity on a fresh install (API 33+).
     @get:Rule
-    val compose = createAndroidComposeRule<MainActivity>()
+    val rules: TestRule = RuleChain
+        .outerRule(
+            if (Build.VERSION.SDK_INT >= 33) GrantPermissionRule.grant(Manifest.permission.POST_NOTIFICATIONS)
+            else GrantPermissionRule.grant(),
+        )
+        .around(compose)
 
     private val repo get() = compose.activity.container.repository
 

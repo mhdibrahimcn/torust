@@ -45,6 +45,11 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
     override val downloads: StateFlow<List<DownloadItem>> = _downloads.asStateFlow()
     override val seeds: StateFlow<List<SeedItem>> = _seeds.asStateFlow()
     override val history: StateFlow<List<HistoryItem>> = _history.asStateFlow()
+    private val _ready = MutableStateFlow(false)
+    override val ready: StateFlow<Boolean> = _ready.asStateFlow()
+
+    /** id -> removal time; hides rows a snapshot built before the remove would bring back. */
+    private val recentlyRemoved = HashMap<String, Long>()
 
     /** Engine-reported failures (id, name, error). */
     private val _failures = MutableSharedFlow<Triple<String, String, String>>(extraBufferCapacity = 16)
@@ -63,10 +68,20 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
         publish(engine.snapshot())
     }
 
+    /**
+     * Called from the Rust thread and from [remove] on main, so serialized. Seeds and history are
+     * published before downloads: a finishing item is briefly in both lists, never in neither,
+     * so an open detail sheet never loses it.
+     */
+    @Synchronized
     private fun publish(s: FfiSnapshot) {
-        _downloads.value = s.downloads.map { it.toApp() }
-        _seeds.value = s.seeds.map { it.toApp() }
+        val now = System.currentTimeMillis()
+        recentlyRemoved.values.removeAll { now - it > REMOVED_GRACE_MS }
+        val gone = recentlyRemoved.keys
+        _seeds.value = s.seeds.filter { it.id !in gone }.map { it.toApp() }
         _history.value = s.history.map { it.toApp() }
+        _downloads.value = s.downloads.filter { it.id !in gone }.map { it.toApp() }
+        if (!_ready.value) _ready.value = engine.isReady()
     }
 
     // ---- search ---------------------------------------------------------------------
@@ -101,7 +116,10 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
 
     private inline fun addResult(block: () -> dev.mhdibrahimcn.torust.ffi.AddResult): AddResult = try {
         when (val r = block()) {
-            is dev.mhdibrahimcn.torust.ffi.AddResult.Added -> AddResult.Added(r.id, r.name)
+            is dev.mhdibrahimcn.torust.ffi.AddResult.Added -> {
+                synchronized(this) { recentlyRemoved.remove(r.id) }
+                AddResult.Added(r.id, r.name)
+            }
             is dev.mhdibrahimcn.torust.ffi.AddResult.Invalid -> AddResult.Invalid(r.reason)
             is dev.mhdibrahimcn.torust.ffi.AddResult.Duplicate -> {
                 val d = downloads.value.firstOrNull { it.id == r.id }
@@ -131,6 +149,7 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
 
     override suspend fun remove(id: String, deleteFiles: Boolean) = guard(Unit) {
         engine.remove(id, deleteFiles)
+        synchronized(this) { recentlyRemoved[id] = System.currentTimeMillis() }
         publish(engine.snapshot())
     }
 
@@ -142,7 +161,8 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
         Settings(it.downloadDir, it.maxDownloads.toInt(), it.seedMinutes.toInt(), it.wifiOnly, it.trackers)
     }
 
-    override suspend fun updateSettings(s: Settings) = guard(Unit) {
+    /** Not guarded: callers must learn that the change was not saved. */
+    override suspend fun updateSettings(s: Settings) = try {
         engine.updateSettings(
             dev.mhdibrahimcn.torust.ffi.Settings(
                 downloadDir = s.downloadDir,
@@ -152,6 +172,9 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
                 trackers = s.trackers,
             ),
         )
+    } catch (e: TorustException) {
+        Log.w(TAG, "settings not saved: ${e.describe()}")
+        throw IllegalStateException(e.describe(), e)
     }
 
     suspend fun shutdown() {
@@ -172,6 +195,7 @@ class RustTorustRepository(dataDir: String, downloadDir: String) : TorustReposit
 
     companion object {
         private const val TAG = "torust"
+        private const val REMOVED_GRACE_MS = 3_000L
     }
 }
 
@@ -227,6 +251,7 @@ internal fun dev.mhdibrahimcn.torust.ffi.DownloadItem.toApp() = DownloadItem(
     peers = peers.toInt(),
     etaSeconds = etaSeconds?.clampToLong(),
     error = error,
+    dir = dir.orNullIfBlank(),
 )
 
 internal fun dev.mhdibrahimcn.torust.ffi.SeedItem.toApp() = SeedItem(
@@ -239,6 +264,7 @@ internal fun dev.mhdibrahimcn.torust.ffi.SeedItem.toApp() = SeedItem(
     uploadedBytes = uploadedBytes.clampToLong(),
     peers = peers.toInt(),
     trackerError = trackerError,
+    dir = dir.orNullIfBlank(),
 )
 
 internal fun dev.mhdibrahimcn.torust.ffi.HistoryItem.toApp() = HistoryItem(
@@ -248,6 +274,7 @@ internal fun dev.mhdibrahimcn.torust.ffi.HistoryItem.toApp() = HistoryItem(
     sizeBytes = sizeBytes.clampToLong(),
     files = files?.toInt(),
     completedAt = completedAt,
+    dir = dir.orNullIfBlank(),
 )
 
 internal fun dev.mhdibrahimcn.torust.ffi.SearchResult.toApp() = SearchResult(

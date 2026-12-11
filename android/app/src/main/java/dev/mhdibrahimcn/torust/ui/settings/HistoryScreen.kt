@@ -110,15 +110,19 @@ private fun HistoryRowView(row: HistoryRow, onClick: () -> Unit, onRemove: () ->
                 is HistoryRow.Finished -> {
                     Text(row.item.name, style = TType.bodyLarge, color = TColors.text1, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(12.dp))
-                    Text("Finished ${Fmt.bytes(row.item.sizeBytes)}", style = TType.bodySmall.merge(TType.num), color = TColors.gold)
+                    Text("Finished ${Fmt.bytes(row.item.sizeBytes)}", style = TType.bodySmall.merge(TType.num), color = TColors.gold, maxLines = 1, softWrap = false)
                 }
                 is HistoryRow.Search -> {
-                    Row(Modifier.weight(1f)) {
-                        Text(row.search.query, style = TType.bodyLarge, color = TColors.text1, maxLines = 1)
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            row.search.query, style = TType.bodyLarge, color = TColors.text1, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                        )
                         Spacer(Modifier.width(6.dp))
-                        Text("search", style = TType.bodyMedium, color = TColors.text3)
+                        Text("search", style = TType.bodyMedium, color = TColors.text3, maxLines = 1, softWrap = false)
                     }
-                    Text("${row.search.results} results", style = TType.bodySmall.merge(TType.num), color = TColors.text2)
+                    Spacer(Modifier.width(12.dp))
+                    Text("${row.search.results} results", style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1, softWrap = false)
                 }
             }
         }

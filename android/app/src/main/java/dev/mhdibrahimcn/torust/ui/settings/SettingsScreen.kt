@@ -1,7 +1,6 @@
 package dev.mhdibrahimcn.torust.ui.settings
 
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings as AndroidSettings
@@ -101,7 +100,8 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, modifier: Modifier
             NavRow(Lucide.Gauge, "Battery optimisation", if (ignoring) "Not optimised. Transfers keep running." else "Optimised. Android may stop long transfers.") {
                 runCatching {
                     context.startActivity(
-                        Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")),
+                        // The settings list, not the direct prompt: REQUEST_IGNORE_BATTERY_OPTIMIZATIONS is Play-restricted.
+                        Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                     )
                 }
             }

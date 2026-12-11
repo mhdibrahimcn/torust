@@ -49,6 +49,7 @@ class FakeTorustRepository(
     override val downloads: StateFlow<List<DownloadItem>> = _downloads.asStateFlow()
     override val seeds: StateFlow<List<SeedItem>> = _seeds.asStateFlow()
     override val history: StateFlow<List<HistoryItem>> = _history.asStateFlow()
+    override val ready: StateFlow<Boolean> = MutableStateFlow(true)
 
     private var settings: Settings = loadSettings()
     private val base = mutableMapOf<String, Long>() // base speed per id

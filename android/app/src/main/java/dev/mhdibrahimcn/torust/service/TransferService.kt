@@ -32,6 +32,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Foreground service (type dataSync) that keeps the repository alive while anything downloads or
@@ -40,6 +41,7 @@ import kotlinx.coroutines.launch
 class TransferService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val knownHistory = mutableSetOf<String>()
+    @Volatile private var timedOut = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -47,19 +49,41 @@ class TransferService : Service() {
         super.onCreate()
         createChannels(this)
         val c = container
-        ServiceCompat.startForeground(
-            this, ONGOING_ID, build(c.repository.downloads.value, c.repository.seeds.value, c.rules.reason.value),
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
-        )
+        val started = runCatching {
+            ServiceCompat.startForeground(
+                this, ONGOING_ID, build(c.repository.downloads.value, c.repository.seeds.value, c.rules.reason.value),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
+            )
+        }
+        if (started.isFailure) {
+            // e.g. a sticky restart from the background on Android 12+, or the dataSync budget is used up.
+            notifyWaiting(this, "Transfers waiting", "Open Torust to continue.")
+            stopSelf()
+            return
+        }
+        NotificationManagerCompat.from(this).cancel(WAITING_ID)
         knownHistory += c.repository.history.value.map { it.id }
         scope.launch {
+            val since = System.currentTimeMillis()
             while (isActive) {
+                // A sticky restart lands before the engine restored its queue: wait for it (bounded).
+                if (!c.repository.ready.value && System.currentTimeMillis() - since < READY_WAIT_MS) {
+                    delay(500)
+                    continue
+                }
                 val d = c.repository.downloads.value
                 val s = c.repository.seeds.value
-                val active = d.any { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED } ||
-                    s.any { it.status == SeedStatus.SEEDING } || c.rules.reason.value != null &&
-                    d.any { c.rules.isHeldByRule(it.id) }
-                if (!active || !c.prefs.value.runInBackground) {
+                val working = d.any { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED } ||
+                    s.any { it.status == SeedStatus.SEEDING }
+                if (timedOut || !working || !c.prefs.value.runInBackground) {
+                    // Everything held by Wi-Fi only / low battery: don't burn the daily dataSync budget
+                    // while nothing moves. The app restarts the service when the rule clears.
+                    val reason = c.rules.reason.value
+                    if (!timedOut && reason != null && c.prefs.value.runInBackground &&
+                        (d.any { c.rules.isHeldByRule(it.id) } || s.any { c.rules.isHeldByRule(it.id) })
+                    ) {
+                        notifyWaiting(this@TransferService, reason.notification, "Open Torust to continue.")
+                    }
                     stopSelf()
                     break
                 }
@@ -90,12 +114,20 @@ class TransferService : Service() {
             }
             ACTION_RESUME_ANYWAY -> c.rules.resumeAnyway()
         }
-        return START_NOT_STICKY
+        // Sticky: after a low-memory kill the system recreates the service, the process restores the
+        // engine, and onCreate either goes foreground again or posts "Transfers waiting".
+        return START_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15+: dataSync services get ~6 h per day. Pause politely and stop.
-        stopSelf()
+        // Android 15+: dataSync services get ~6 h per day. Pause what runs (resumed when the app is
+        // opened again), tell the user, then stop within the grace period.
+        timedOut = true
+        scope.launch {
+            withTimeoutOrNull(3_000) { container.pauseForBackgroundLimit() }
+            notifyWaiting(this@TransferService, "Paused: background limit reached", "Android limits background transfers. Open Torust to continue.")
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
@@ -158,13 +190,39 @@ class TransferService : Service() {
         const val CHANNEL_TRANSFERS = "transfers"
         const val CHANNEL_COMPLETED = "completed"
         const val ONGOING_ID = 7
+        const val WAITING_ID = 8
+        private const val READY_WAIT_MS = 60_000L
         const val ACTION_PAUSE_ALL = "dev.mhdibrahimcn.torust.PAUSE_ALL"
         const val ACTION_STOP_SEEDING = "dev.mhdibrahimcn.torust.STOP_SEEDING"
         const val ACTION_RESUME_ANYWAY = "dev.mhdibrahimcn.torust.RESUME_ANYWAY"
 
-        fun start(context: Context) {
-            runCatching { ContextCompat.startForegroundService(context, Intent(context, TransferService::class.java)) }
+        /** False when Android refused (background start on 12+, budget exhausted on 15+). */
+        fun start(context: Context): Boolean =
+            runCatching { ContextCompat.startForegroundService(context, Intent(context, TransferService::class.java)) }.isSuccess
+
+        /** Plain (dismissable) notification for work that is pending but has no running service. */
+        fun notifyWaiting(context: Context, title: String, text: String) {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) return
+            createChannels(context)
+            val open = PendingIntent.getActivity(
+                context, 0, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val n = NotificationCompat.Builder(context, CHANNEL_TRANSFERS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setColor(0xFFF74C00.toInt())
+                .setContentTitle(title)
+                .setContentText(text)
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .build()
+            NotificationManagerCompat.from(context).notify(WAITING_ID, n)
         }
+
+        fun cancelWaiting(context: Context) = NotificationManagerCompat.from(context).cancel(WAITING_ID)
 
         fun createChannels(context: Context) {
             if (Build.VERSION.SDK_INT < 26) return

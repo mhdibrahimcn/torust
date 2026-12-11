@@ -1,6 +1,12 @@
 package dev.mhdibrahimcn.torust.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.createSavedStateHandle
 import android.widget.Toast
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -62,6 +68,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.mhdibrahimcn.torust.AddRequest
+import dev.mhdibrahimcn.torust.AddResult
 import dev.mhdibrahimcn.torust.AppContainer
 import dev.mhdibrahimcn.torust.DownloadStatus
 import dev.mhdibrahimcn.torust.data.InputKind
@@ -119,7 +126,8 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
     var seenSeeds by rememberSaveable { mutableStateOf(seeds.map { it.id }.toSet().joinToString(",")) }
     val newSeeds = seeds.any { it.id !in seenSeeds.split(',') }
 
-    var addRequest by remember { mutableStateOf<AddRequest?>(null) }
+    // Saveable: a shared magnet or picked .torrent survives process death / recreation.
+    var addRequest by rememberSaveable(stateSaver = AddRequestSaver) { mutableStateOf<AddRequest?>(null) }
     var detailId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val addVm: AddViewModel = viewModel { AddViewModel(repo, container::freeBytes) }
@@ -129,8 +137,13 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
         container.addRequests.value = null
         val kind = InputParser.parse(r.text).kind
         if (prefs.skipAddSheet && r.torrentBytes == null && kind in setOf(InputKind.MAGNET, InputKind.INFO_HASH, InputKind.TORRENT_URL)) {
-            repo.add(r.text)
-            snackbar.showSnackbar("Added to Downloads")
+            snackbar.showSnackbar(
+                when (val res = repo.add(r.text)) {
+                    is AddResult.Added -> "Added to Downloads"
+                    is AddResult.Duplicate -> "Already in Downloads"
+                    is AddResult.Invalid -> res.reason
+                },
+            )
         } else {
             addRequest = r
         }
@@ -151,6 +164,38 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
         }
     }
 
+    LaunchedEffect(Unit) { container.notices.collect { snackbar.showSnackbar(it) } }
+
+    // Export to Downloads. API 26-28 need WRITE_EXTERNAL_STORAGE first.
+    var pendingExport by remember { mutableStateOf<Pair<String, String>?>(null) }
+    fun runExport(dir: String, name: String) {
+        scope.launch {
+            val msg = runCatching { Exporter.exportToDownloads(context, dir, name) }
+                .fold({ "Exported $name to Downloads/torust" }, { it.message ?: "Export failed" })
+            snackbar.showSnackbar(msg)
+        }
+    }
+    val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val p = pendingExport
+        pendingExport = null
+        if (p == null) return@rememberLauncherForActivityResult
+        if (granted) runExport(p.first, p.second)
+        else scope.launch { snackbar.showSnackbar("Storage permission is needed to export on this Android version") }
+    }
+    fun export(itemDir: String?, name: String) {
+        scope.launch {
+            val dir = itemDir ?: container.engineSettings.current().downloadDir
+            if (Exporter.needsStoragePermission &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingExport = dir to name
+                storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            } else {
+                runExport(dir, name)
+            }
+        }
+    }
+
     fun openAdd(text: String?) {
         container.addRequests.value = AddRequest(text = text.orEmpty())
     }
@@ -166,7 +211,9 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
 
     Scaffold(
         containerColor = TColors.bg,
-        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+        // The phone NavigationBar consumes the bottom inset; the rail layout and Settings have to pad for it.
+        contentWindowInsets = if (showNav && !wide) WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+        else WindowInsets.safeDrawing,
         snackbarHost = {
             SnackbarHost(snackbar) { data ->
                 Snackbar(
@@ -223,7 +270,7 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                 NavHost(nav, startDestination = startTab.route, modifier = Modifier.widthIn(max = 760.dp).fillMaxSize()) {
                     composable(Tab.SEARCH.route) {
-                        val vm: SearchViewModel = viewModel { SearchViewModel(repo, container.prefs, container::freeBytes) }
+                        val vm: SearchViewModel = viewModel { SearchViewModel(repo, container.prefs, createSavedStateHandle(), container::freeBytes) }
                         LaunchedEffect(vm) {
                             vm.messages.collect { m ->
                                 when (m) {
@@ -273,20 +320,14 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
                                 navigateTab(nav, Tab.SEARCH)
                                 container.pendingSearch.value = q
                             },
-                            onOpenFinished = { item ->
-                                scope.launch {
-                                    val dir = container.engineSettings.current().downloadDir
-                                    val msg = runCatching { Exporter.exportToDownloads(context, dir, item.name) }
-                                        .fold({ "Exported ${item.name} to Downloads" }, { it.message ?: "Export failed" })
-                                    snackbar.showSnackbar(msg)
-                                }
-                            },
+                            onOpenFinished = { item -> export(item.dir, item.name) },
                         )
                     }
                     composable(SETTINGS) {
                         val vm: SettingsViewModel = viewModel {
                             SettingsViewModel(repo, container.engineSettings, container.prefs, container::freeBytes)
                         }
+                        LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
                         SettingsScreen(vm, onBack = { nav.popBackStack() })
                     }
                 }
@@ -357,12 +398,11 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
                         )
                     },
                     export = {
-                        scope.launch {
-                            val dir = container.engineSettings.current().downloadDir
-                            val msg = runCatching { Exporter.exportToDownloads(context, dir, detail.name) }
-                                .fold({ "Exported to Downloads/torust" }, { it.message ?: "Export failed" })
-                            snackbar.showSnackbar(msg)
+                        val itemDir = when (detail) {
+                            is DetailItem.Download -> detail.d.dir
+                            is DetailItem.Seed -> detail.s.dir
                         }
+                        export(itemDir, detail.name)
                     },
                 ),
             )
@@ -370,6 +410,21 @@ fun TorustAppUi(container: AppContainer, startTab: Tab = Tab.SEARCH) {
     }
 
 }
+
+/** Saves an [AddRequest]; .torrent bytes only when small enough for the saved-state Bundle. */
+private val AddRequestSaver = androidx.compose.runtime.saveable.Saver<AddRequest?, Any>(
+    save = { r ->
+        r?.let { arrayListOf<Any?>(it.text, it.torrentName, it.torrentBytes?.takeIf { b -> b.size <= 256 * 1024 }) }
+    },
+    restore = { v ->
+        @Suppress("UNCHECKED_CAST")
+        val l = v as List<Any?>
+        val bytes = l[2] as ByteArray?
+        val text = l[0] as String
+        if (bytes == null && text.isEmpty() && l[1] != null) null // large .torrent: can't restore it
+        else AddRequest(text = text, torrentName = l[1] as String?, torrentBytes = bytes)
+    },
+)
 
 @Composable
 private fun TabIcon(tab: Tab, badge: Int, dot: Boolean) {

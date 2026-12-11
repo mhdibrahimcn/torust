@@ -46,6 +46,11 @@ class AppPrefs(private val store: KeyValueStore, private val demoRecents: Boolea
         }
     }
 
+    /** Small persisted id sets (items held by a rule, items paused by the background limit). */
+    fun idSet(key: String): Set<String> = store.getString(key)?.split(',')?.filter { it.isNotBlank() }?.toSet().orEmpty()
+
+    fun setIdSet(key: String, ids: Set<String>) = store.putString(key, ids.takeIf { it.isNotEmpty() }?.joinToString(","))
+
     private fun load(): UiSettings {
         val d = UiSettings()
         fun b(k: String, def: Boolean) = store.getString(k)?.toBooleanStrictOrNull() ?: def

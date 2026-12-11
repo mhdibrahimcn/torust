@@ -38,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -203,24 +204,24 @@ fun <T> Segments(
     modifier: Modifier = Modifier,
     fill: Boolean = false,
 ) {
+    val scroll = rememberScrollState()
     Box(
         modifier
             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
             .drawWithContent {
                 drawContent()
-                if (!fill) {
-                    drawRect(
-                        Brush.horizontalGradient(
-                            0.88f to Color.Black, 1f to Color.Transparent,
-                        ),
-                        blendMode = BlendMode.DstIn,
-                    )
+                // Fade only an edge that really has more content behind it.
+                if (!fill && scroll.canScrollForward) {
+                    drawRect(Brush.horizontalGradient(0.88f to Color.Black, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
+                }
+                if (!fill && scroll.canScrollBackward) {
+                    drawRect(Brush.horizontalGradient(0f to Color.Transparent, 0.12f to Color.Black), blendMode = BlendMode.DstIn)
                 }
             },
     ) {
         Row(
             Modifier
-                .then(if (fill) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState()))
+                .then(if (fill) Modifier.fillMaxWidth() else Modifier.horizontalScroll(scroll))
                 .clip(TShapes.pill)
                 .background(TColors.surface1)
                 .border(1.dp, TColors.hairline, TShapes.pill)
@@ -385,7 +386,17 @@ fun TorustSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier:
 @Composable
 fun Stepper(value: Int, onChange: (Int) -> Unit, min: Int = 0, max: Int = 20, label: (Int) -> String = { "$it" }) {
     Row(
-        Modifier.clip(TShapes.pill).background(TColors.surface2).padding(4.dp),
+        // 48dp tall for the StepButtons' touch targets; the visible pill stays 40dp (4dp inset top and bottom),
+        // and the buttons' own 8dp hit margin replaces the old horizontal padding.
+        Modifier.height(48.dp).drawBehind {
+            val inset = 4.dp.toPx()
+            drawRoundRect(
+                TColors.surface2,
+                topLeft = androidx.compose.ui.geometry.Offset(0f, inset),
+                size = androidx.compose.ui.geometry.Size(size.width, size.height - 2 * inset),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius((size.height - 2 * inset) / 2),
+            )
+        },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StepButton(Lucide.Minus, "Decrease", enabled = value > min) { onChange(value - 1) }
@@ -402,12 +413,16 @@ fun Stepper(value: Int, onChange: (Int) -> Unit, min: Int = 0, max: Int = 20, la
 
 @Composable
 private fun StepButton(icon: ImageVector, cd: String, enabled: Boolean, onClick: () -> Unit) {
+    // 48dp touch target, 32dp visual.
     Box(
-        Modifier.size(32.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        Modifier.size(48.dp).clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = cd },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, null, tint = if (enabled) TColors.text1 else TColors.text3, modifier = Modifier.size(16.dp))
+        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = if (enabled) TColors.text1 else TColors.text3, modifier = Modifier.size(16.dp))
+        }
     }
 }
 

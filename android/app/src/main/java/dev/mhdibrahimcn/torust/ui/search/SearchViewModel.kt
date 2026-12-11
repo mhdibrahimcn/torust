@@ -1,5 +1,6 @@
 package dev.mhdibrahimcn.torust.ui.search
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.mhdibrahimcn.torust.AddResult
@@ -101,6 +102,8 @@ sealed interface SearchMessage {
 class SearchViewModel(
     private val repo: TorustRepository,
     private val prefs: AppPrefs,
+    /** Keeps query, category, sort and selection across process death; the search re-runs on restore. */
+    private val saved: SavedStateHandle? = null,
     private val freeBytes: () -> Long = { Long.MAX_VALUE },
 ) : ViewModel() {
     private val _state = MutableStateFlow(SearchUiState(recent = prefs.value.recentSearches))
@@ -111,6 +114,30 @@ class SearchViewModel(
     private var allSources: List<SourceInfo> = emptyList()
 
     init {
+        saved?.let { h ->
+            val restored = h.get<String>(KEY_SUBMITTED).orEmpty()
+            _state.update { s ->
+                s.copy(
+                    query = h.get<String>(KEY_QUERY).orEmpty(),
+                    category = h.get<String>(KEY_CATEGORY)?.let { c -> Category.entries.firstOrNull { it.name == c } },
+                    sort = h.get<String>(KEY_SORT)?.let { c -> SortBy.entries.firstOrNull { it.name == c } } ?: s.sort,
+                )
+            }
+            if (restored.isNotEmpty()) {
+                run(restored, onlySource = null)
+                val sel = h.get<ArrayList<String>>(KEY_SELECTED).orEmpty().toSet()
+                if (sel.isNotEmpty()) _state.update { it.copy(selected = sel) }
+            }
+            viewModelScope.launch {
+                _state.collect { s ->
+                    h[KEY_QUERY] = s.query
+                    h[KEY_SUBMITTED] = s.submitted
+                    h[KEY_CATEGORY] = s.category?.name
+                    h[KEY_SORT] = s.sort.name
+                    h[KEY_SELECTED] = ArrayList(s.selected)
+                }
+            }
+        }
         viewModelScope.launch {
             allSources = repo.sources()
             applySources()
@@ -266,4 +293,12 @@ class SearchViewModel(
     }
 
     fun clearRecent() = prefs.update { it.copy(recentSearches = emptyList()) }
+
+    private companion object {
+        const val KEY_QUERY = "search.query"
+        const val KEY_SUBMITTED = "search.submitted"
+        const val KEY_CATEGORY = "search.category"
+        const val KEY_SORT = "search.sort"
+        const val KEY_SELECTED = "search.selected"
+    }
 }

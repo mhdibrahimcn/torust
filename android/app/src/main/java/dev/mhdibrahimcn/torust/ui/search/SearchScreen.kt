@@ -16,6 +16,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -56,6 +57,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -104,19 +107,30 @@ fun SearchScreen(
 
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            TopRow(onSettings, height = 64) { Wordmark() }
+            // Short windows (landscape phones): no wordmark row, and the filters scroll away with the results.
+            val compact = LocalConfiguration.current.screenHeightDp < 480
+            val inResults = !s.isLink && s.submitted.isNotEmpty() && !(s.finished && s.results.isEmpty())
+            val filtersInList = compact && inResults
+            if (compact) Spacer(Modifier.height(8.dp)) else TopRow(onSettings, height = 64) { Wordmark() }
             SearchField(
                 value = s.query,
                 onChange = vm::onQueryChange,
                 onSearch = { focus.clearFocus(); vm.submit() },
                 onClear = vm::clearQuery,
+                onSettings = if (compact) onSettings else null,
             )
-            Spacer(Modifier.height(14.dp))
-            val cats = listOf(SegItem<Any?>(null, "All", if (s.submitted.isEmpty()) null else s.allCount)) +
-                s.categories.map { SegItem<Any?>(it, it.label, s.countFor(it)) }
-            Segments(cats, s.category, { vm.setCategory(it as dev.mhdibrahimcn.torust.Category?) }, Modifier.padding(horizontal = 16.dp))
-            Spacer(Modifier.height(12.dp))
-            SourceChips(s, vm)
+            val filters: @Composable () -> Unit = {
+                Column {
+                    Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
+                    val cats = listOf(SegItem<Any?>(null, "All", if (s.submitted.isEmpty()) null else s.allCount)) +
+                        s.categories.map { SegItem<Any?>(it, it.label, s.countFor(it)) }
+                    Segments(cats, s.category, { vm.setCategory(it as dev.mhdibrahimcn.torust.Category?) }, Modifier.padding(horizontal = 16.dp))
+                    // The chips' 48dp hit boxes add 8dp above; keep the visual gap at 12dp.
+                    Spacer(Modifier.height(4.dp))
+                    SourceChips(s, vm)
+                }
+            }
+            if (!filtersInList) filters()
 
             when {
                 s.isLink -> LinkRow(s.detected) { onOpenAdd(s.query.trim()) }
@@ -127,6 +141,7 @@ fun SearchScreen(
                         Modifier.fillMaxSize().testTag("results"),
                         contentPadding = PaddingValues(start = 6.dp, end = 6.dp, bottom = if (selecting) 96.dp else 16.dp),
                     ) {
+                        if (filtersInList) item(key = "filters") { filters() }
                         item(key = "header") { ResultsHeader(s, vm::setSort) }
                         if (s.results.isEmpty() && s.loading) {
                             items(5) { SkeletonRow() }
@@ -168,7 +183,15 @@ fun SearchScreen(
 }
 
 @Composable
-private fun SearchField(value: String, onChange: (String) -> Unit, onSearch: () -> Unit, onClear: () -> Unit) {
+private fun SearchField(value: String, onChange: (String) -> Unit, onSearch: () -> Unit, onClear: () -> Unit, onSettings: (() -> Unit)? = null) {
+    Row(Modifier.padding(end = if (onSettings != null) 8.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { SearchPill(value, onChange, onSearch, onClear) }
+        if (onSettings != null) CircleIconButton(Lucide.Settings, "Settings", onSettings, bg = Color.Transparent, tint = TColors.text2)
+    }
+}
+
+@Composable
+private fun SearchPill(value: String, onChange: (String) -> Unit, onSearch: () -> Unit, onClear: () -> Unit) {
     Row(
         Modifier
             .padding(horizontal = 16.dp)
@@ -216,6 +239,14 @@ private fun SourceChips(s: SearchUiState, vm: SearchViewModel) {
 private fun SourceChipView(c: SourceChip, showCount: Boolean, onClick: () -> Unit) {
     val failed = c.status == SourceStatus.FAILED
     val shape = TShapes.pill
+    // Spec: label plus "offline" or "timeout"; the raw engine error stays in the semantics.
+    val reason = if (c.error?.contains("timeout", ignoreCase = true) == true || c.error?.contains("timed out", ignoreCase = true) == true) "timeout" else "offline"
+    // 48dp touch target around the 32dp visual chip.
+    Box(
+        Modifier.heightIn(min = 48.dp).clip(TShapes.pill).clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) { contentDescription = "${c.label} ${if (failed) c.error ?: reason else "${c.count} results"}" },
+        contentAlignment = Alignment.Center,
+    ) {
     Row(
         Modifier
             .height(32.dp)
@@ -228,9 +259,7 @@ private fun SourceChipView(c: SourceChip, showCount: Boolean, onClick: () -> Uni
                 },
             )
             .border(1.dp, if (failed) TColors.red.copy(alpha = 0.55f) else TColors.outline, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp)
-            .semantics { contentDescription = "${c.label} ${if (failed) c.error ?: "offline" else "${c.count} results"}" },
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         when {
@@ -240,7 +269,7 @@ private fun SourceChipView(c: SourceChip, showCount: Boolean, onClick: () -> Uni
         }
         Spacer(Modifier.width(7.dp))
         Text(
-            if (failed) "${c.label} ${c.error ?: "offline"}" else c.label,
+            if (failed) "${c.label} $reason" else c.label,
             style = TType.bodySmall.copy(fontWeight = FontWeight.SemiBold),
             color = when {
                 failed -> TColors.red
@@ -252,6 +281,7 @@ private fun SourceChipView(c: SourceChip, showCount: Boolean, onClick: () -> Uni
             Spacer(Modifier.width(6.dp))
             Text("${c.count}", style = TType.bodySmall.merge(TType.num), color = if (c.count == 0) TColors.text3 else TColors.text2)
         }
+    }
     }
 }
 

@@ -13,6 +13,8 @@ interface TorustRepository {
     val downloads: StateFlow<List<DownloadItem>>
     val seeds: StateFlow<List<SeedItem>>
     val history: StateFlow<List<HistoryItem>>
+    /** False while the engine restores its queue (the lists may still be empty then). */
+    val ready: StateFlow<Boolean>
 
     fun search(query: String, category: Category?): Flow<SearchEvent>
     suspend fun sources(): List<SourceInfo>
@@ -28,6 +30,7 @@ interface TorustRepository {
     suspend fun stopSeeding(id: String)
 
     suspend fun settings(): Settings
+    /** Throws when the engine could not apply or persist [s]. */
     suspend fun updateSettings(s: Settings)
 }
 
@@ -57,6 +60,8 @@ data class DownloadItem(
     val peers: Int,
     val etaSeconds: Long? = null,
     val error: String? = null,
+    /** Folder the item is saved in (null = the engine's download dir). */
+    val dir: String? = null,
 ) {
     val isLink: Boolean get() = id.startsWith(LINK_KEY)
 
@@ -76,6 +81,8 @@ data class SeedItem(
     val uploadedBytes: Long,
     val peers: Int,
     val trackerError: String? = null,
+    /** Folder the item is saved in (null = the engine's download dir). */
+    val dir: String? = null,
 ) {
     val ratio: Double get() = if (sizeBytes > 0) uploadedBytes.toDouble() / sizeBytes else 0.0
 }
@@ -89,6 +96,8 @@ data class HistoryItem(
     val files: Int? = null,
     /** unix ms */
     val completedAt: Long,
+    /** Folder the item was saved in (null = the engine's download dir). */
+    val dir: String? = null,
 )
 
 /** `TorrentResult` in Rust. */

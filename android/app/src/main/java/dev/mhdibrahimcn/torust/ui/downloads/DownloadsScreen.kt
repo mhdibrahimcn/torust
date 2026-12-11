@@ -201,7 +201,8 @@ fun DownloadsScreen(
             }
         }
         AnimatedVisibility(
-            visible = !selecting,
+            // Empty state already has the one orange primary ("Search torrents") and a paste field.
+            visible = !selecting && s.all.isNotEmpty(),
             modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
             enter = scaleIn(spring(0.8f, 380f)),
             exit = scaleOut(spring(0.8f, 380f)),

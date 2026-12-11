@@ -27,6 +27,7 @@ class EngineSettings(private val repo: TorustRepository, scope: CoroutineScope) 
 
     suspend fun current(): Settings = _state.value ?: repo.settings().also { _state.value = it }
 
+    /** Applies [transform]; the in-memory value changes only after the engine saved it (throws otherwise). */
     suspend fun update(transform: (Settings) -> Settings) {
         val next = transform(current())
         repo.updateSettings(next)
@@ -73,8 +74,10 @@ class TransferRules(
     private val _reason = MutableStateFlow<RuleReason?>(null)
     val reason: StateFlow<RuleReason?> = _reason.asStateFlow()
     private val override = MutableStateFlow(false)
-    private val pausedByRule = mutableSetOf<String>()
-    private val seedsPausedByRule = mutableSetOf<String>()
+    // Persisted: the engine saves a rule pause as a plain PAUSED, so after a process restart these
+    // sets are the only record of what to resume when the rule clears.
+    private val pausedByRule = prefs.idSet(KEY_HELD).toMutableSet()
+    private val seedsPausedByRule = prefs.idSet(KEY_HELD_SEEDS).toMutableSet()
     private val lock = Mutex()
 
     fun start() {
@@ -94,6 +97,15 @@ class TransferRules(
     private data class Inputs(val online: Boolean, val metered: Boolean, val battery: Int, val charging: Boolean, val wifiOnly: Boolean)
 
     private suspend fun apply(i: Inputs, p: UiSettings, overridden: Boolean) {
+        val before = pausedByRule.toSet() to seedsPausedByRule.toSet()
+        applyRules(i, p, overridden)
+        if (before != (pausedByRule.toSet() to seedsPausedByRule.toSet())) {
+            prefs.setIdSet(KEY_HELD, pausedByRule)
+            prefs.setIdSet(KEY_HELD_SEEDS, seedsPausedByRule)
+        }
+    }
+
+    private suspend fun applyRules(i: Inputs, p: UiSettings, overridden: Boolean) {
         val raw = when {
             i.wifiOnly && i.online && i.metered -> RuleReason.METERED
             p.pauseOnLowBattery && !i.charging && i.battery < p.batteryThreshold -> RuleReason.BATTERY
@@ -133,6 +145,11 @@ class TransferRules(
 
     /** Ids currently held back by a rule (for "paused on mobile data" meta lines). */
     fun isHeldByRule(id: String) = id in pausedByRule || id in seedsPausedByRule
+
+    companion object {
+        const val KEY_HELD = "heldByRule"
+        const val KEY_HELD_SEEDS = "seedsHeldByRule"
+    }
 }
 
 /** 1 Hz rate history per item for the Speed tab. */

@@ -14,7 +14,10 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -45,7 +48,13 @@ class SettingsViewModel(
         viewModelScope.launch { sources.value = repo.sources() }
     }
 
-    private fun engine(transform: (Settings) -> Settings) = viewModelScope.launch { engine.update(transform) }
+    private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    /** Engine settings that could not be saved (the switch snaps back). */
+    val errors: SharedFlow<String> = _errors.asSharedFlow()
+
+    private fun engine(transform: (Settings) -> Settings) = viewModelScope.launch {
+        runCatching { engine.update(transform) }.onFailure { _errors.tryEmit("Setting not saved: ${it.message ?: "engine error"}") }
+    }
     private fun ui(transform: (UiSettings) -> UiSettings) = prefs.update(transform)
 
     fun setWifiOnly(on: Boolean) = engine { it.copy(wifiOnly = on) }

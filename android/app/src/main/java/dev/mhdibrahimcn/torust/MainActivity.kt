@@ -62,6 +62,11 @@ class MainActivity : ComponentActivity() {
     /** magnet: links, .torrent files (content://) and text shared from a browser open the Add sheet. */
     private fun handleIntent(intent: Intent?) {
         intent ?: return
+        // Reopened from Recents: Android re-delivers the task's original VIEW/SEND intent. Ignore it.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (intent.action != Intent.ACTION_VIEW && intent.action != Intent.ACTION_SEND) return
+        // Consume it so a recreation (process death, locale change) doesn't add it again.
+        setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
         val requests = container.addRequests
         when (intent.action) {
             Intent.ACTION_VIEW -> {
@@ -73,6 +78,8 @@ class MainActivity : ComponentActivity() {
                         val (name, bytes) = withContext(Dispatchers.IO) { readTorrentUri(this@MainActivity, data) }
                         if (bytes != null) {
                             requests.value = AddRequest(torrentName = name ?: data.lastPathSegment, torrentBytes = bytes)
+                        } else {
+                            container.notices.tryEmit("Couldn't open ${name ?: "that file"}. Not readable, or over 10 MB.")
                         }
                     }
                 }

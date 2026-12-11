@@ -17,12 +17,27 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // The ABIs android/build-rust.sh builds libtorust_mobile.so for (drops JNA's extra ones).
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         // Rust engine by default. `-Ptorust.demo=true` builds the demo app on FakeTorustRepository
         // (canned data, no native code needed); the Compose UI tests in androidTest expect it.
         val demo = providers.gradleProperty("torust.demo").map { it.toBoolean() }.getOrElse(false)
         buildConfigField("boolean", "USE_FAKE_REPOSITORY", demo.toString())
+    }
+
+    // One APK per ABI for sideload/GitHub releases (an arm64 phone skips ~24 MB of unused native code),
+    // plus a universal APK. These are the ABIs android/build-rust.sh builds libtorust_mobile.so for.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = true
+        }
+    }
+    // JNA ships ABIs the engine isn't built for; keep them out of the universal APK.
+    packaging {
+        jniLibs {
+            excludes += listOf("lib/x86/**", "lib/armeabi/**", "lib/mips/**", "lib/mips64/**", "lib/riscv64/**", "lib/loongarch64/**", "lib/s390x/**", "lib/ppc64le/**")
+        }
     }
 
     // Release signing from env (keystore lives outside the repo):
@@ -62,6 +77,17 @@ android {
                 it.systemProperty("robolectric.pixelCopyRenderMode", "hardware")
                 it.maxHeapSize = "3g"
             }
+        }
+    }
+}
+
+// Per-ABI versionCodes (base * 10 + n) so a store or updater always prefers the matching split.
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            val abi = output.filters.find { it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI }?.identifier
+            val n = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86_64" to 3)[abi] ?: 0
+            output.versionCode.set((output.versionCode.orNull ?: 1) * 10 + n)
         }
     }
 }

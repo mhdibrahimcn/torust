@@ -17,6 +17,9 @@ import kotlinx.coroutines.withContext
  * MANAGE_EXTERNAL_STORAGE; API 26-28 use the legacy public dir (WRITE_EXTERNAL_STORAGE, maxSdk 28).
  */
 object Exporter {
+    /** API 26-28 write the public dir directly and need WRITE_EXTERNAL_STORAGE at runtime. */
+    val needsStoragePermission: Boolean get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+
     fun defaultDownloadDir(context: Context): File =
         File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "torust")
 
@@ -49,10 +52,16 @@ object Exporter {
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("MediaStore refused ${f.name}")
-            resolver.openOutputStream(uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            try {
+                (resolver.openOutputStream(uri) ?: error("Can't write ${f.name}")).use { out -> f.inputStream().use { it.copyTo(out) } }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Throwable) {
+                // Don't leave a half-written IS_PENDING row behind.
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
         } else {
             @Suppress("DEPRECATION")
             val target = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subdir)

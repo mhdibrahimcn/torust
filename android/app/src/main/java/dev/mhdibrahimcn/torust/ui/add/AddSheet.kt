@@ -27,6 +27,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,8 +71,9 @@ fun AddSheetContent(vm: AddViewModel, modifier: Modifier = Modifier) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val clip = clipboard.getText()?.text.orEmpty()
-    val clipUseful = InputParser.parse(clip).kind.let { it != InputKind.EMPTY && it != InputKind.INVALID }
+    // Only peek at the clip description (no "pasted from your clipboard" toast); read the text on tap.
+    var clipHasText by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { clipHasText = clipHasPlainText(context) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) scope.launch {
@@ -98,7 +100,7 @@ fun AddSheetContent(vm: AddViewModel, modifier: Modifier = Modifier) {
             modifier = Modifier.padding(horizontal = 4.dp).testTag("addHelper"),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PillButton("Paste", { vm.paste(clip) }, style = PillStyle.TONAL, icon = Lucide.Clipboard, height = 44.dp, highlighted = clipUseful && s.isEmpty, enabled = clip.isNotBlank())
+            PillButton("Paste", { vm.paste(clipboard.getText()?.text.orEmpty()) }, style = PillStyle.TONAL, icon = Lucide.Clipboard, height = 44.dp, highlighted = clipHasText && s.isEmpty, enabled = clipHasText)
             PillButton("Open .torrent", { picker.launch(arrayOf("application/x-bittorrent", "application/octet-stream")) }, style = PillStyle.TONAL, icon = Lucide.File, height = 44.dp)
         }
         MetaCard(s)
@@ -200,16 +202,20 @@ private fun MetaCard(s: AddUiState) {
     val showMagnet = !s.hasFile && (s.parsed.kind == InputKind.MAGNET || s.parsed.kind == InputKind.INFO_HASH || s.parsed.kind == InputKind.TORRENT_URL)
     if (info == null && !showMagnet) return
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(TColors.surface2)) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                name ?: "Unnamed torrent",
-                style = TType.bodyLarge.copy(fontWeight = FontWeight.Bold),
-                color = TColors.text1, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            if (info != null) Text(" · ${info.files.size} file${if (info.files.size == 1) "" else "s"}", style = TType.bodyMedium, color = TColors.text2)
-            Spacer(Modifier.weight(1f))
-            if (info != null) StatusChip("Metadata ready", ChipKind.GOLD, Lucide.Check)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    name ?: "Unnamed torrent",
+                    style = TType.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                    color = TColors.text1, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (info != null) Text(" · ${info.files.size} file${if (info.files.size == 1) "" else "s"}", style = TType.bodyMedium, color = TColors.text2, maxLines = 1, softWrap = false)
+            }
+            if (info != null) {
+                Spacer(Modifier.width(8.dp))
+                StatusChip("Metadata ready", ChipKind.GOLD, Lucide.Check)
+            }
         }
         if (info != null) {
             info.files.take(8).forEach { f ->
@@ -301,3 +307,11 @@ fun readTorrentUri(context: android.content.Context, uri: Uri) = readTorrent(con
 
 @Suppress("unused")
 private val keepBox: @Composable () -> Unit = { Box(Modifier) }
+
+/** True when the clipboard holds text. Reads only the description, which does not trigger the Android 12+ paste toast. */
+internal fun clipHasPlainText(context: android.content.Context): Boolean = runCatching {
+    val cm = context.getSystemService(android.content.ClipboardManager::class.java) ?: return false
+    cm.hasPrimaryClip() && cm.primaryClipDescription?.let {
+        it.hasMimeType(android.content.ClipDescription.MIMETYPE_TEXT_PLAIN) || it.hasMimeType(android.content.ClipDescription.MIMETYPE_TEXT_HTML)
+    } == true
+}.getOrDefault(false)

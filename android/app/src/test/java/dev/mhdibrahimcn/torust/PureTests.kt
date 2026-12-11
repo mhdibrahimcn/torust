@@ -78,6 +78,11 @@ class FormatAndNotificationTest {
     @Test
     fun formats() {
         assertEquals("3.78 of 5.91 GB", Fmt.bytesOf((3.78 * 1024 * 1024 * 1024).toLong(), (5.91 * 1024 * 1024 * 1024).toLong()))
+        val gb = 1024.0 * 1024 * 1024
+        assertEquals("218 GB", Fmt.bytes((218.0 * gb).toLong()))
+        assertEquals("41.2 GB", Fmt.bytes((41.2 * gb).toLong()))
+        assertEquals("1.98 GB", Fmt.bytes((1.98 * gb).toLong()))
+        assertEquals("12.00 of 218.00 GB", Fmt.bytesOf((12.0 * gb).toLong(), (218.0 * gb).toLong()))
         assertEquals("18" to "MB/s", Fmt.rateParts(18L * 1024 * 1024))
         assertEquals("6.2" to "MB/s", Fmt.rateParts((6.2 * 1024 * 1024).toLong()))
         assertEquals("2m 1s", Fmt.eta(121))
