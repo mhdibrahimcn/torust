@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Private torrents announced only to their own tracker again.** In 0.3.0 the trackers from Settings applied to the whole session, and the torrent library also added them to private torrents that list one tracker, so a private torrent could be announced to public trackers. Trackers from Settings are now added to each public torrent only. Editing them still keeps saved progress: a torrent is re-added without hashing its data again.
+- **The download limit holds while offline or while checking files.** A download stuck at 0 B/s for a minute still frees its slot, but not while there is no network (for example a VPN-bound connection that dropped), and not while existing data is being checked. Before, the whole queue could start at once when the network came back.
+
 ## 0.3.0 (2026-12-11)
 
 ### New
