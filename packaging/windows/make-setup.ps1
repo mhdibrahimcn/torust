@@ -1,4 +1,4 @@
-# Build the installer: make-setup.ps1 -Exes <dir with torust.exe + torust-gui.exe> -Version 0.4.0 -Out dist
+# Build the installer: make-setup.ps1 -Exes <dir with torust.exe + torust-gui.exe> -Version 0.5.0 -Out dist
 param([Parameter(Mandatory)] [string] $Exes, [Parameter(Mandatory)] [string] $Version, [string] $Out = 'dist')
 $ErrorActionPreference = 'Stop'
 foreach ($f in 'torust.exe', 'torust-gui.exe') { if (-not (Test-Path (Join-Path $Exes $f))) { throw "missing $Exes\$f" } }
