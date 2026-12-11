@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub mod transfer;
+
 pub const APP_NAME: &str = "torust";
 
 pub struct Paths {

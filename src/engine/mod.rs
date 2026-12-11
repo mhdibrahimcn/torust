@@ -18,6 +18,7 @@
 //! are not exposed (`incoming_peers` = 0), private torrents use only their
 //! first tracker (librqbit limitation), and the HTTP search client's bind
 //! address (`util::http::set_bind_address`) is fixed at first start.
+pub mod bandwidth;
 pub mod meta;
 pub mod net;
 pub mod persist;
@@ -241,6 +242,15 @@ struct State {
     seen_peers: HashMap<String, Vec<SocketAddr>>,
     /// Downloads: when it was last started or last at `SLOW_RATE`+.
     last_active: HashMap<String, Instant>,
+    /// Per-torrent speed caps (queue, seed and history share one entry).
+    /// Persisted in torrent-limits.json.
+    torrent_limits: HashMap<String, bandwidth::SpeedLimits>,
+    /// The caps each torrent now in the session was added with: librqbit
+    /// fixes them at add time, so a change means a re-add. Torrents librqbit
+    /// restored from its own saved session have none (it does not save them).
+    applied_limits: HashMap<String, bandwidth::SpeedLimits>,
+    /// Torrents whose next attach hashes all data on disk (force recheck).
+    recheck: HashSet<String>,
 }
 
 impl State {
@@ -333,6 +343,10 @@ impl State {
         for k in dead {
             self.selections.remove(&k);
         }
+        let dead: Vec<String> = self.torrent_limits.keys().filter(|k| !live.contains(k)).cloned().collect();
+        for k in dead {
+            self.torrent_limits.remove(&k);
+        }
     }
     fn sorted_items(&self) -> Vec<QueueItem> {
         let mut v: Vec<QueueItem> = self.items.values().cloned().collect();
@@ -423,6 +437,15 @@ struct NetState {
     online: bool,
 }
 
+#[derive(Default)]
+struct BwState {
+    cfg: bandwidth::Bandwidth,
+    switch: bandwidth::AltSwitch,
+    /// What the session (and the linked HTTP queue) run with.
+    applied: Option<bandwidth::BandwidthStatus>,
+    http: Option<Weak<crate::http::HttpManager>>,
+}
+
 struct CachedPreview {
     bytes: Vec<u8>,
     peers: Vec<SocketAddr>,
@@ -433,8 +456,12 @@ struct Inner {
     previews: Mutex<HashMap<String, CachedPreview>>,
     opts: QueueOptions,
     dirs: StateDirs,
-    tuning: EngineTuning,
+    /// Mutable for `Queue::set_upnp` (applied on the next session build).
+    tuning: Mutex<EngineTuning>,
     lib_persistence: bool,
+    bw: Mutex<BwState>,
+    /// Global share-ratio limit for seeds; None = none.
+    seed_ratio: Mutex<Option<f64>>,
     tx: broadcast::Sender<QueueEvent>,
     st: Mutex<State>,
     session: Mutex<Option<Arc<Session>>>,
@@ -453,6 +480,9 @@ struct Spec {
     extra: Vec<String>,
     /// librqbit file ids; None = all.
     only_files: Option<Vec<usize>>,
+    limits: bandwidth::SpeedLimits,
+    /// Hash the data on disk (no fastresume).
+    recheck: bool,
 }
 
 fn spec_for(s: &State, id: &str) -> Option<Spec> {
@@ -466,6 +496,8 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
             private: it.private == Some(true),
             extra: s.extra_trackers(),
             only_files: s.selection(id).map(|v| v.to_vec()),
+            limits: s.torrent_limits.get(id).copied().unwrap_or_default(),
+            recheck: s.recheck.contains(id),
         });
     }
     let sd = s.seed(id).filter(|s| s.status == SeedStatus::Seeding)?;
@@ -475,6 +507,8 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
         private: s.hist(id).and_then(|h| h.private) == Some(true),
         extra: s.extra_trackers(),
         only_files: s.selection(id).map(|v| v.to_vec()),
+        limits: s.torrent_limits.get(id).copied().unwrap_or_default(),
+        recheck: s.recheck.contains(id),
     })
 }
 
@@ -491,6 +525,43 @@ impl Inner {
     }
     fn session(&self) -> Option<Arc<Session>> {
         self.session.lock().clone()
+    }
+
+    /// Work out the speed limits in force (normal or alternative, schedule
+    /// and manual switch) and, when they changed, hand them to librqbit's
+    /// session limiter and the linked HTTP queue. Live: nothing restarts.
+    fn apply_bandwidth(&self) {
+        // (the guard must drop before apply_bandwidth_at locks again)
+        let cfg = self.bw.lock().cfg;
+        self.apply_bandwidth_at(bandwidth_scheduled(&cfg));
+    }
+
+    fn apply_bandwidth_at(&self, scheduled: bool) {
+        let (st, http) = {
+            let mut b = self.bw.lock();
+            let alt = b.switch.active(scheduled);
+            let st = bandwidth::BandwidthStatus { alt_active: alt, scheduled, limits: b.cfg.limits(alt) };
+            if b.applied == Some(st) {
+                return;
+            }
+            b.applied = Some(st);
+            (st, b.http.clone())
+        };
+        if let Some(sess) = self.session() {
+            sess.ratelimits.set_download_bps(bandwidth::nz(st.limits.down));
+            sess.ratelimits.set_upload_bps(bandwidth::nz(st.limits.up));
+        }
+        if let Some(m) = http.and_then(|w| w.upgrade()) {
+            // The alternative download limit also caps direct downloads.
+            m.set_speed_cap(if st.alt_active { st.limits.down } else { None });
+        }
+        tracing::debug!(
+            "speed limits now down {:?} up {:?}{}",
+            st.limits.down,
+            st.limits.up,
+            if st.alt_active { " (alternative)" } else { "" }
+        );
+        self.changed();
     }
 
     fn cached_preview(&self, id: &str) -> Option<(Vec<u8>, Vec<SocketAddr>)> {
@@ -659,14 +730,18 @@ impl Inner {
         // never overwritten by an earlier one.
         let _w = self.write_lock.lock();
         self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
-        let (items, history, seeds, sel) = {
+        let (items, history, seeds, sel, lim) = {
             let mut s = self.st.lock();
             s.prune_selections();
-            (s.sorted_items(), s.history.clone(), s.seed_records(), s.selections.clone())
+            (s.sorted_items(), s.history.clone(), s.seed_records(), s.selections.clone(), s.torrent_limits.clone())
         };
         let sel_map: std::collections::BTreeMap<&String, &Vec<usize>> = sel.iter().map(|(k, v)| (k, v)).collect();
         if let Err(e) = persist::save_selections(&self.dirs.selections_file(), &sel_map) {
             tracing::warn!("saving file selections: {e:#}");
+        }
+        let lim_map: std::collections::BTreeMap<&String, &bandwidth::SpeedLimits> = lim.iter().map(|(k, v)| (k, v)).collect();
+        if let Err(e) = persist::save_torrent_limits(&self.dirs.torrent_limits_file(), &lim_map) {
+            tracing::warn!("saving torrent speed limits: {e:#}");
         }
         if let Err(e) = persist::save_queue(&self.dirs.queue_file, &items) {
             tracing::warn!("saving queue: {e:#}");
@@ -700,6 +775,7 @@ impl Inner {
             }
         }
         if let Some(key) = hash_of(id) {
+            self.st.lock().applied_limits.remove(id);
             let _ = sess.delete(key, false).await;
         }
     }
@@ -745,7 +821,9 @@ impl Inner {
                 .collect();
             let missing_tracker = !spec.private && meta::lacks_tracker(&have, &wanted_trackers);
             let same_folder = want.as_deref().is_none_or(|w| w == h.output_folder());
-            let keep = !missing_tracker && same_folder;
+            // librqbit fixes a torrent's own speed caps when it is added.
+            let have_limits = self.st.lock().applied_limits.get(id).copied().unwrap_or_default();
+            let keep = !missing_tracker && same_folder && have_limits == spec.limits && !spec.recheck;
             // Same folder: switch the file selection in place when it changed
             // (fails while librqbit is still initializing: re-add instead).
             let keep = keep
@@ -770,8 +848,10 @@ impl Inner {
             // Re-added to another folder: start over there. In the same
             // folder the data is unchanged: keep librqbit's fastresume
             // bitfield across the delete so the re-add skips a full re-hash.
-            let bitv = same_folder.then(|| self.bitv_file(id)).flatten();
+            // A recheck drops it: without fastresume librqbit hashes every piece.
+            let bitv = (same_folder && !spec.recheck).then(|| self.bitv_file(id)).flatten();
             let saved = bitv.as_ref().and_then(|f| std::fs::read(f).ok());
+            self.st.lock().applied_limits.remove(id);
             let _ = sess.delete(key()?, false).await;
             if let (Some(f), Some(b)) = (bitv, saved) {
                 if let Err(e) = std::fs::write(&f, b) {
@@ -827,12 +907,18 @@ impl Inner {
         let folder = meta::output_folder(&spec.dir, info.name.as_deref(), info.multi_file, id);
         let mut peers = meta::magnet_peers(&spec.magnet);
         peers.extend(seen);
+        if spec.recheck {
+            if let Some(f) = self.bitv_file(id) {
+                let _ = std::fs::remove_file(f);
+            }
+        }
         let opts = AddTorrentOptions {
             overwrite: true,
             output_folder: Some(folder.to_string_lossy().into_owned()),
             trackers: (!trackers.is_empty()).then_some(trackers),
             initial_peers: (!peers.is_empty()).then_some(peers),
             only_files,
+            ratelimits: spec.limits.to_librqbit(),
             ..Default::default()
         };
         let h = sess
@@ -840,6 +926,11 @@ impl Inner {
             .await?
             .into_handle()
             .context("torrent was not added")?;
+        {
+            let mut s = self.st.lock();
+            s.applied_limits.insert(id.to_string(), spec.limits);
+            s.recheck.remove(id);
+        }
         if h.is_paused() {
             sess.unpause(&h).await?;
         }
@@ -1214,6 +1305,8 @@ impl Inner {
         }
 
         self.flush_soon();
+        // The schedule is checked every tick: a switch lands within a second.
+        self.apply_bandwidth();
         if n % REAP_EVERY_TICKS == 0 {
             self.reap().await;
         }
@@ -1223,18 +1316,23 @@ impl Inner {
     }
 
     async fn reap(self: &Arc<Self>) {
+        let ratio = *self.seed_ratio.lock();
         let due = {
             let s = self.st.lock();
-            reaper::due_seeds(&s.seeds, &s.history, self.opts.seed_time_ms, crate::util::format::now_unix_ms())
+            reaper::due_seeds_with(&s.seeds, &s.history, self.opts.seed_time_ms, ratio, crate::util::format::now_unix_ms())
         };
         for d in due {
             self.stop_seeding(&d.id).await;
+            let why = match d.reason {
+                reaper::DueReason::SeedTime => "seed time reached",
+                reaper::DueReason::Ratio => "share ratio reached",
+            };
             if self.opts.delete_files_on_reap {
                 let (dir, name) = (PathBuf::from(&d.dir), d.name.clone());
                 let _ = tokio::task::spawn_blocking(move || persist::delete_seed_data(&dir, &name)).await;
-                tracing::info!("seed time reached, stopped seeding + deleted files: {}", d.name);
+                tracing::info!("{why}, stopped seeding + deleted files: {}", d.name);
             } else {
-                tracing::info!("seed time reached, stopped seeding (files kept): {}", d.name);
+                tracing::info!("{why}, stopped seeding (files kept): {}", d.name);
             }
         }
     }
@@ -1326,7 +1424,8 @@ impl Inner {
     }
 
     async fn build_session_on(&self, n: &NetState, peer_port: Option<u16>) -> anyhow::Result<Arc<Session>> {
-        let t = &self.tuning;
+        let t = self.tuning.lock().clone();
+        let t = &t;
         let bound_ip = n.bound.as_ref().map(|b| IpAddr::V4(b.address));
         let mut so = SessionOptions::default();
         let dht_port = n.opts.dht_port.filter(|p| !(t.utp && Some(*p) == peer_port));
@@ -1368,6 +1467,7 @@ impl Inner {
         so.runtime_worker_threads = Some(blocking_permits());
         so.concurrent_init_limit = Some(3);
         so.disable_local_service_discovery = !t.lsd;
+        so.ratelimits = self.bw.lock().applied.map(|a| a.limits).unwrap_or_default().to_librqbit();
         so.cancellation_token = Some(self.cancel.child_token());
         std::fs::create_dir_all(&self.dirs.session_dir).ok();
         Session::new_with_opts(self.dirs.session_dir.clone(), so).await
@@ -1453,12 +1553,14 @@ impl Inner {
     fn restore(self: &Arc<Self>, safe: bool) {
         let history = persist::load_history(&self.dirs.history_file);
         let selections = persist::load_selections(&self.dirs.selections_file());
+        let torrent_limits = persist::load_torrent_limits(&self.dirs.torrent_limits_file());
         let items = reconcile::reconcile_queue(persist::load_queue(&self.dirs.queue_file));
         let seeds = persist::load_seeds(&self.dirs.seeds_file);
         {
             let mut s = self.st.lock();
             s.history = history;
             s.selections = selections;
+            s.torrent_limits = torrent_limits;
             if safe {
                 for mut it in items {
                     if matches!(it.status, DownloadStatus::Downloading | DownloadStatus::Queued) {
@@ -1501,6 +1603,11 @@ impl Inner {
 /// The queue, seeds and history as last saved under `dirs`, read without a
 /// session (newest first, live stats zeroed). Lets a UI show the lists while
 /// `Queue::start` is still restoring; the queue's own lists replace them.
+/// The schedule says "alternative limits" now (local time).
+fn bandwidth_scheduled(cfg: &bandwidth::Bandwidth) -> bool {
+    cfg.schedule.enabled && cfg.schedule.active_now()
+}
+
 pub fn saved_lists(dirs: &StateDirs) -> (Vec<QueueItem>, Vec<SeedItem>, Vec<HistoryItem>) {
     let history = persist::load_history(&dirs.history_file);
     let mut items = reconcile::reconcile_queue(persist::load_queue(&dirs.queue_file));
@@ -1547,7 +1654,9 @@ impl Queue {
             lib_persistence: opts.restore && !safe,
             opts,
             dirs,
-            tuning: cfg.tuning,
+            tuning: Mutex::new(cfg.tuning),
+            bw: Mutex::new(BwState::default()),
+            seed_ratio: Mutex::new(None),
             tx,
             st: Mutex::new(State::default()),
             session: Mutex::new(None),
@@ -1919,6 +2028,7 @@ impl Queue {
             s.last_active.remove(id);
             // peer hints a preview left for an attach that never ran
             s.seen_peers.remove(id);
+            s.recheck.remove(id);
             i.promote(&mut s);
             h
         };
@@ -1947,6 +2057,7 @@ impl Queue {
             s.no_playlist.remove(id);
             s.seen_peers.remove(id);
             s.last_active.remove(id);
+            s.recheck.remove(id);
             if had_item {
                 i.promote(&mut s);
             }
@@ -2189,6 +2300,181 @@ impl Queue {
             anyhow::bail!("could not seed {}", torrent_path.display());
         }
         Ok((magnet, torrent_path))
+    }
+
+    /// Replace the speed settings (normal and alternative limits, schedule).
+    /// Applied live. `bw.alt_on` is not read here: see `set_alt_speed` and
+    /// `apply_transfer_settings`.
+    pub fn set_bandwidth(&self, bw: bandwidth::Bandwidth) {
+        self.inner.bw.lock().cfg = bw;
+        self.inner.apply_bandwidth();
+    }
+
+    pub fn bandwidth(&self) -> bandwidth::Bandwidth {
+        self.inner.bw.lock().cfg
+    }
+
+    /// Turn the alternative limits on or off by hand. With a schedule this
+    /// holds until the schedule next switches (see `AltSwitch`).
+    pub fn set_alt_speed(&self, on: bool) {
+        {
+            let mut b = self.inner.bw.lock();
+            let scheduled = bandwidth_scheduled(&b.cfg);
+            b.switch.set(on, scheduled);
+        }
+        self.inner.apply_bandwidth();
+    }
+
+    /// The limits in force right now.
+    pub fn bandwidth_status(&self) -> bandwidth::BandwidthStatus {
+        self.inner.bw.lock().applied.unwrap_or_default()
+    }
+
+    /// Let the alternative download limit also cap this HTTP queue.
+    pub fn link_http(&self, m: &Arc<crate::http::HttpManager>) {
+        let st = {
+            let mut b = self.inner.bw.lock();
+            b.http = Some(Arc::downgrade(m));
+            b.applied
+        };
+        if let Some(st) = st {
+            m.set_speed_cap(if st.alt_active { st.limits.down } else { None });
+        }
+    }
+
+    /// Stop seeding once uploaded / size reaches `ratio` (None = never). The
+    /// upload counted is librqbit's since the torrent last started.
+    pub fn set_seed_ratio(&self, ratio: Option<f64>) {
+        *self.inner.seed_ratio.lock() = ratio.and_then(crate::config::transfer::valid_ratio);
+    }
+
+    pub fn seed_ratio(&self) -> Option<f64> {
+        *self.inner.seed_ratio.lock()
+    }
+
+    /// Speed limits, seed ratio and UPnP from config.json's transfer keys
+    /// (`config::transfer`). The peer port is a `NetworkOptions` field: pass
+    /// it there at start or through `reconfigure_network`.
+    pub async fn apply_transfer_settings(&self, t: &crate::config::transfer::Transfer) {
+        self.set_bandwidth(t.bandwidth);
+        if !t.bandwidth.schedule.enabled {
+            self.set_alt_speed(t.bandwidth.alt_on);
+        }
+        self.set_seed_ratio(t.seed_ratio);
+        if let Err(e) = self.set_upnp(t.upnp).await {
+            tracing::warn!("network: applying the UPnP setting failed: {e}");
+        }
+    }
+
+    /// A torrent's own speed caps (on top of the global ones). librqbit sets
+    /// these when a torrent is added, so a running torrent is re-added (its
+    /// files and verified pieces are kept). Unknown id = false.
+    pub fn set_torrent_limits(&self, id: &str, limits: bandwidth::SpeedLimits) -> bool {
+        let i = &self.inner;
+        {
+            let mut s = i.st.lock();
+            if !s.tracked(id) && s.hist(id).is_none() {
+                return false;
+            }
+            if s.torrent_limits.get(id).copied().unwrap_or_default() == limits {
+                return true;
+            }
+            if limits.is_unlimited() {
+                s.torrent_limits.remove(id);
+            } else {
+                s.torrent_limits.insert(id.to_string(), limits);
+            }
+            if s.wanted(id) {
+                // the attach finds it in the session with other caps: re-add
+                s.take_handle(id);
+                i.spawn_attach(&mut s, id);
+            }
+        }
+        i.persist();
+        i.changed();
+        true
+    }
+
+    pub fn torrent_limits(&self, id: &str) -> bandwidth::SpeedLimits {
+        self.inner.st.lock().torrent_limits.get(id).copied().unwrap_or_default()
+    }
+
+    /// Every torrent with caps of its own.
+    pub fn all_torrent_limits(&self) -> HashMap<String, bandwidth::SpeedLimits> {
+        self.inner.st.lock().torrent_limits.clone()
+    }
+
+    /// Hash every piece on disk again (like qBittorrent's "Force recheck"):
+    /// the torrent is re-added without its fastresume data. A paused or
+    /// failed download starts so the check can run, a stopped seed starts
+    /// seeding; files are never deleted. Unknown id = false.
+    pub async fn force_recheck(&self, id: &str) -> bool {
+        let i = &self.inner;
+        enum Then {
+            Attach,
+            Resume,
+            Retry,
+            Seed,
+        }
+        let then = {
+            let mut s = i.st.lock();
+            let then = if let Some(it) = s.items.get(id) {
+                match it.status {
+                    DownloadStatus::Downloading | DownloadStatus::Queued => Then::Attach,
+                    DownloadStatus::Paused => Then::Resume,
+                    DownloadStatus::Failed => Then::Retry,
+                    DownloadStatus::Completed => return false,
+                }
+            } else if s.seed(id).is_some() || s.hist(id).is_some() {
+                if s.seed(id).is_some_and(|x| x.status == SeedStatus::Seeding) {
+                    Then::Attach
+                } else {
+                    Then::Seed
+                }
+            } else {
+                return false;
+            };
+            s.recheck.insert(id.to_string());
+            if s.seed(id).is_some_and(|x| x.status == SeedStatus::Seeding) {
+                // its on-disk check starts over (stray grace)
+                s.seed_started.insert(id.to_string(), None);
+                s.stray_hits.insert(id.to_string(), 0);
+            }
+            if matches!(then, Then::Attach) && s.wanted(id) {
+                s.take_handle(id);
+                i.spawn_attach(&mut s, id);
+            }
+            then
+        };
+        match then {
+            Then::Attach => {}
+            Then::Resume => self.resume(id).await,
+            Then::Retry => self.retry(id).await,
+            Then::Seed => self.start_seeding(id).await,
+        }
+        i.changed();
+        true
+    }
+
+    /// UPnP port forwarding on or off. Rebuilds the session when it changes
+    /// (torrents are re-attached, verified pieces kept).
+    pub async fn set_upnp(&self, on: bool) -> Result<NetworkStatus, String> {
+        {
+            let mut t = self.inner.tuning.lock();
+            if t.upnp == on {
+                return Ok(self.network_status());
+            }
+            t.upnp = on;
+        }
+        let online = self.inner.session().is_some();
+        if online {
+            self.inner.restart_session().await?;
+        }
+        Ok(self.network_status())
+    }
+
+    pub fn upnp(&self) -> bool {
+        self.inner.tuning.lock().upnp
     }
 
     /// Flush state to disk and stop the session.

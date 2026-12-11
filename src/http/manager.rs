@@ -169,7 +169,18 @@ pub struct HttpManager {
     state: Mutex<State>,
     tx: broadcast::Sender<HttpEvent>,
     limiter: Arc<Limiter>,
+    /// An extra cap on top of `speed_limit` (the torrent queue's alternative
+    /// download limit while it is on); the lower one wins.
+    cap: Mutex<Option<u64>>,
     stop_ticker: CancellationToken,
+}
+
+/// The lower of two optional rates (None = no limit).
+pub fn lower_rate(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) | (None, x) => x,
+    }
 }
 
 impl HttpManager {
@@ -188,6 +199,7 @@ impl HttpManager {
         let (tx, _) = broadcast::channel(1024);
         let me = Arc::new(Self {
             limiter: Arc::new(Limiter::new(cfg.speed_limit)),
+            cap: Mutex::new(None),
             cfg: Mutex::new(cfg),
             state: Mutex::new(State { items, ..Default::default() }),
             tx,
@@ -231,7 +243,20 @@ impl HttpManager {
 
     pub fn set_speed_limit(&self, bytes_per_sec: Option<u64>) {
         self.cfg.lock().speed_limit = bytes_per_sec;
-        self.limiter.set_rate(bytes_per_sec);
+        self.limiter.set_rate(lower_rate(bytes_per_sec, *self.cap.lock()));
+    }
+
+    /// A temporary cap over the configured limit (None = lift it); the
+    /// lower of the two applies. Live, like `set_speed_limit`.
+    pub fn set_speed_cap(&self, cap: Option<u64>) {
+        *self.cap.lock() = cap;
+        let limit = self.cfg.lock().speed_limit;
+        self.limiter.set_rate(lower_rate(limit, cap));
+    }
+
+    /// The rate the downloads are held to now (None = unlimited).
+    pub fn effective_speed_limit(&self) -> Option<u64> {
+        self.limiter.rate()
     }
 
     pub fn set_max_downloads(self: &Arc<Self>, n: usize) {

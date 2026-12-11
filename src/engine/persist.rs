@@ -50,6 +50,12 @@ impl StateDirs {
         self.queue_file.with_file_name("selections.json")
     }
 
+    /// id -> per-torrent speed caps (`Queue::set_torrent_limits`), beside
+    /// queue.json; a missing entry means no cap of its own.
+    pub fn torrent_limits_file(&self) -> PathBuf {
+        self.queue_file.with_file_name("torrent-limits.json")
+    }
+
     /// The peer port this install listens on when none is configured.
     pub fn listen_port_file(&self) -> PathBuf {
         self.session_dir.join("listen-port")
@@ -125,6 +131,23 @@ pub fn save_selections(file: &Path, sel: &std::collections::BTreeMap<&String, &V
         return Ok(());
     }
     config::write_json_atomic_compact(file, sel)
+}
+
+pub fn load_torrent_limits(file: &Path) -> std::collections::HashMap<String, super::bandwidth::SpeedLimits> {
+    let mut m: std::collections::HashMap<String, super::bandwidth::SpeedLimits> = config::read_json(file).unwrap_or_default();
+    m.retain(|_, l| !l.is_unlimited());
+    m
+}
+
+pub fn save_torrent_limits(
+    file: &Path,
+    limits: &std::collections::BTreeMap<&String, &super::bandwidth::SpeedLimits>,
+) -> anyhow::Result<()> {
+    if limits.is_empty() {
+        let _ = std::fs::remove_file(file);
+        return Ok(());
+    }
+    config::write_json_atomic_compact(file, limits)
 }
 
 pub fn save_torrent_meta(dirs: &StateDirs, id: &str, bytes: &[u8]) {

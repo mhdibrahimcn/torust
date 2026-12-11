@@ -787,3 +787,194 @@ async fn state_files_are_coalesced_and_compact() {
     assert_eq!(persist::load_queue(&dirs.queue_file).len(), 1, "shutdown flushes");
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn seed_rec(id: &str, size: u64, uploaded: u64) -> (SeedItem, HistoryItem) {
+    let seed = SeedItem {
+        id: id.into(),
+        name: format!("n{}", &id[..4]),
+        source: None,
+        magnet: meta::build_magnet(id, None, &[]),
+        dir: "/nonexistent".into(),
+        size_bytes: size,
+        status: SeedStatus::Seeding,
+        upload_speed: 0,
+        uploaded,
+        peers: 0,
+        tracker_error: None,
+    };
+    let hist = HistoryItem {
+        id: id.into(),
+        name: seed.name.clone(),
+        source: None,
+        magnet: seed.magnet.clone(),
+        dir: seed.dir.clone(),
+        size_bytes: size,
+        files: None,
+        completed_at: crate::util::format::now_unix_ms(),
+        seed_time_ms: None,
+        private: None,
+    };
+    (seed, hist)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seed_ratio_stops_seeding_files_kept() {
+    let root = tmp("ratio");
+    let q = Queue::start_with(QueueOptions::default(), StartConfig { dirs: Some(StateDirs::under(&root)), tuning: quiet() })
+        .await
+        .unwrap();
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    {
+        let mut s = q.inner.st.lock();
+        for (sd, h) in [seed_rec(&a, 1000, 2000), seed_rec(&b, 1000, 900)] {
+            s.seeds.push(sd);
+            s.history.push(h);
+        }
+    }
+    // No ratio limit (the default): nothing stops.
+    q.inner.reap().await;
+    assert!(q.seeds().iter().all(|s| s.status == SeedStatus::Seeding));
+    q.set_seed_ratio(Some(0.0));
+    assert_eq!(q.seed_ratio(), None, "0 is no limit");
+    q.set_seed_ratio(Some(1.0));
+    q.inner.reap().await;
+    let st = |id: &str| q.seeds().into_iter().find(|s| s.id == id).unwrap().status;
+    assert_eq!(st(&a), SeedStatus::Paused, "ratio 2.0 >= 1.0 stops");
+    assert_eq!(st(&b), SeedStatus::Seeding, "ratio 0.9 keeps seeding");
+    assert_eq!(q.history().len(), 2, "history is kept");
+    q.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn global_and_alternative_limits_apply_live() {
+    use bandwidth::{AltSchedule, Bandwidth, SpeedLimits};
+    let root = tmp("bw");
+    let q = Queue::start_with(QueueOptions::default(), StartConfig { dirs: Some(StateDirs::under(&root)), tuning: quiet() })
+        .await
+        .unwrap();
+    let http = crate::http::HttpManager::start(crate::http::HttpConfig::under(&root.join("http")));
+    q.link_http(&http);
+    let sess_limits = |q: &Queue| {
+        let s = q.inner.session().unwrap();
+        (s.ratelimits.get_download_bps().map(|n| n.get()), s.ratelimits.get_upload_bps().map(|n| n.get()))
+    };
+    // Defaults: unlimited, as before.
+    assert_eq!(q.bandwidth_status().limits, SpeedLimits::default());
+    assert_eq!(sess_limits(&q), (None, None));
+    let bw = Bandwidth {
+        normal: SpeedLimits { down: Some(4 << 20), up: Some(1 << 20) },
+        alt: SpeedLimits { down: Some(256 << 10), up: Some(64 << 10) },
+        ..Default::default()
+    };
+    q.set_bandwidth(bw);
+    assert_eq!(sess_limits(&q), (Some(4 << 20), Some(1 << 20)));
+    assert_eq!(http.effective_speed_limit(), None, "normal limits leave direct downloads alone");
+    q.set_alt_speed(true);
+    let st = q.bandwidth_status();
+    assert!(st.alt_active && !st.scheduled);
+    assert_eq!(sess_limits(&q), (Some(256 << 10), Some(64 << 10)));
+    assert_eq!(http.effective_speed_limit(), Some(256 << 10), "the alternative download limit caps direct downloads");
+    // A rebuilt session (network change) keeps the limits in force.
+    q.inner.restart_session().await.unwrap();
+    assert_eq!(sess_limits(&q), (Some(256 << 10), Some(64 << 10)));
+    q.set_alt_speed(false);
+    assert_eq!(sess_limits(&q), (Some(4 << 20), Some(1 << 20)));
+    assert_eq!(http.effective_speed_limit(), None);
+    // A schedule covering the whole week turns the alternative limits on by itself.
+    q.set_bandwidth(Bandwidth { schedule: AltSchedule { enabled: true, days: bandwidth::EVERY_DAY, from_min: 0, to_min: 0 }, ..bw });
+    assert!(q.bandwidth_status().scheduled);
+    // The manual "off" a moment ago was made outside the schedule: the schedule wins now.
+    assert!(q.bandwidth_status().alt_active);
+    // Turning it off by hand holds while the schedule stays on.
+    q.set_alt_speed(false);
+    q.inner.apply_bandwidth();
+    assert!(!q.bandwidth_status().alt_active);
+    assert_eq!(sess_limits(&q), (Some(4 << 20), Some(1 << 20)));
+    q.shutdown().await;
+    http.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn torrent_limits_readd_and_survive_restart() {
+    use bandwidth::SpeedLimits;
+    let root = tmp("tlim");
+    let (album, bytes) = make_torrent(&root).await;
+    let dirs = StateDirs::under(&root.join("Q"));
+    let start = || {
+        Queue::start_with(QueueOptions { restore: true, ..Default::default() }, StartConfig { dirs: Some(dirs.clone()), tuning: quiet() })
+    };
+    let q = start().await.unwrap();
+    let id = meta::parse_torrent(&bytes).unwrap().info_hash;
+    let input = AddInput { id: id.clone(), torrent_bytes: Some(bytes.clone()), ..Default::default() };
+    assert_eq!(q.add(input, album.parent().unwrap().to_path_buf()).await, AddOutcome::Added);
+    assert!(wait_for(30, || q.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding)).await);
+    assert!(wait_for(10, || q.inner.st.lock().handles.contains_key(&id)).await);
+    let old = q.inner.st.lock().handles.get(&id).cloned().unwrap();
+    assert!(!q.set_torrent_limits(&"f".repeat(40), SpeedLimits { down: Some(1), up: None }), "unknown id");
+    let lim = SpeedLimits { down: Some(100 << 10), up: Some(50 << 10) };
+    assert!(q.set_torrent_limits(&id, lim));
+    assert_eq!(q.torrent_limits(&id), lim);
+    // librqbit takes per-torrent caps at add time: the seed is re-added.
+    let readded = wait_for(20, || {
+        let s = q.inner.st.lock();
+        s.applied_limits.get(&id) == Some(&lim) && s.handles.get(&id).is_some_and(|h| !Arc::ptr_eq(h, &old))
+    })
+    .await;
+    assert!(readded, "not re-added with its caps");
+    assert!(q.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding));
+    q.shutdown().await;
+    assert!(dirs.torrent_limits_file().exists());
+
+    let q2 = start().await.unwrap();
+    assert_eq!(q2.torrent_limits(&id), lim, "kept across a restart");
+    // librqbit restored it without caps: the first attach re-adds it with them.
+    assert!(wait_for(20, || q2.inner.st.lock().applied_limits.get(&id) == Some(&lim)).await);
+    assert!(q2.set_torrent_limits(&id, SpeedLimits::default()));
+    assert!(wait_for(20, || q2.inner.st.lock().applied_limits.get(&id) == Some(&SpeedLimits::default())).await);
+    q2.shutdown().await;
+    assert!(!dirs.torrent_limits_file().exists(), "no caps left: no file");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_recheck_hashes_every_piece() {
+    let root = tmp("recheck");
+    let (album, bytes) = make_torrent(&root).await;
+    let dirs = StateDirs::under(&root.join("Q"));
+    let start = || {
+        Queue::start_with(QueueOptions { restore: true, ..Default::default() }, StartConfig { dirs: Some(dirs.clone()), tuning: quiet() })
+    };
+    let q = start().await.unwrap();
+    let id = meta::parse_torrent(&bytes).unwrap().info_hash;
+    let input = AddInput { id: id.clone(), torrent_bytes: Some(bytes.clone()), ..Default::default() };
+    assert_eq!(q.add(input, album.parent().unwrap().to_path_buf()).await, AddOutcome::Added);
+    assert!(wait_for(30, || q.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding)).await);
+    let bitv = q.inner.bitv_file(&id).unwrap();
+    assert!(wait_for(10, || bitv.exists()).await);
+    q.shutdown().await;
+    // Under-claim in the fastresume bitfield: only a full hash finds those pieces.
+    let mut b = std::fs::read(&bitv).unwrap();
+    b[0] = 0;
+    std::fs::write(&bitv, &b).unwrap();
+
+    let q2 = start().await.unwrap();
+    let settled = |h: &Arc<ManagedTorrent>| h.stats().total_bytes > 0 && !matches!(h.stats().state, TorrentStatsState::Initializing { .. });
+    assert!(wait_for(20, || q2.inner.st.lock().handles.get(&id).is_some_and(settled)).await);
+    let old = q2.inner.st.lock().handles.get(&id).cloned().unwrap();
+    assert!(old.stats().progress_bytes < old.stats().total_bytes, "fastresume was trusted");
+    assert!(!q2.force_recheck(&"f".repeat(40)).await, "unknown id");
+    assert!(q2.force_recheck(&id).await);
+    let new = {
+        let ok = wait_for(30, || q2.inner.st.lock().handles.get(&id).is_some_and(|h| !Arc::ptr_eq(h, &old) && settled(h))).await;
+        assert!(ok, "never re-added");
+        q2.inner.st.lock().handles.get(&id).cloned().unwrap()
+    };
+    let st = new.stats();
+    assert_eq!(st.progress_bytes, st.total_bytes, "the recheck found every piece on disk");
+    assert!(q2.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding));
+    assert!(!q2.inner.st.lock().recheck.contains(&id));
+    q2.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
