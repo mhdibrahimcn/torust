@@ -122,6 +122,12 @@ impl HttpItem {
     pub fn url(&self) -> &str {
         &self.request.url
     }
+    /// Failed the way an expired or revoked link fails (HTTP 401, 403, 404
+    /// or 410): a fresh link for the same file may fix it
+    /// (`HttpManager::replace_url`).
+    pub fn link_expired(&self) -> bool {
+        self.status == HttpStatus::Failed && self.error.as_deref().is_some_and(super::download::is_expired_link_error)
+    }
     /// 0.0-1.0, None while the size is unknown.
     pub fn fraction(&self) -> Option<f64> {
         self.total.filter(|t| *t > 0).map(|t| (self.downloaded as f64 / t as f64).min(1.0))
@@ -360,6 +366,42 @@ impl HttpManager {
             self.pump();
         }
         ok
+    }
+
+    /// Point a failed or paused download at a new link for the same file
+    /// (a signed link expired: HTTP 403 / 410). The saved progress is kept
+    /// when the new link serves the same file (same size, and the same ETag
+    /// or Last-Modified); otherwise the download starts over, never mixing
+    /// two files. The download is queued again. Cookies and referrer stay.
+    pub fn replace_url(self: &Arc<Self>, id: &str, url: &str) -> anyhow::Result<()> {
+        let new = super::validate_url(url)?;
+        {
+            let mut st = self.state.lock();
+            if st.closed {
+                anyhow::bail!("the download queue is shut down");
+            }
+            if st.running.contains_key(id) {
+                anyhow::bail!("the download is still stopping, try again in a moment");
+            }
+            let Some(it) = st.items.iter_mut().find(|x| x.id == id) else { anyhow::bail!("no such download") };
+            if !matches!(it.status, HttpStatus::Failed | HttpStatus::Paused) {
+                anyhow::bail!("only a failed or paused download can take a new link");
+            }
+            // A checksum from the old link's #sha256= fragment still applies.
+            if it.request.sha256.is_none() {
+                it.request.sha256 = it.request.expected_sha256();
+            }
+            it.request.url = url.trim().to_string();
+            // The saved progress names the old link; point it at the new one,
+            // the resume check then compares size and validator.
+            if let Some(n) = &it.name {
+                download::retarget_partial(&it.dir, n, &new);
+            }
+        }
+        if self.requeue(id, |s| matches!(s, HttpStatus::Failed | HttpStatus::Paused)) {
+            self.pump();
+        }
+        Ok(())
     }
 
     fn requeue(&self, id: &str, allowed: impl Fn(HttpStatus) -> bool) -> bool {

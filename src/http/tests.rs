@@ -1285,3 +1285,105 @@ async fn rate_limited_server_gets_few_long_requests() {
     assert!(secs < 15.0, "{secs:.2} s");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Pause part way, then keep retrying `replace_url` until the stopping run
+/// let go of the item.
+async fn refresh(m: &Arc<HttpManager>, id: &str, url: &str) {
+    let t0 = std::time::Instant::now();
+    loop {
+        match m.replace_url(id, url) {
+            Ok(()) => return,
+            Err(e) if e.to_string().contains("still stopping") && t0.elapsed() < Duration::from_secs(10) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("replace_url: {e}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refreshed_link_resumes_into_the_same_part() {
+    let body = pattern_body(8 * MIB, 40);
+    let s = Server::start(Cfg { body: body.clone(), per_conn_rate: Some(MIB), ..Default::default() }).await;
+    let root = temp_dir("refresh");
+    let mut cfg = HttpConfig::under(&root);
+    cfg.connections = 2;
+    let m = HttpManager::start(cfg);
+    let id = m.add(DownloadRequest::new(s.url("/old.bin?sig=a"))).unwrap();
+    wait_for(&m, &id, |i| i.downloaded >= 2 * MIB, 20).await;
+    assert!(m.pause(&id));
+    // A running download can't switch links.
+    let running = m.add(DownloadRequest::new(s.url("/other.bin"))).unwrap();
+    wait_for(&m, &running, |i| i.status == HttpStatus::Running, 10).await;
+    assert!(m.replace_url(&running, &s.url("/x.bin")).is_err());
+    assert!(m.remove(&running, true));
+    // Bad links are refused before anything changes.
+    assert!(m.replace_url(&id, "ftp://example.com/a").is_err());
+
+    s.set(|c| c.per_conn_rate = None);
+    refresh(&m, &id, &s.url("/new.bin?sig=b")).await;
+    s.log.lock().clear();
+    let done = wait_for(&m, &id, |i| matches!(i.status, HttpStatus::Completed | HttpStatus::Failed), 30).await;
+    assert_eq!(done.status, HttpStatus::Completed, "{:?}", done.error);
+    assert_eq!(done.path.as_deref(), Some(root.join("downloads").join("old.bin").as_path()), "same file, same name");
+    assert!(std::fs::read(done.path.unwrap()).unwrap() == body.to_vec());
+    assert_eq!(done.request.url, s.url("/new.bin?sig=b"));
+    let log = s.log.lock();
+    assert!(log.iter().all(|l| l.path.starts_with("/new.bin")), "the old link is not used again");
+    drop(log);
+    // Resumed: only the probe starts at 0.
+    assert!(range_starts(&s).iter().filter(|x| **x == 0).count() <= 1, "{:?}", range_starts(&s));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refreshed_link_to_another_file_starts_over() {
+    let body = pattern_body(8 * MIB, 41);
+    let s = Server::start(Cfg { body, per_conn_rate: Some(MIB), ..Default::default() }).await;
+    let root = temp_dir("refresh2");
+    let m = HttpManager::start(HttpConfig::under(&root));
+    let id = m.add(DownloadRequest::new(s.url("/f.bin"))).unwrap();
+    wait_for(&m, &id, |i| i.downloaded >= MIB, 20).await;
+    assert!(m.pause(&id));
+    // The new link serves another file of the same size (new ETag).
+    let other = pattern_body(8 * MIB, 42);
+    s.set(|c| {
+        c.body = other.clone();
+        c.etag = Some("\"v2\"".into());
+        c.per_conn_rate = None;
+    });
+    refresh(&m, &id, &s.url("/g.bin")).await;
+    let done = wait_for(&m, &id, |i| matches!(i.status, HttpStatus::Completed | HttpStatus::Failed), 30).await;
+    assert_eq!(done.status, HttpStatus::Completed, "{:?}", done.error);
+    assert!(std::fs::read(done.path.unwrap()).unwrap() == other.to_vec(), "never a mix of the two files");
+}
+
+#[test]
+fn expired_link_errors() {
+    for code in [401u16, 403, 404, 410] {
+        let e = DlError::Status { code, retry_after: None }.to_string();
+        assert!(download::is_expired_link_error(&e), "{e}");
+    }
+    assert!(!download::is_expired_link_error(&DlError::Status { code: 500, retry_after: None }.to_string()));
+    assert!(!download::is_expired_link_error("network error: reset"));
+}
+
+#[tokio::test]
+async fn speed_cap_takes_the_lower_limit() {
+    assert_eq!(manager::lower_rate(Some(5), Some(3)), Some(3));
+    assert_eq!(manager::lower_rate(None, Some(3)), Some(3));
+    assert_eq!(manager::lower_rate(Some(5), None), Some(5));
+    assert_eq!(manager::lower_rate(None, None), None);
+    let root = temp_dir("cap");
+    let mut cfg = HttpConfig::under(&root);
+    cfg.speed_limit = Some(2 * MIB);
+    let m = HttpManager::start(cfg);
+    assert_eq!(m.effective_speed_limit(), Some(2 * MIB));
+    m.set_speed_cap(Some(MIB));
+    assert_eq!(m.effective_speed_limit(), Some(MIB));
+    m.set_speed_limit(Some(512 * 1024));
+    assert_eq!(m.effective_speed_limit(), Some(512 * 1024));
+    m.set_speed_cap(None);
+    assert_eq!(m.effective_speed_limit(), Some(512 * 1024));
+    m.set_speed_limit(None);
+    assert_eq!(m.effective_speed_limit(), None);
+}

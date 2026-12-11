@@ -2077,6 +2077,23 @@ pub fn mark_downloaded(path: &Path, req: &DownloadRequest, origin: &url::Url) {
 }
 
 /// Remove a download's `.part` and sidecar.
+/// Make the saved progress of `dir/name` belong to `origin` (a refreshed
+/// link). Nothing else changes: resuming still needs the same size and
+/// validator from the new link. False when there is no saved progress.
+pub fn retarget_partial(dir: &Path, name: &str, origin: &url::Url) -> bool {
+    let Ok(p) = names::safe_join(dir, name) else { return false };
+    let side = names::sidecar_path(&p);
+    let Some(mut sc) = Sidecar::load(&side) else { return false };
+    sc.url = origin.to_string();
+    write_sidecar(&side, &sc).is_ok()
+}
+
+/// A download error text from an expired, revoked or removed link
+/// (`DlError::Status` 401 / 403 / 404 / 410).
+pub fn is_expired_link_error(e: &str) -> bool {
+    ["HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410"].iter().any(|c| e.contains(c))
+}
+
 pub fn discard_partial(dir: &Path, name: &str) {
     let p = dir.join(name);
     let _ = std::fs::remove_file(names::part_path(&p));
