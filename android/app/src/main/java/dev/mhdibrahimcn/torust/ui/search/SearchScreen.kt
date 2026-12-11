@@ -378,16 +378,20 @@ private fun ResultRow(
                     Text("+${r.sources.size - 1}", style = TType.labelSmall.copy(fontWeight = FontWeight.SemiBold), color = TColors.orangeText)
                 }
                 Spacer(Modifier.width(6.dp))
-                Text(Fmt.bytes(p.sizeBytes) + " · ", style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1)
-                val sc = seederColor(p.seeders)
-                Box(Modifier.size(6.dp).clip(CircleShape).background(sc))
-                Spacer(Modifier.width(4.dp))
-                Text(Fmt.count(p.seeders), style = TType.bodySmall.merge(TType.num).copy(fontWeight = FontWeight.SemiBold), color = sc)
-                Text(
-                    " · ${Fmt.count(p.leechers)} · ${Fmt.age(p.added, nowSeconds)}",
-                    style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1,
-                )
-                if (p.seeders == 0) {
+                // FitGirl and SubsPlease publish no peer counts (same rule as desktop):
+                // their 0 / 0 means "unknown", not "dead", and a 0 size means unknown too.
+                val reports = p.source.lowercase() !in NO_PEER_COUNTS
+                val sizeText = if (p.sizeBytes > 0) Fmt.bytes(p.sizeBytes) else "—"
+                Text("$sizeText · ", style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1)
+                if (reports) {
+                    val sc = seederColor(p.seeders)
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(sc))
+                    Spacer(Modifier.width(4.dp))
+                    Text(Fmt.count(p.seeders), style = TType.bodySmall.merge(TType.num).copy(fontWeight = FontWeight.SemiBold), color = sc)
+                    Text(" · ${Fmt.count(p.leechers)} · ", style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1)
+                }
+                Text(Fmt.age(p.added, nowSeconds), style = TType.bodySmall.merge(TType.num), color = TColors.text2, maxLines = 1)
+                if (reports && p.seeders == 0) {
                     Spacer(Modifier.width(6.dp))
                     StatusChip("No seeders", ChipKind.RED)
                 }
@@ -503,3 +507,6 @@ private fun NoResults(s: SearchUiState, onRetry: () -> Unit, onPick: (String) ->
     }
     RecentChips(s, onPick, onClear)
 }
+
+/** Sources that publish no seeder/leecher counts (their zeros mean unknown). */
+private val NO_PEER_COUNTS = setOf("fitgirl", "subsplease")
