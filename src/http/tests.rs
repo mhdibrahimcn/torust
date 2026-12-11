@@ -614,6 +614,29 @@ async fn inbox_watch_feeds_requests() {
     assert_eq!(claims(), 0);
 }
 
+#[tokio::test]
+async fn inbox_watch_takes_a_burst_once_each() {
+    let dir = temp_dir("watch-burst");
+    let mut rx = inbox::watch_in(dir.clone());
+    inbox::push_in(&dir, &DownloadRequest::new("https://example.com/first")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().done();
+    let d = dir.clone();
+    std::thread::spawn(move || {
+        for i in 0..50 {
+            inbox::push_in(&d, &DownloadRequest::new(format!("https://example.com/{i}"))).unwrap();
+        }
+    });
+    let mut got = Vec::new();
+    while got.len() < 50 {
+        let c = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        got.push(c.request.url.clone());
+        c.done();
+    }
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), 50, "every request exactly once");
+}
+
 #[test]
 fn browser_manifests() {
     let id = browser::extension_id_from_key(browser::EXTENSION_PUBLIC_KEY).unwrap();
