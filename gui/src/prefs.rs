@@ -9,6 +9,9 @@ use torust::http::download::{DEFAULT_CONNECTIONS, MAX_CONNECTIONS};
 pub struct Prefs {
     pub download_dir: PathBuf,
     pub trackers: Vec<String>,
+    /// config.json `defaultTrackers` (read-only here: set by hand to opt out
+    /// of torust's public tracker list). Applied when the engine starts.
+    pub default_trackers: bool,
     /// 0 = unlimited. Applied when the engine starts.
     pub max_downloads: usize,
     /// Interface name or IP to bind to (VPN); None = any.
@@ -27,6 +30,7 @@ impl Default for Prefs {
         Self {
             download_dir: torust::config::default_download_dir(),
             trackers: vec![],
+            default_trackers: true,
             max_downloads: 3,
             vpn_interface: None,
             seed_time_ms: None,
@@ -81,6 +85,7 @@ fn from_files(cfg: torust::config::Config, g: GuiFile) -> Prefs {
     Prefs {
         download_dir: cfg.download_dir,
         trackers: cfg.trackers,
+        default_trackers: cfg.default_trackers,
         max_downloads: g.max_downloads.unwrap_or(3),
         vpn_interface: g.vpn_interface.filter(|s| !s.trim().is_empty()),
         seed_time_ms: g.seed_time_ms.filter(|ms| *ms > 0),
@@ -170,6 +175,7 @@ impl Form {
             vpn_interface: (!iface.is_empty()).then(|| iface.to_string()),
             seed_time_ms,
             recent: base.recent.clone(),
+            default_trackers: base.default_trackers,
             http_connections,
             http_speed_limit,
         })

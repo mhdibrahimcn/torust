@@ -47,6 +47,8 @@ pub async fn start_runtime(opts: RuntimeOptions) -> anyhow::Result<Runtime> {
         seed_time_ms: opts.seed_time_ms.filter(|ms| *ms > 0),
         delete_files_on_reap: opts.delete_files,
         restore: true,
+        trackers: cfg.trackers.clone(),
+        default_trackers: cfg.default_trackers,
     })
     .await?;
     queue.set_trackers(cfg.trackers.clone());

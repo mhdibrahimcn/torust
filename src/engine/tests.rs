@@ -526,3 +526,72 @@ async fn preview_magnet_and_download_selected_over_localhost() {
     qa.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A tracker edit makes a restored torrent re-add itself (to announce there)
+/// but keeps librqbit's fastresume bitfield: no full re-hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tracker_edit_readds_without_full_recheck() {
+    let root = tmp("trk");
+    let (album, bytes) = make_torrent(&root).await;
+    let dirs = StateDirs::under(&root.join("Q"));
+    let start = |trackers: Vec<String>| {
+        Queue::start_with(
+            QueueOptions { restore: true, trackers, ..Default::default() },
+            StartConfig { dirs: Some(dirs.clone()), tuning: quiet() },
+        )
+    };
+    let q = start(vec![]).await.unwrap();
+    let info = meta::parse_torrent(&bytes).unwrap();
+    let id = info.info_hash.clone();
+    let input = AddInput { id: id.clone(), torrent_bytes: Some(bytes.clone()), ..Default::default() };
+    // The data is already there: it checks, completes and seeds.
+    assert_eq!(q.add(input, album.parent().unwrap().to_path_buf()).await, AddOutcome::Added);
+    assert!(
+        wait_for(30, || q.seeds().iter().any(|s| s.id == id && s.status == SeedStatus::Seeding)).await,
+        "never seeded: {:?}",
+        q.items()
+    );
+    let bitv = q.inner.bitv_file(&id).unwrap();
+    assert!(wait_for(10, || bitv.exists()).await, "no fastresume file at {bitv:?}");
+    q.shutdown().await;
+
+    // Drop the first byte of pieces from the saved bitfield (a valid
+    // under-claim). A full re-hash would find them again; fastresume won't.
+    let mut b = std::fs::read(&bitv).unwrap();
+    b[0] = 0;
+    std::fs::write(&bitv, &b).unwrap();
+
+    let tr = "udp://127.0.0.1:9/announce".to_string();
+    let q2 = start(vec![tr.clone(), "not a tracker".into()]).await.unwrap();
+    let h = {
+        let ok = wait_for(20, || {
+            q2.inner.st.lock().handles.get(&id).is_some_and(|h| h.shared().trackers.iter().any(|u| u.as_str() == tr))
+        })
+        .await;
+        assert!(ok, "not re-added with the new tracker");
+        q2.inner.st.lock().handles.get(&id).cloned().unwrap()
+    };
+    assert!(wait_for(20, || h.stats().total_bytes > 0 && !matches!(h.stats().state, TorrentStatsState::Initializing { .. })).await);
+    let st = h.stats();
+    assert!(
+        st.progress_bytes < st.total_bytes,
+        "fastresume was dropped: a full re-hash found every piece ({} of {})",
+        st.progress_bytes,
+        st.total_bytes
+    );
+    q2.shutdown().await;
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn default_trackers_are_opt_out_and_follow_user_ones() {
+    let mut s = State { trackers: vec!["udp://mine.example:1/announce".into(), DEFAULT_TRACKERS[0].into()], ..Default::default() };
+    assert_eq!(s.extra_trackers(), s.trackers);
+    s.default_trackers = true;
+    let all = s.extra_trackers();
+    assert_eq!(all[0], "udp://mine.example:1/announce");
+    assert_eq!(all.len(), 1 + DEFAULT_TRACKERS.len(), "no duplicates");
+    assert!(DEFAULT_TRACKERS.iter().all(|t| all.iter().any(|x| x == t)));
+    assert!(DEFAULT_TRACKERS.iter().all(|t| url::Url::parse(t).is_ok()));
+}

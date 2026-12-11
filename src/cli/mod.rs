@@ -203,6 +203,8 @@ async fn run_tui(c: args::RunCmd, network: NetworkOptions) -> anyhow::Result<()>
         seed_time_ms: None,
         delete_files_on_reap: false,
         restore: true,
+        trackers: cfg.trackers.clone(),
+        default_trackers: cfg.default_trackers,
     })
     .await?;
     queue.set_trackers(cfg.trackers);

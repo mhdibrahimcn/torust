@@ -74,7 +74,27 @@ pub struct QueueOptions {
     pub delete_files_on_reap: bool,
     /// Restore saved queue/seeds/history from disk at start.
     pub restore: bool,
+    /// Extra announce URLs (config `trackers`) from the first attach on, so a
+    /// restored torrent is not re-added for them; `Queue::set_trackers`
+    /// replaces them later.
+    pub trackers: Vec<String>,
+    /// Also announce public torrents to `DEFAULT_TRACKERS` (config
+    /// `defaultTrackers`, on unless the user opted out). Off by default here
+    /// so tests and embedders never reach public trackers by accident.
+    pub default_trackers: bool,
 }
+
+/// A short list of long-lived public UDP trackers, added to every public
+/// torrent unless opted out: magnets with few or no trackers find metadata
+/// and their first peers sooner. Private torrents never get them (BEP 27).
+pub const DEFAULT_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://explodie.org:6969/announce",
+];
 
 /// TORUST_MAX_DOWNLOADS (0 / bad = unlimited).
 pub fn max_downloads_from_env() -> usize {
@@ -188,6 +208,8 @@ struct State {
     files: HashMap<String, Vec<String>>,
     no_playlist: HashSet<String>,
     trackers: Vec<String>,
+    /// Add `DEFAULT_TRACKERS` to public torrents.
+    default_trackers: bool,
     /// Selected librqbit file ids per torrent (queue, seed and history share
     /// one entry). Absent = every file. Persisted in selections.json.
     selections: HashMap<String, Vec<usize>>,
@@ -198,6 +220,18 @@ struct State {
 impl State {
     fn active_count(&self) -> usize {
         self.items.values().filter(|i| i.status == DownloadStatus::Downloading).count()
+    }
+    /// Configured extra trackers, then the defaults when enabled (no dupes).
+    fn extra_trackers(&self) -> Vec<String> {
+        let mut out = self.trackers.clone();
+        if self.default_trackers {
+            for t in DEFAULT_TRACKERS {
+                if !out.iter().any(|x| x == t) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        out
     }
     fn has_slot(&self, max: usize) -> bool {
         max == 0 || self.active_count() < max
@@ -384,7 +418,7 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
             magnet: it.magnet.clone(),
             dir: PathBuf::from(&it.dir),
             private: it.private == Some(true),
-            extra: s.trackers.clone(),
+            extra: s.extra_trackers(),
             only_files: s.selection(id).map(|v| v.to_vec()),
         });
     }
@@ -393,7 +427,7 @@ fn spec_for(s: &State, id: &str) -> Option<Spec> {
         magnet: sd.magnet.clone(),
         dir: PathBuf::from(&sd.dir),
         private: s.hist(id).and_then(|h| h.private) == Some(true),
-        extra: s.trackers.clone(),
+        extra: s.extra_trackers(),
         only_files: s.selection(id).map(|v| v.to_vec()),
     })
 }
@@ -449,7 +483,7 @@ impl Inner {
                 return Ok((b, vec![]));
             }
         }
-        let extra = self.st.lock().trackers.clone();
+        let extra = self.st.lock().extra_trackers();
         let magnet = meta::append_trackers(magnet, &extra);
         let peers = meta::magnet_peers(&magnet);
         let resp = sess
@@ -467,6 +501,14 @@ impl Inner {
             return Err(PreviewError::Failed("unexpected add response".into()));
         };
         Ok((r.torrent_bytes.to_vec(), r.seen_peers))
+    }
+
+    /// librqbit's fastresume bitfield for a torrent (JSON persistence).
+    fn bitv_file(&self, id: &str) -> Option<PathBuf> {
+        if !self.lib_persistence {
+            return None;
+        }
+        meta::id20(id).map(|h| self.dirs.session_dir.join(format!("{h:?}.bitv")))
     }
 
     fn existing_status(&self, id: &str) -> Option<String> {
@@ -621,16 +663,17 @@ impl Inner {
             // trackers it had back then. If the torrent file, magnet or config
             // now list more, re-add it (files are kept) so it announces there.
             let have: Vec<String> = h.shared().trackers.iter().map(|u| u.to_string()).collect();
-            let missing_tracker = !spec.private
-                && info
-                    .as_ref()
-                    .map(|i| i.trackers.clone())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .chain(meta::magnet_trackers(&spec.magnet))
-                    .chain(spec.extra.iter().cloned())
-                    .any(|t| !have.iter().any(|x| x == &t || url::Url::parse(&t).is_ok_and(|u| u.as_str() == x)));
-            let keep = !missing_tracker && want.as_deref().is_none_or(|w| w == h.output_folder());
+            let wanted_trackers: Vec<String> = info
+                .as_ref()
+                .map(|i| i.trackers.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .chain(meta::magnet_trackers(&spec.magnet))
+                .chain(spec.extra.iter().cloned())
+                .collect();
+            let missing_tracker = !spec.private && meta::lacks_tracker(&have, &wanted_trackers);
+            let same_folder = want.as_deref().is_none_or(|w| w == h.output_folder());
+            let keep = !missing_tracker && same_folder;
             // Same folder: switch the file selection in place when it changed
             // (fails while librqbit is still initializing: re-add instead).
             let keep = keep
@@ -652,8 +695,17 @@ impl Inner {
                 self.attached(id, gen, h, info);
                 return Ok(());
             }
-            // Re-added to another folder: start over there.
+            // Re-added to another folder: start over there. In the same
+            // folder the data is unchanged: keep librqbit's fastresume
+            // bitfield across the delete so the re-add skips a full re-hash.
+            let bitv = same_folder.then(|| self.bitv_file(id)).flatten();
+            let saved = bitv.as_ref().and_then(|f| std::fs::read(f).ok());
             let _ = sess.delete(key()?, false).await;
+            if let (Some(f), Some(b)) = (bitv, saved) {
+                if let Err(e) = std::fs::write(&f, b) {
+                    tracing::debug!("keeping fastresume for {id}: {e}");
+                }
+            }
         }
 
         let stored = std::fs::read(self.dirs.torrent_meta(id))
@@ -1360,6 +1412,11 @@ impl Queue {
             cancel: CancellationToken::new(),
             write_lock: Mutex::new(()),
         });
+        {
+            let mut s = inner.st.lock();
+            s.trackers = inner.opts.trackers.clone();
+            s.default_trackers = inner.opts.default_trackers;
+        }
         if netst.online {
             let sess = inner.build_session().await.context("starting the torrent session")?;
             *inner.session.lock() = Some(sess);
@@ -1886,6 +1943,12 @@ impl Queue {
     /// (never for private torrents).
     pub fn set_trackers(&self, trackers: Vec<String>) {
         self.inner.st.lock().trackers = trackers;
+    }
+
+    /// Turn `DEFAULT_TRACKERS` on or off for torrents added / resumed /
+    /// re-seeded from now on (never for private torrents).
+    pub fn set_default_trackers(&self, on: bool) {
+        self.inner.st.lock().default_trackers = on;
     }
 
     pub fn network_status(&self) -> NetworkStatus {

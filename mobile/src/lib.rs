@@ -85,7 +85,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn queue_options(s: &Settings) -> QueueOptions {
+    fn queue_options(s: &Settings, default_trackers: bool) -> QueueOptions {
         QueueOptions {
             max_downloads: s.max_downloads as usize,
             playlist: false,
@@ -93,13 +93,19 @@ impl Shared {
             seed_time_ms: settings::seed_time_ms(s),
             delete_files_on_reap: false,
             restore: true,
+            trackers: s.trackers.clone(),
+            default_trackers,
         }
     }
 
     async fn start_queue(&self) -> Slot {
         let s = self.settings.lock().clone();
         let cfg = StartConfig { dirs: Some(self.dirs.clone()), tuning: self.tuning.clone() };
-        match Queue::start_with(Self::queue_options(&s), cfg).await {
+        let file = self.config_file.clone();
+        let default_trackers = tokio::task::spawn_blocking(move || torust::config::load_config_from(&file).default_trackers)
+            .await
+            .unwrap_or(true);
+        match Queue::start_with(Self::queue_options(&s, default_trackers), cfg).await {
             Ok(q) => {
                 q.set_trackers(s.trackers.clone());
                 Slot::Ready(q)

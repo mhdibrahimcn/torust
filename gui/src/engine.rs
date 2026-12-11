@@ -62,6 +62,8 @@ pub fn start(prefs: &Prefs) -> Task<Message> {
         seed_time_ms: prefs.seed_time_ms,
         delete_files_on_reap: false,
         restore: true,
+        trackers: prefs.trackers.clone(),
+        default_trackers: prefs.default_trackers,
     };
     let trackers = prefs.trackers.clone();
     Task::future(async move {

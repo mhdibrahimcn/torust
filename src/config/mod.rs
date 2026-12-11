@@ -81,6 +81,9 @@ pub enum Corners {
 pub struct Config {
     pub download_dir: PathBuf,
     pub trackers: Vec<String>,
+    /// Add torust's short list of public trackers to public torrents
+    /// (`defaultTrackers`, on unless set to false).
+    pub default_trackers: bool,
     pub corners: Corners,
     /// Raw `indexers` value, handed to sources::custom.
     pub indexers: serde_json::Value,
@@ -88,7 +91,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { download_dir: default_download_dir(), trackers: vec![], corners: Corners::Round, indexers: serde_json::Value::Null }
+        Self { download_dir: default_download_dir(), trackers: vec![], default_trackers: true, corners: Corners::Round, indexers: serde_json::Value::Null }
     }
 }
 
@@ -97,6 +100,7 @@ impl Default for Config {
 struct RawConfig {
     download_dir: Option<serde_json::Value>,
     trackers: Option<serde_json::Value>,
+    default_trackers: Option<serde_json::Value>,
     corners: Option<serde_json::Value>,
     indexers: Option<serde_json::Value>,
 }
@@ -153,6 +157,9 @@ pub fn load_config_from(file: &Path) -> Config {
     if let Some(serde_json::Value::Array(a)) = raw.trackers {
         cfg.trackers = a.into_iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from)).collect();
     }
+    if let Some(serde_json::Value::Bool(false)) = raw.default_trackers {
+        cfg.default_trackers = false;
+    }
     if let Some(serde_json::Value::String(c)) = raw.corners {
         if c.trim().eq_ignore_ascii_case("square") { cfg.corners = Corners::Square; }
     }
@@ -184,6 +191,7 @@ pub fn save_config_to(file: &Path, cfg: &Config) -> anyhow::Result<()> {
     obj.insert("downloadDir".into(), cfg.download_dir.to_string_lossy().into());
     obj.insert("trackers".into(), cfg.trackers.clone().into());
     if cfg.corners == Corners::Square { obj.insert("corners".into(), "square".into()); }
+    if cfg.default_trackers { obj.remove("defaultTrackers"); } else { obj.insert("defaultTrackers".into(), false.into()); }
     write_json_atomic(file, &serde_json::Value::Object(obj))
 }
 
@@ -230,6 +238,25 @@ pub fn parse_trackers(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod check_dir_tests {
     use super::*;
+
+    #[test]
+    fn default_trackers_opt_out_round_trips() {
+        let root = std::env::temp_dir().join(format!("torust-cfg-dt-{}", std::process::id()));
+        let f = root.join("config.json");
+        assert!(load_config_from(&f).default_trackers, "on when there is no file");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&f, r#"{"defaultTrackers": false, "mine": 1}"#).unwrap();
+        let mut c = load_config_from(&f);
+        assert!(!c.default_trackers);
+        save_config_to(&f, &c).unwrap();
+        assert!(!load_config_from(&f).default_trackers);
+        c.default_trackers = true;
+        save_config_to(&f, &c).unwrap();
+        let raw = std::fs::read_to_string(&f).unwrap();
+        assert!(!raw.contains("defaultTrackers") && raw.contains("mine"));
+        assert!(load_config_from(&f).default_trackers);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn check_dir_creates_and_rejects_files() {

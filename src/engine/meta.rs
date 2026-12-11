@@ -182,6 +182,13 @@ pub fn magnet_peers(magnet: &str) -> Vec<SocketAddr> {
     u.query_pairs().filter(|(k, _)| k == "x.pe").filter_map(|(_, v)| v.parse::<SocketAddr>().ok()).collect()
 }
 
+/// Whether a torrent announcing to `have` (librqbit's parsed URLs) lacks any
+/// of `want`. URLs librqbit cannot parse are skipped: it drops them on add, so
+/// they would never show up in `have` and force a re-add on every start.
+pub fn lacks_tracker(have: &[String], want: &[String]) -> bool {
+    want.iter().filter_map(|t| url::Url::parse(t.trim()).ok()).any(|u| !have.iter().any(|x| x == u.as_str()))
+}
+
 /// Append extra announce URLs (skipping ones already present).
 pub fn append_trackers(magnet: &str, extra: &[String]) -> String {
     let have = magnet_trackers(magnet);
@@ -209,6 +216,18 @@ pub fn build_magnet(hash: &str, name: Option<&str>, trackers: &[String]) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lacks_tracker_ignores_unparsable_and_matches_normalized() {
+        let have = vec!["udp://t.example:80/announce".to_string(), "http://h.example/announce".to_string()];
+        assert!(!lacks_tracker(&have, &[]));
+        assert!(!lacks_tracker(&have, &["udp://t.example:80/announce".into()]));
+        // librqbit stores the normalized form ("http://h.example" -> ".../")
+        assert!(!lacks_tracker(&["http://h.example/".to_string()], &["http://h.example".into()]));
+        // garbage never reaches librqbit: not "missing"
+        assert!(!lacks_tracker(&have, &["not a url".into(), "".into()]));
+        assert!(lacks_tracker(&have, &["udp://new.example:1337/announce".into()]));
+    }
 
     #[test]
     fn magnet_helpers() {
