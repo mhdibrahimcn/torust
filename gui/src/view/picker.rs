@@ -29,7 +29,9 @@ pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
 
     let offers_default = p.dir != s.prefs.download_dir && p.dir_check == DirCheck::Ok;
     let existing = p.preview().and_then(|pv| pv.existing.clone()).filter(|e| !matches!(e.as_str(), "failed" | "seeding" | "seed-paused" | "seed-missing" | "completed"));
-    let extra = (if offers_default { 30.0 } else { 0.0 }) + (if existing.is_some() { 26.0 } else { 0.0 });
+    let extra = (if offers_default { 30.0 } else { 0.0 })
+        + (if existing.is_some() { 26.0 } else { 0.0 })
+        + (if p.only_files().is_some() { 24.0 } else { 0.0 });
 
     let mut col = Column::new().spacing(16).push(header);
     col = col.push(match &p.stage {
@@ -52,21 +54,29 @@ pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
     container(col).padding(24).width(W).style(theme::modal).into()
 }
 
-/// An indeterminate sweep (iced has none): a short orange segment crossing
-/// a thin track, driven by window frames while loading.
-fn sweep<'a>(phase: f32) -> El<'a> {
-    container(responsive(move |sz| {
-        let w = sz.width;
-        let seg = (w * 0.28).max(24.0);
-        let x = phase * (w + seg) - seg;
-        let (l, r) = (x.max(0.0), (x + seg).min(w));
-        El::from(row![space().width(l), container(space()).width((r - l).max(0.0)).height(3).style(theme::dot(ORANGE))])
-    }))
-    .width(FILL)
-    .height(3)
-    .clip(true)
-    .style(theme::track)
-    .into()
+/// A small plain spinner (the loading state and the folder check).
+pub fn spinner<'a>(phase: f32, d: f32, color: Color) -> El<'a> {
+    canvas(crate::graph::Spinner { phase, color, width: (d / 9.0).max(1.8) }).width(d).height(d).into()
+}
+
+/// Grey placeholders where the file rows will be: (indented, name width in %).
+const SKELETON: [(bool, u16); 5] = [(false, 46), (true, 58), (true, 40), (true, 50), (true, 34)];
+
+fn skeleton<'a>() -> El<'a> {
+    let bar = |w: Length, h: f32| container(space()).width(w).height(h).style(theme::dot(SKELETON_BAR));
+    let rows = SKELETON.iter().map(|&(sub, pct)| {
+        El::from(
+            row![
+                space().width(if sub { INDENT + 18.0 } else { 0.0 }),
+                container(space()).width(18).height(18).style(theme::skeleton_box),
+                row![bar(Length::FillPortion(pct), 10.0), space().width(Length::FillPortion(100 - pct))].width(FILL),
+                bar(Length::Fixed(52.0), 10.0),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+    });
+    container(Column::with_children(rows).spacing(16)).padding([14, 16]).width(FILL).style(theme::card_r(16.0)).into()
 }
 
 fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
@@ -84,9 +94,15 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
     } else {
         "Nothing downloads until you confirm."
     };
-    let mut c = column![t(what, 14.0, TEXT), sweep(p.phase), t(hint, 12.5, if p.slow { TEXT2 } else { TEXT3 })].spacing(12);
+    let status = row![
+        spinner(p.phase, 22.0, ORANGE),
+        column![t(what, 14.0, TEXT), t(hint, 12.5, if p.slow { TEXT2 } else { TEXT3 })].spacing(4).width(FILL),
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
+    let mut c = column![status].spacing(14);
     if p.slow && p.source.has_magnet() {
-        let can = !matches!(p.dir_check, DirCheck::Err(_)) && s.engine != EngineState::Demo;
+        let can = p.dir_check == DirCheck::Ok && s.engine != EngineState::Demo;
         c = c.push(
             row![
                 pill(Some(Icon::Down), "Add without choosing", can.then_some(Message::PickerAddAll), theme::tonal, TEXT),
@@ -96,13 +112,13 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
             .align_y(Alignment::Center),
         );
     }
-    container(c).padding(18).width(FILL).style(theme::card_r(16.0)).into()
+    c.push(skeleton()).padding([4, 2]).into()
 }
 
 fn failed_body<'a>(p: &'a Picker, e: &'a str) -> El<'a> {
     let mut actions = row![pill(Some(Icon::Refresh), "Try again", Some(Message::PickerRetry), theme::tonal, TEXT)].spacing(8).align_y(Alignment::Center);
     if p.source.has_magnet() {
-        let can = !matches!(p.dir_check, DirCheck::Err(_));
+        let can = p.dir_check == DirCheck::Ok;
         actions = actions.push(pill(None, "Add without choosing", can.then_some(Message::PickerAddAll), theme::ghost, TEXT2));
     }
     container(
@@ -239,7 +255,12 @@ fn tree_body<'a>(p: &'a Picker, pv: &'a TorrentPreview, max_h: f32) -> El<'a> {
     .max_height(max_h)
     .width(FILL)
     .style(theme::card_r(16.0));
-    column![toolbar, list].spacing(8).into()
+    let mut c = column![toolbar, list].spacing(8);
+    if p.only_files().is_some() {
+        // torrents cut data into pieces that can span two files
+        c = c.push(ell("Unticked files are skipped. One next to a ticked file may be partly saved (shared piece).".into(), 12.0, TEXT3, INTER));
+    }
+    c.into()
 }
 
 fn folder_card<'a>(s: &'a State, p: &'a Picker, offers_default: bool) -> El<'a> {
@@ -289,10 +310,16 @@ fn footer<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
         Some(_) => "Download selected",
         None => "Download",
     };
-    r.push(hfill())
-        .push(pill(None, "Cancel", Some(Message::PickerCancel), theme::ghost, TEXT2))
-        .push(pill(Some(Icon::Down), label, p.can_download().then_some(Message::PickerConfirm), theme::primary, Color::WHITE))
-        .into()
+    let go: El<'a> = if p.dir_check == DirCheck::Checking && p.preview().is_some() {
+        // the folder is still being checked: wait for it, show that
+        button(row![spinner(p.phase, 15.0, Color::WHITE), one_line("Checking folder…", 13.5, Color::WHITE, INTER_SEMIBOLD)].spacing(8).align_y(Alignment::Center))
+            .padding([9, 18])
+            .style(theme::primary)
+            .into()
+    } else {
+        pill(Some(Icon::Down), label, p.can_download().then_some(Message::PickerConfirm), theme::primary, Color::WHITE).into()
+    };
+    r.push(hfill()).push(pill(None, "Cancel", Some(Message::PickerCancel), theme::ghost, TEXT2)).push(go).into()
 }
 
 #[cfg(test)]

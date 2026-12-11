@@ -149,7 +149,8 @@ fn picker_shots(dir: &std::path::Path) {
         "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Pioneer%20One%20(2010)%20Season%201%201080p%20WEB-DL".into(),
     )));
     let gen = s.picker_gen;
-    s.update(Message::PickerDirChecked(gen, Ok(torust::config::default_download_dir()), Some(demo::DISK)));
+    let d = s.picker.as_ref().unwrap().dir.clone();
+    s.update(Message::PickerDirChecked(gen, d.clone(), Ok(d), Some(demo::DISK)));
     let since = s.picker.as_ref().unwrap().since;
     s.update(Message::Frame(since + Duration::from_millis(700)));
     render("picker-loading", &s, dir);
@@ -170,14 +171,16 @@ fn picker_shots(dir: &std::path::Path) {
 
     // another folder, on a nearly full drive
     s.update(Message::PickerDirPicked(gen, Some("/Volumes/Media/TV".into())));
-    s.update(Message::PickerDirChecked(gen, Ok("/Volumes/Media/TV".into()), Some((3 * 1024 * 1024 * 1024, 500 * 1024 * 1024 * 1024))));
+    render("picker-checking", &s, dir);
+    s.update(Message::PickerDirChecked(gen, "/Volumes/Media/TV".into(), Ok("/Volumes/Media/TV".into()), Some((3 * 1024 * 1024 * 1024, 500 * 1024 * 1024 * 1024))));
     render("picker-lowspace", &s, dir);
     render_at("narrow-picker-lowspace", &s, dir, narrow);
 
     s.update(Message::PickerCancel);
     s.update(Message::Pasted(Some("magnet:?xt=urn:btih:89abcdef0123456789abcdef0123456789abcdef&dn=rare.collection.1987".into())));
     let gen = s.picker_gen;
-    s.update(Message::PickerDirChecked(gen, Ok(torust::config::default_download_dir()), Some(demo::DISK)));
+    let d = s.picker.as_ref().unwrap().dir.clone();
+    s.update(Message::PickerDirChecked(gen, d.clone(), Ok(d), Some(demo::DISK)));
     s.update(Message::PickerResolved(gen, Err(crate::engine::preview_error(torust::engine::PreviewError::Timeout))));
     render("picker-failed", &s, dir);
     s.update(Message::PickerCancel);

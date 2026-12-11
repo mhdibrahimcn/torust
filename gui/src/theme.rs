@@ -17,6 +17,8 @@ pub const INSPECTOR: Color = color!(0x222225);
 pub const LINE: Color = color!(0x3a3a40);
 pub const LINE_SOFT: Color = color!(0x2e2e33);
 pub const TRACK: Color = color!(0x37373d);
+/// Placeholder rows while a list loads.
+pub const SKELETON_BAR: Color = color!(0x323238);
 
 pub const TEXT: Color = color!(0xececef);
 pub const TEXT2: Color = color!(0xa1a1aa);
@@ -96,10 +98,6 @@ pub fn save_bar(_: &Theme) -> container::Style {
 }
 
 /// The picker's loading sweep track.
-pub fn track(_: &Theme) -> container::Style {
-    container::Style { background: Some(TRACK.into()), border: border(Color::TRANSPARENT, 0.0, R_PILL), ..Default::default() }
-}
-
 pub fn inspector(_: &Theme) -> container::Style {
     container::Style { background: Some(INSPECTOR.into()), ..Default::default() }
 }
@@ -192,6 +190,11 @@ pub fn drop_overlay(_: &Theme) -> container::Style {
 
 pub fn hairline(_: &Theme) -> container::Style {
     container::Style { background: Some(LINE_SOFT.into()), ..Default::default() }
+}
+
+/// An empty checkbox outline in a placeholder row.
+pub fn skeleton_box(_: &Theme) -> container::Style {
+    container::Style { border: border(color!(0x3a3a41), 1.5, 6.0), ..Default::default() }
 }
 
 pub fn dot(c: Color) -> impl Fn(&Theme) -> container::Style {

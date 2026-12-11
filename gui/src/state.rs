@@ -219,7 +219,7 @@ pub struct Picker {
     /// Loading for a while: offer to add without choosing.
     pub slow: bool,
     pub since: Instant,
-    /// Position of the loading bar's sweep, 0..1.
+    /// Turn of the loading spinner, 0..1.
     pub phase: f32,
     pub dir: PathBuf,
     pub dir_check: DirCheck,
@@ -279,8 +279,14 @@ impl Picker {
     pub fn short_of_space(&self) -> bool {
         self.disk.is_some_and(|(free, _)| self.selected_bytes() > free)
     }
+    /// A spinner shows: the file list or the folder check is pending.
+    pub fn busy(&self) -> bool {
+        self.loading() || self.dir_check == DirCheck::Checking
+    }
+    /// Only once the folder check passed (a folder still being checked may
+    /// turn out unusable, and "use from now on" would save it).
     pub fn can_download(&self) -> bool {
-        self.preview().is_some() && self.selected_count() > 0 && !matches!(self.dir_check, DirCheck::Err(_))
+        self.preview().is_some() && self.selected_count() > 0 && self.dir_check == DirCheck::Ok
     }
 }
 
@@ -567,9 +573,9 @@ pub enum Message {
     PickerCollapse(String),
     PickerChangeDir,
     PickerDirPicked(u64, Option<PathBuf>),
-    /// The folder check: the folder (made absolute) or why it can't be used,
-    /// and the free / total space there.
-    PickerDirChecked(u64, Result<PathBuf, String>, Option<(u64, u64)>),
+    /// The folder check of the folder asked about: the folder (made
+    /// absolute) or why it can't be used, and the free / total space there.
+    PickerDirChecked(u64, PathBuf, Result<PathBuf, String>, Option<(u64, u64)>),
     PickerMakeDefault(bool),
     PickerConfirm,
     /// Add every file without waiting for the list (magnets only).
@@ -865,7 +871,7 @@ impl State {
     }
 
     pub fn animating(&self) -> bool {
-        self.picker.as_ref().is_some_and(|p| p.loading())
+        self.picker.as_ref().is_some_and(|p| p.busy())
             || self.items.iter().any(|i| self.shown.get(&i.id).is_some_and(|s| (s - i.progress as f32).abs() > 0.0005))
     }
 
@@ -1260,8 +1266,8 @@ impl State {
         let dt = self.last_frame.map(|t| now.saturating_duration_since(t).as_secs_f32()).unwrap_or(1.0 / 60.0).min(0.25);
         self.last_frame = Some(now);
         let k = 1.0 - (-dt / 0.15).exp();
-        if let Some(p) = self.picker.as_mut().filter(|p| p.loading()) {
-            p.phase = (now.saturating_duration_since(p.since).as_secs_f32() / 1.6).fract();
+        if let Some(p) = self.picker.as_mut().filter(|p| p.busy()) {
+            p.phase = (now.saturating_duration_since(p.since).as_secs_f32() / 0.8).fract();
         }
         for it in &self.items {
             let target = it.progress as f32;
@@ -1748,8 +1754,9 @@ impl State {
                 }
             }
             Message::PickerDirPicked(_, None) => {}
-            Message::PickerDirChecked(gen, r, disk) => {
-                if let Some(p) = self.picker_at(gen) {
+            Message::PickerDirChecked(gen, asked, r, disk) => {
+                // a late check of a folder the user has since changed away from
+                if let Some(p) = self.picker_at(gen).filter(|p| p.dir == asked && p.dir_check == DirCheck::Checking) {
                     p.disk = disk;
                     match r {
                         Ok(d) => {
@@ -1780,7 +1787,7 @@ impl State {
                 let Some(p) = self
                     .picker
                     .as_ref()
-                    .filter(|p| p.source.has_magnet() && p.preview().is_none() && !matches!(p.dir_check, DirCheck::Err(_)))
+                    .filter(|p| p.source.has_magnet() && p.preview().is_none() && p.dir_check == DirCheck::Ok)
                 else {
                     return out;
                 };
@@ -2530,7 +2537,7 @@ mod tests {
         // a stale answer is ignored
         s.update(Message::PickerResolved(gen - 1, Err("old".into())));
         assert!(s.picker.as_ref().unwrap().loading());
-        s.update(Message::PickerDirChecked(gen, Ok("/tmp/dl".into()), Some((100, 1000))));
+        s.update(Message::PickerDirChecked(gen, "/tmp/dl".into(), Ok("/tmp/dl".into()), Some((100, 1000))));
         s.update(Message::PickerResolved(gen, Ok(preview(&[(0, "S1/e1.mkv", 40), (2, "S1/e2.mkv", 40), (4, "S1/Subs/en.srt", 1), (5, "x.nfo", 1)]))));
         let p = s.picker.as_ref().unwrap();
         assert!(!s.animating());
@@ -2554,7 +2561,7 @@ mod tests {
         // a folder chosen in the picker; first a stale check, then the real one
         assert_eq!(s.update(Message::PickerChangeDir), vec![Effect::PickDirFor { gen, start: "/tmp/dl".into() }]);
         assert_eq!(s.update(Message::PickerDirPicked(gen, Some("/media/big".into()))), vec![Effect::CheckDirFor { gen, dir: "/media/big".into() }]);
-        s.update(Message::PickerDirChecked(gen, Ok("/media/big".into()), Some((10, 1000))));
+        s.update(Message::PickerDirChecked(gen, "/media/big".into(), Ok("/media/big".into()), Some((10, 1000))));
         assert!(s.picker.as_ref().unwrap().short_of_space(), "41 bytes picked, 10 free");
         s.update(Message::PickerCollapse("S1".into()));
         assert!(s.picker.as_ref().unwrap().collapsed.contains("S1"));
@@ -2586,10 +2593,10 @@ mod tests {
         s.update(Message::PickerSlow(gen));
         assert!(s.picker.as_ref().unwrap().slow);
         // an unusable folder blocks adding
-        s.update(Message::PickerDirChecked(gen, Err("Can't write to /ro: Permission denied".into()), None));
+        s.update(Message::PickerDirChecked(gen, "/tmp/dl".into(), Err("Can't write to /ro: Permission denied".into()), None));
         assert!(s.update(Message::PickerAddAll).is_empty());
         s.update(Message::PickerDirPicked(gen, Some("/ok".into())));
-        s.update(Message::PickerDirChecked(gen, Ok("/ok".into()), None));
+        s.update(Message::PickerDirChecked(gen, "/ok".into(), Ok("/ok".into()), None));
         // add without choosing (the magnet, every file, into the picked folder)
         let fx = s.update(Message::PickerAddAll);
         assert!(matches!(&fx[0], Effect::AddDirect { source: PickSource::Magnet(_), dir } if dir == std::path::Path::new("/ok")));
@@ -2607,6 +2614,44 @@ mod tests {
     }
 
     #[test]
+    fn picker_drops_late_folder_checks_and_waits_for_the_check() {
+        let mut s = st();
+        let gen = open_magnet(&mut s);
+        s.update(Message::PickerResolved(gen, Ok(preview(&[(0, "a.iso", 5)]))));
+        // the first folder's check is still out: no Download, no add-all
+        let p = s.picker.as_ref().unwrap();
+        assert!(p.dir_check == DirCheck::Checking && !p.can_download() && p.busy());
+        assert!(s.animating(), "the button's spinner runs");
+        assert!(s.update(Message::PickerConfirm).is_empty());
+        // the user picks /b, then /c; checks come back out of order
+        s.update(Message::PickerDirPicked(gen, Some("/b".into())));
+        s.update(Message::PickerDirPicked(gen, Some("/c".into())));
+        s.update(Message::PickerDirChecked(gen, "/b".into(), Ok("/b".into()), Some((1, 2))));
+        s.update(Message::PickerDirChecked(gen, "/tmp/dl".into(), Err("gone".into()), None));
+        let p = s.picker.as_ref().unwrap();
+        assert_eq!(p.dir, std::path::Path::new("/c"), "a late check does not replace the folder just picked");
+        assert_eq!((&p.dir_check, p.disk), (&DirCheck::Checking, None), "nor block it");
+        s.update(Message::PickerMakeDefault(true));
+        assert!(s.update(Message::PickerConfirm).is_empty(), "an unchecked folder is never saved as the default");
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/tmp/dl"));
+        s.update(Message::PickerDirChecked(gen, "/c".into(), Ok("/abs/c".into()), Some((9, 10))));
+        let p = s.picker.as_ref().unwrap();
+        assert!(p.dir == std::path::Path::new("/abs/c") && p.dir_check == DirCheck::Ok && p.can_download());
+        // a repeated old answer after it passed changes nothing
+        s.update(Message::PickerDirChecked(gen, "/b".into(), Err("late".into()), None));
+        assert_eq!(s.picker.as_ref().unwrap().dir_check, DirCheck::Ok);
+        let fx = s.update(Message::PickerConfirm);
+        assert!(fx.iter().any(|e| matches!(e, Effect::AddPicked { dir, .. } if dir == std::path::Path::new("/abs/c"))));
+        assert_eq!(s.prefs.download_dir, std::path::Path::new("/abs/c"));
+        // add without choosing also waits for the check
+        let gen = open_magnet(&mut s);
+        s.update(Message::PickerSlow(gen));
+        assert!(s.update(Message::PickerAddAll).is_empty(), "folder still being checked");
+        s.update(Message::PickerDirChecked(gen, "/abs/c".into(), Ok("/abs/c".into()), None));
+        assert!(s.update(Message::PickerAddAll).iter().any(|e| matches!(e, Effect::AddDirect { .. })));
+    }
+
+    #[test]
     fn picker_waits_for_the_engine_and_can_set_the_default_folder() {
         let mut s = st();
         s.engine = EngineState::Starting;
@@ -2617,7 +2662,7 @@ mod tests {
         assert!(fx.iter().any(|e| matches!(e, Effect::Preview { gen: g, .. } if *g == gen)));
         s.update(Message::PickerResolved(gen, Ok(preview(&[(0, "a.iso", 5)]))));
         s.update(Message::PickerDirPicked(gen, Some("/new".into())));
-        s.update(Message::PickerDirChecked(gen, Ok("/new".into()), Some((99, 100))));
+        s.update(Message::PickerDirChecked(gen, "/new".into(), Ok("/new".into()), Some((99, 100))));
         s.update(Message::PickerMakeDefault(true));
         let fx = s.update(Message::PickerConfirm);
         assert_eq!(s.prefs.download_dir, std::path::Path::new("/new"));

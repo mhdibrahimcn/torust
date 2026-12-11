@@ -1,9 +1,9 @@
 //! Canvas pieces iced has no widget for: the speed graph with its area fill,
-//! and the dashed outline of the drop zone.
+//! the dashed outline of the drop zone, and a small loading spinner.
 use crate::theme;
 use iced::mouse;
 use iced::widget::canvas::{self, gradient, path, Frame, Geometry, LineDash, Path, Stroke};
-use iced::{Point, Rectangle, Renderer, Size, Theme};
+use iced::{Point, Radians, Rectangle, Renderer, Size, Theme};
 
 /// Download speed over time: orange line, fading orange area, grid lines.
 #[derive(Debug, Clone)]
@@ -92,6 +92,35 @@ impl<Message> canvas::Program<Message> for Dashed {
                 ..Stroke::default().with_color(theme::alpha(self.color, 0.6)).with_width(1.5)
             },
         );
+        vec![f.into_geometry()]
+    }
+}
+
+/// A plain circular spinner: a grey ring with an orange quarter arc,
+/// turned by `phase` (0..1, one full turn).
+#[derive(Debug, Clone)]
+pub struct Spinner {
+    pub phase: f32,
+    pub color: iced::Color,
+    pub width: f32,
+}
+
+impl<Message> canvas::Program<Message> for Spinner {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = Frame::new(renderer, bounds.size());
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let radius = (bounds.width.min(bounds.height) - self.width) / 2.0;
+        if radius > 0.0 {
+            let stroke = |c| Stroke::default().with_color(c).with_width(self.width).with_line_cap(canvas::LineCap::Round);
+            f.stroke(&Path::circle(center, radius), stroke(theme::alpha(theme::TEXT3, 0.35)));
+            let start = self.phase.rem_euclid(1.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+            let arc = Path::new(|b: &mut path::Builder| {
+                b.arc(path::Arc { center, radius, start_angle: Radians(start), end_angle: Radians(start + std::f32::consts::FRAC_PI_2) });
+            });
+            f.stroke(&arc, stroke(self.color));
+        }
         vec![f.into_geometry()]
     }
 }

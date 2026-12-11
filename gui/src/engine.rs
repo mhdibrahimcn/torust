@@ -599,8 +599,9 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
         Effect::CheckDirFor { gen, dir } => {
             if demo {
                 let free = crate::demo::DISK;
-                return Task::done(Message::PickerDirChecked(gen, Ok(dir), Some(free)));
+                return Task::done(Message::PickerDirChecked(gen, dir.clone(), Ok(dir), Some(free)));
             }
+            let asked = dir.clone();
             Task::future(async move {
                 let r = tokio::task::spawn_blocking(move || {
                     let r = torust::config::check_dir(&dir.to_string_lossy());
@@ -609,8 +610,8 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
                 })
                 .await;
                 match r {
-                    Ok((r, disk)) => Message::PickerDirChecked(gen, r, disk),
-                    Err(e) => Message::PickerDirChecked(gen, Err(e.to_string()), None),
+                    Ok((r, disk)) => Message::PickerDirChecked(gen, asked, r, disk),
+                    Err(e) => Message::PickerDirChecked(gen, asked, Err(e.to_string()), None),
                 }
             })
         }
