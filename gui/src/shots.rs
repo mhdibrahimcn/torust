@@ -18,12 +18,19 @@ fn render(name: &str, state: &crate::state::State, dir: &std::path::Path) -> Pat
 }
 
 fn render_at(name: &str, state: &crate::state::State, dir: &std::path::Path, size: (f32, f32)) -> PathBuf {
+    render_with(name, state, dir, size, None)
+}
+
+fn render_with(name: &str, state: &crate::state::State, dir: &std::path::Path, size: (f32, f32), cursor: Option<(f32, f32)>) -> PathBuf {
     let settings = iced::Settings {
         fonts: vec![theme::FONT_REGULAR.into(), theme::FONT_MEDIUM.into(), theme::FONT_SEMIBOLD.into()],
         default_font: theme::INTER,
         ..Default::default()
     };
     let mut sim = iced_test::Simulator::with_size(settings, size, view::view(state));
+    if let Some(p) = cursor {
+        sim.point_at(p);
+    }
     let snap = sim.snapshot(&theme::theme()).expect("snapshot");
     // matches_image writes `<stem>-<renderer>.png` when absent; clear old ones.
     let stem = dir.join(name);
@@ -68,6 +75,8 @@ fn screenshots() {
 
     s.view = View::Search;
     render("search", &s, &dir);
+    // the pointer over an unmarked row shows its copy / download buttons
+    render_with("search-hover", &s, &dir, (1200.0, 760.0), Some((640.0, 352.0)));
 
     s.view = View::Seeding;
     render("seeding", &s, &dir);

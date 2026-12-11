@@ -93,6 +93,17 @@ impl GraphRange {
     }
 }
 
+/// What `visible_results` depends on.
+#[derive(Debug, Clone, PartialEq)]
+struct VisKey {
+    gen: u64,
+    len: usize,
+    ptr: usize,
+    category: Option<SourceGroup>,
+    sort: (SortKey, bool),
+    hidden: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
     Name,
@@ -514,8 +525,6 @@ pub enum Message {
     Select(String),
     Hover(String),
     Unhover(String),
-    HoverResult(String),
-    UnhoverResult(String),
     CloseInspector,
     Tab(InspTab),
     Range(GraphRange),
@@ -709,8 +718,6 @@ pub struct State {
     pub selected: Option<String>,
     /// Card under the pointer (reveals its actions).
     pub hovered: Option<String>,
-    /// Search row under the pointer (reveals its copy / download buttons).
-    pub hovered_result: Option<String>,
     pub tab: InspTab,
     pub range: GraphRange,
     /// Per-torrent download speed history (bytes/s), newest last.
@@ -741,6 +748,9 @@ pub struct State {
     pub category: Option<SourceGroup>,
     pub hidden_sources: HashSet<String>,
     pub sort: (SortKey, bool),
+    /// Bumped whenever `results` is rebuilt (invalidates `visible_cache`).
+    pub results_gen: u64,
+    visible_cache: std::sync::Mutex<Option<(VisKey, Vec<usize>)>>,
     pub marked: Vec<TorrentResult>,
 
     pub prefs: Prefs,
@@ -788,7 +798,6 @@ impl State {
             filter: DlFilter::All,
             selected: None,
             hovered: None,
-            hovered_result: None,
             tab: InspTab::Speed,
             range: GraphRange::M10,
             samples: HashMap::new(),
@@ -812,6 +821,8 @@ impl State {
             category: None,
             hidden_sources: HashSet::new(),
             sort: (SortKey::Seeders, true),
+            results_gen: 0,
+            visible_cache: Default::default(),
             marked: vec![],
             form: Form::from_prefs(&prefs),
             engine_trackers: prefs.trackers.clone(),
@@ -934,18 +945,53 @@ impl State {
         self.results.iter().filter(|r| c.is_none_or(|g| self.groups_of(&r.source).contains(&g))).count()
     }
 
-    /// Results after category / source filters, in the chosen order.
+    /// Results after category / source filters, in the chosen order. The
+    /// order is computed once per change of the results, filters or sort
+    /// (not on every view rebuild).
     pub fn visible_results(&self) -> Vec<&TorrentResult> {
-        let mut v: Vec<&TorrentResult> = self
-            .results
-            .iter()
-            .filter(|r| self.category.is_none_or(|g| self.groups_of(&r.source).contains(&g)))
-            .filter(|r| !self.hidden_sources.contains(&r.source))
+        let mut hidden: Vec<String> = self.hidden_sources.iter().cloned().collect();
+        hidden.sort_unstable();
+        let key = VisKey {
+            gen: self.results_gen,
+            len: self.results.len(),
+            ptr: self.results.as_ptr() as usize,
+            category: self.category,
+            sort: self.sort,
+            hidden,
+        };
+        let mut cache = self.visible_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            *cache = Some((key, self.order_results()));
+        }
+        let idx = &cache.as_ref().expect("just filled").1;
+        idx.iter().filter_map(|i| self.results.get(*i)).collect()
+    }
+
+    /// Indexes into `results` for `visible_results`.
+    fn order_results(&self) -> Vec<usize> {
+        let mut groups: HashMap<&str, bool> = HashMap::new();
+        let mut v: Vec<usize> = (0..self.results.len())
+            .filter(|i| {
+                let r = &self.results[*i];
+                !self.hidden_sources.contains(&r.source)
+                    && *groups.entry(r.source.as_str()).or_insert_with(|| self.category.is_none_or(|g| self.groups_of(&r.source).contains(&g)))
+            })
             .collect();
         let (key, desc) = self.sort;
+        let r = &self.results;
+        if key == SortKey::Name {
+            // lowercased once per row, not per comparison (stable, like sort_by)
+            if desc {
+                v.sort_by_cached_key(|i| std::cmp::Reverse(r[*i].name.to_lowercase()));
+            } else {
+                v.sort_by_cached_key(|i| r[*i].name.to_lowercase());
+            }
+            return v;
+        }
         v.sort_by(|a, b| {
+            let (a, b) = (&r[*a], &r[*b]);
             let o = match key {
-                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Name => unreachable!("sorted above"),
                 SortKey::Size => a.size_bytes.cmp(&b.size_bytes),
                 SortKey::Seeders => a.seeders.cmp(&b.seeders).then(a.leechers.cmp(&b.leechers)),
                 SortKey::Leechers => a.leechers.cmp(&b.leechers),
@@ -1334,6 +1380,7 @@ impl State {
         }
         self.also = per.into_iter().map(|(k, v)| (k.to_string(), v.len().saturating_sub(1))).collect();
         self.results = torust::sources::dedupe_results(self.raw.clone());
+        self.results_gen += 1;
     }
 
     fn start_search(&mut self, out: &mut Vec<Effect>) {
@@ -1343,6 +1390,7 @@ impl State {
         self.searched = Some(q.clone());
         self.raw.clear();
         self.results.clear();
+        self.results_gen += 1;
         self.also.clear();
         self.sources = self
             .source_info
@@ -1434,12 +1482,6 @@ impl State {
             Message::Unhover(id) => {
                 if self.hovered.as_deref() == Some(&id) {
                     self.hovered = None;
-                }
-            }
-            Message::HoverResult(k) => self.hovered_result = Some(k),
-            Message::UnhoverResult(k) => {
-                if self.hovered_result.as_deref() == Some(&k) {
-                    self.hovered_result = None;
                 }
             }
             Message::CloseInspector => self.selected = None,
@@ -2240,6 +2282,36 @@ mod tests {
     }
 
     #[test]
+    fn visible_results_cache_follows_every_input() {
+        let mut s = st();
+        s.update(Message::SubmitSearch);
+        let mut a = res("a", "nyaa", 5, 300);
+        a.name = "beta".into();
+        let mut b = res("b", "tpb-movies", 9, 100);
+        b.name = "Alpha".into();
+        let mut c = res("c", "nyaa", 1, 200);
+        c.name = "alpha".into();
+        s.update(Message::Search(1, SearchUpdate::Results(vec![a, b, c])));
+        let order = |s: &State| s.visible_results().iter().map(|r| r.info_hash.as_str()).collect::<String>();
+        assert_eq!(order(&s), "bac");
+        s.update(Message::SortBy(SortKey::Name));
+        // case-insensitive; equal names keep their earlier order
+        assert_eq!(order(&s), "bca");
+        s.update(Message::SortBy(SortKey::Name));
+        assert_eq!(order(&s), "abc");
+        s.update(Message::Search(1, SearchUpdate::Results(vec![res("d", "nyaa", 1, 1)])));
+        assert_eq!(order(&s).len(), 4, "new results show");
+        s.update(Message::ToggleSource("nyaa".into()));
+        assert_eq!(order(&s), "b");
+        s.hidden_sources.clear();
+        s.category = Some(SourceGroup::Movies);
+        assert_eq!(order(&s), "b");
+        s.category = None;
+        s.results.truncate(1);
+        assert_eq!(order(&s).len(), 1, "direct edits are seen too");
+    }
+
+    #[test]
     fn marks_survive_a_new_search_and_batch_download() {
         let mut s = st();
         s.update(Message::SubmitSearch);
@@ -2502,17 +2574,6 @@ mod tests {
         assert!(matches!(&n[1], Notice::Failed { error, .. } if error == "disk full"));
         // already announced from a received event
         assert_eq!(missed_notices(&prev, &next, &["a".into(), "b".into()]).len(), 0);
-    }
-
-    #[test]
-    fn result_hover_exit_order_does_not_clear_new_hover() {
-        let mut s = st();
-        s.update(Message::HoverResult("a".into()));
-        s.update(Message::HoverResult("b".into()));
-        s.update(Message::UnhoverResult("a".into()));
-        assert_eq!(s.hovered_result.as_deref(), Some("b"));
-        s.update(Message::UnhoverResult("b".into()));
-        assert_eq!(s.hovered_result, None);
     }
 
     fn hitem(id: &str, status: HttpStatus, speed: u64, added_at: i64) -> HttpItem {

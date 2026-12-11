@@ -6,7 +6,7 @@ use crate::theme::{self, Fill as BarFill, *};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
-    button, canvas, center, column, container, mouse_area, opaque, progress_bar, responsive, rich_text, row, scrollable, space,
+    button, canvas, center, column, container, hover, mouse_area, opaque, progress_bar, responsive, rich_text, row, scrollable, space,
     span, stack, text, text_input, Column, Row,
 };
 use iced::{Alignment, Color, Element, Font, Length, Padding};
@@ -1331,28 +1331,20 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>, compact: bool) 
                 cell(one_line(age(r.added), 13.0, TEXT2, INTER).into(), age_w),
             ]
             .spacing(num_gap),
-            if s.hovered_result.as_deref() == Some(&r.info_hash) || marked {
-                container(
-                    row![
-                        icon_button_sized(Icon::Copy, Message::CopyMagnet(r.magnet.clone()), false, 30.0),
-                        icon_button_sized(Icon::Down, Message::DownloadResult(r.info_hash.clone()), true, 30.0)
-                    ]
-                    .spacing(6),
-                )
-                .width(66)
-                .align_x(Horizontal::Right)
-                .into()
-            } else {
-                El::from(space().width(66))
-            },
+            if marked { result_actions(r) } else { El::from(space().width(66)) },
         ]
         .spacing(8)
         .align_y(Alignment::Center);
         let line = container(line).padding(Padding { left: 6.0, ..Padding::ZERO });
         let row_btn = button(line).padding([7, 12]).width(FILL).style(theme::row_btn(marked)).on_press(Message::ToggleMark(r.info_hash.clone()));
-        col = col.push(
-            mouse_area(row_btn).on_enter(Message::HoverResult(r.info_hash.clone())).on_exit(Message::UnhoverResult(r.info_hash.clone())),
-        );
+        // Unmarked rows show their actions under the pointer, drawn over the
+        // empty action slot by the widget itself: moving the pointer across
+        // the list sends no messages (no view rebuilds).
+        col = col.push(if marked {
+            row_btn.into()
+        } else {
+            hover(row_btn, container(result_actions(r)).width(FILL).height(FILL).align_x(Horizontal::Right).align_y(Vertical::Center).padding(Padding { right: 12.0, ..Padding::ZERO }))
+        });
     }
     // floating rail: columns stay under their headers with or without overflow
     let rows = scrollable(container(col).padding(Padding { top: 4.0, right: 6.0, bottom: 6.0, left: 6.0 }))
@@ -1433,6 +1425,20 @@ fn seeding_view(s: &State) -> El<'_> {
         .spacing(22)
         .padding(Padding { top: 26.0, right: 20.0, bottom: 0.0, left: 24.0 })
         .into()
+}
+
+/// A search result's copy / download buttons (the row's 66 px action slot).
+fn result_actions(r: &TorrentResult) -> El<'_> {
+    container(
+        row![
+            icon_button_sized(Icon::Copy, Message::CopyMagnet(r.magnet.clone()), false, 30.0),
+            icon_button_sized(Icon::Down, Message::DownloadResult(r.info_hash.clone()), true, 30.0)
+        ]
+        .spacing(6),
+    )
+    .width(66)
+    .align_x(Horizontal::Right)
+    .into()
 }
 
 /// A plain row in a list container that lifts one step under the pointer.
