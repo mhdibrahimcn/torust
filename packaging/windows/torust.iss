@@ -1,6 +1,6 @@
 ; torust Windows installer (Inno Setup 6).
 ;
-;   iscc /DAppVersion=0.2.1 /DSrc=C:\path\to\exes /O<outdir> packaging\windows\torust.iss
+;   iscc /DAppVersion=0.3.0 /DSrc=C:\path\to\exes /O<outdir> packaging\windows\torust.iss
 ;
 ; Src holds torust-gui.exe and torust.exe. Installs per user by default
 ; (no admin prompt, %LOCALAPPDATA%\Programs\torust); the first page offers

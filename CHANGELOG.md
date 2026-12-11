@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.0 (2026-12-11)
+
+### New
+
+- **Choose files before a torrent starts** (desktop app): every magnet or `.torrent` opens a "Choose files" window first, with a folder tree, checkboxes, sizes, the save folder with its free space, and a "Change…" button. Nothing downloads until you confirm. While a magnet's file list loads, a plain spinner and placeholder rows show. Empty files that were not picked are deleted once the download ends.
+- **New look** (desktop app): pure black (AMOLED) theme with rounded corners, logo D (the swarm gear) as the app icon on macOS, Windows and Linux, and in the sidebar. Orange is kept for the main action and the selected download; states are a dot and a word instead of chips; the speed chart is a flat line.
+
+### Faster
+
+- **Web-link downloads**, measured on a Linux box against axel (MB/s):
+
+  | Test | axel | 0.2.1 | 0.3.0 |
+  |---|---|---|---|
+  | Local 1 GB | 316 | 191 | **649** |
+  | 120 ms delay | 225 | 176 | **339** |
+  | Server without resume support | 327 | 252 | **747** |
+  | 8 connections per IP | 229 | 282 | **1398** |
+
+  The file is no longer flushed to disk in one go at the end, writes to one file don't wait on each other, and the last piece isn't fetched twice. Progress is still saved every 2 seconds.
+- **Editing trackers no longer re-checks every torrent.** The trackers from Settings now apply to the whole session, so a change restarts the session with saved progress instead of re-adding each torrent and hashing all its data again.
+- **Dead magnets don't block the queue.** A download slower than 2 KiB/s for a minute stops holding one of the download slots, so the next queued torrent starts. It keeps trying in the background.
+- **More peers when the app is opened from Finder or the Dock**: the open-file limit goes from 256 to the system maximum.
+- **Lighter desktop app**: progress animates at 30 frames a second, only on the Downloads screen and only while the window is focused.
+- **Idle terminal app** uses 4–5× less CPU.
+- **Browser hand-off**: a fixed 50 ms wait is gone, the helper checks for the app every 15 ms instead of every 100 ms, and "Download all links" sends one batch instead of one message per link.
+- **Release builds**: link-time optimised with a faster memory allocator, and about 20% smaller.
+
+### Fixed
+
+- Changing the download folder in Settings is kept. Before, a picked folder was lost unless you scrolled down and pressed Save.
+- Magnet links sent from the browser extension reach the app and stay queued until the app takes them.
+- The terminal app draws its first screen at once instead of after up to a second.
+
+### Changed
+
+- The download details panel has Pause, Resume and Retry buttons.
+- Actions on Seeding and History rows show while the pointer is over the row.
+- Demo mode starts only with `--demo`.
+- Trackers added in Settings are announced for every public torrent, including ones added before.
+
+Android is unchanged from 0.2.0 (the 0.2.0 APKs are attached again).
+
 ## 0.2.1 (2026-12-11)
 
 ### New
