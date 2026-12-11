@@ -242,13 +242,19 @@ pub fn parse_limit(s: &str, what: &str) -> Result<Option<u64>, String> {
     rate_field(s, what)
 }
 
-/// "" / "0" / "off" = None; else a rate like 500KB or 5MB.
+/// "" / "0" / "off" = None; else a rate like 500KB or 5MB ("/s" allowed).
+/// A bare number is refused: "500" would be 500 bytes/s, not what anyone
+/// typing it means.
 fn rate_field(s: &str, what: &str) -> Result<Option<u64>, String> {
-    match s.trim() {
-        "" | "0" => Ok(None),
-        s if s.eq_ignore_ascii_case("off") => Ok(None),
-        s => torust::http::limiter::parse_rate(s).map(Some).ok_or_else(|| format!("{what} looks like 500KB, 5MB or 1.5MB")),
+    let s = s.trim();
+    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off") {
+        return Ok(None);
     }
+    let n = s.trim_end_matches("/s").trim();
+    if n.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err(format!("{what} needs a unit, e.g. {n}KB or {n}MB"));
+    }
+    torust::http::limiter::parse_rate(s).map(Some).ok_or_else(|| format!("{what} looks like 500KB, 5MB or 1.5MB"))
 }
 
 /// 1.0 -> "1", 1.5 -> "1.5".
@@ -370,15 +376,15 @@ pub fn format_duration(ms: u64) -> String {
     }
 }
 
-/// bytes/s -> "5MB" / "512KB" / "1000" (what parse_rate reads back).
+/// bytes/s -> "5 MB/s" / "512 KB/s" / "1000 B/s" (what parse_rate reads back).
 pub fn format_rate(n: u64) -> String {
     const K: u64 = 1024;
     if n >= K * K && n % (K * K) == 0 {
-        format!("{}MB", n / (K * K))
+        format!("{} MB/s", n / (K * K))
     } else if n >= K && n % K == 0 {
-        format!("{}KB", n / K)
+        format!("{} KB/s", n / K)
     } else {
-        n.to_string()
+        format!("{n} B/s")
     }
 }
 
@@ -412,13 +418,24 @@ mod tests {
         f.http_speed_limit = "5MB".into();
         let p = f.to_prefs(&base).unwrap();
         assert_eq!((p.http_connections, p.http_speed_limit), (8, Some(5 * 1024 * 1024)));
-        assert_eq!(Form::from_prefs(&p).http_speed_limit, "5MB");
+        assert_eq!(Form::from_prefs(&p).http_speed_limit, "5 MB/s");
+        // What the form shows reads back the same.
+        f.http_speed_limit = "5 MB/s".into();
+        assert_eq!(f.to_prefs(&base).unwrap().http_speed_limit, Some(5 * 1024 * 1024));
         f.http_speed_limit = "fast".into();
         assert!(f.to_prefs(&base).is_err());
         f.http_speed_limit = "off".into();
         assert_eq!(f.to_prefs(&base).unwrap().http_speed_limit, None);
-        assert_eq!(format_rate(1536), "1536");
-        assert_eq!(format_rate(512 * 1024), "512KB");
+        assert_eq!(format_rate(1536), "1536 B/s");
+        assert_eq!(format_rate(512 * 1024), "512 KB/s");
+        for n in [1536, 512 * 1024, 5 << 20] {
+            assert_eq!(parse_limit(&format_rate(n), "x"), Ok(Some(n)));
+        }
+        // A bare number would be bytes/s: refused, with a hint.
+        assert_eq!(parse_limit("500", "Download limit"), Err("Download limit needs a unit, e.g. 500KB or 500MB".into()));
+        assert!(parse_limit("1.5", "x").is_err());
+        assert_eq!(parse_limit("0", "x"), Ok(None));
+        assert_eq!(parse_limit("500kb/s", "x"), Ok(Some(500 * 1024)));
     }
 
     #[test]

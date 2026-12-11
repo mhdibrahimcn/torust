@@ -174,7 +174,7 @@ pub fn http_settings<'a>(s: &'a State, field: fn(&'static str, &'static str, El<
         ),
         field(
             "Speed limit",
-            "For direct downloads, shared by all of them. Empty = no limit. e.g. 5MB.",
+            "For direct downloads, shared by all of them, per second, e.g. 5MB. Empty = no limit.",
             container(inp("No limit", &s.form.http_speed_limit, Message::FormHttpLimit)).width(160).into()
         ),
     ]

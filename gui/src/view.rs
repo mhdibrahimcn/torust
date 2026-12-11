@@ -574,7 +574,7 @@ fn limit_dialog(e: &TorrentLimitEdit) -> El<'_> {
     let mut col = column![
         dialog_head(
             format!("Speed limit for “{}”", clip(&e.name, 40)),
-            t("On top of the global limits. Empty = no limit of its own. Changing it restarts the torrent; verified pieces are kept.", 13.0, TEXT3).into()
+            t("Per second, e.g. 500KB or 5MB, on top of the global limits. Empty = no limit of its own. Changing it restarts the torrent; verified pieces are kept.", 13.0, TEXT3).into()
         ),
         row![field("Download", inp("Unlimited", &e.down, Message::LimitDown)), field("Upload", inp("Unlimited", &e.up, Message::LimitUp))].spacing(16),
     ]
@@ -1844,11 +1844,11 @@ fn settings_view(s: &State) -> El<'_> {
     let speed = {
         let mut c = column![
             pair(
-                field("Download limit", "Torrents. Empty = unlimited.", inp("Unlimited", &f.down_limit, Message::FormDownLimit)),
-                field("Upload limit", "Torrents. Empty = unlimited.", inp("Unlimited", &f.up_limit, Message::FormUpLimit)),
+                field("Download limit", "Torrents, per second, e.g. 500KB or 5MB. Empty = unlimited.", inp("Unlimited", &f.down_limit, Message::FormDownLimit)),
+                field("Upload limit", "Torrents, per second, e.g. 500KB or 5MB. Empty = unlimited.", inp("Unlimited", &f.up_limit, Message::FormUpLimit)),
             ),
             pair(
-                field("Alternative download limit", "Also caps direct downloads while on.", inp("Unlimited", &f.alt_down, Message::FormAltDown)),
+                field("Alternative download limit", "While on, direct downloads get the same cap, separately from torrents.", inp("Unlimited", &f.alt_down, Message::FormAltDown)),
                 field("Alternative upload limit", "Alt speed in the status bar turns these on.", inp("Unlimited", &f.alt_up, Message::FormAltUp)),
             ),
             check(f.sched_on, "Switch to the alternative limits on a schedule", Message::FormSchedOn(!f.sched_on)),
