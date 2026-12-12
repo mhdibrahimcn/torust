@@ -111,6 +111,24 @@ fn tools_list_shape() {
 }
 
 #[test]
+fn search_with_no_sources_explains() {
+    let err = match connect::pick_sources(vec![], None) {
+        Err(e) => e,
+        Ok(_) => panic!("no sources must not search"),
+    };
+    assert!(err.contains("No search sources") && err.contains("torust help config") && err.contains("builtinIndexers"), "{err}");
+    assert!(connect::pick_sources(vec![], Some("movies")).is_err());
+    let feeds = crate::sources::custom::parse_indexers(&json!([{"name": "mine", "url": "https://h/rss?q={query}", "categories": ["tv"]}])).sources;
+    let all: Vec<std::sync::Arc<dyn crate::sources::Source>> = feeds.into_iter().map(|f| std::sync::Arc::new(f) as _).collect();
+    assert_eq!(connect::pick_sources(all.clone(), None).unwrap().len(), 1);
+    assert_eq!(connect::pick_sources(all.clone(), Some("tv")).unwrap().len(), 1);
+    assert!(connect::pick_sources(all.clone(), Some("movies")).unwrap().is_empty());
+    assert_eq!(connect::pick_sources(all.clone(), Some("CUSTOM:MINE")).unwrap()[0].id(), "custom:mine");
+    let unknown = connect::pick_sources(all, Some("yts")).err().expect("an unknown id is an error");
+    assert!(unknown.contains("custom:mine"), "{unknown}");
+}
+
+#[test]
 fn search_tool() {
     let s = server();
     let r = tool(&s, "search_torrents", json!({ "query": "big buck bunny", "source": "Movies", "limit": 2 }));

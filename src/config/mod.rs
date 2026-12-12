@@ -90,11 +90,14 @@ pub struct Config {
     pub corners: Corners,
     /// Raw `indexers` value, handed to sources::custom.
     pub indexers: serde_json::Value,
+    /// Search the old built-in sources too (`builtinIndexers`, off unless
+    /// set to true; TORUST_BUILTIN_INDEXERS wins over it).
+    pub builtin_indexers: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { download_dir: default_download_dir(), trackers: vec![], default_trackers: true, corners: Corners::Round, indexers: serde_json::Value::Null }
+        Self { download_dir: default_download_dir(), trackers: vec![], default_trackers: true, corners: Corners::Round, indexers: serde_json::Value::Null, builtin_indexers: false }
     }
 }
 
@@ -106,6 +109,7 @@ struct RawConfig {
     default_trackers: Option<serde_json::Value>,
     corners: Option<serde_json::Value>,
     indexers: Option<serde_json::Value>,
+    builtin_indexers: Option<serde_json::Value>,
 }
 
 /// Decode bytes a hand editor may have saved as UTF-8 (BOM) or UTF-16.
@@ -167,6 +171,9 @@ pub fn load_config_from(file: &Path) -> Config {
         if c.trim().eq_ignore_ascii_case("square") { cfg.corners = Corners::Square; }
     }
     cfg.indexers = raw.indexers.unwrap_or(serde_json::Value::Null);
+    if let Some(serde_json::Value::Bool(true)) = raw.builtin_indexers {
+        cfg.builtin_indexers = true;
+    }
     cfg
 }
 
@@ -269,6 +276,24 @@ mod check_dir_tests {
         let raw = std::fs::read_to_string(&f).unwrap();
         assert!(!raw.contains("defaultTrackers") && raw.contains("mine"));
         assert!(load_config_from(&f).default_trackers);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn builtin_indexers_opt_in() {
+        let root = std::env::temp_dir().join(format!("torust-cfg-bi-{}", std::process::id()));
+        let f = root.join("config.json");
+        assert!(!load_config_from(&f).builtin_indexers, "off when there is no file");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&f, r#"{"indexers": []}"#).unwrap();
+        assert!(!load_config_from(&f).builtin_indexers, "off when not set");
+        std::fs::write(&f, r#"{"builtinIndexers": "yes"}"#).unwrap();
+        assert!(!load_config_from(&f).builtin_indexers, "only a real true turns it on");
+        std::fs::write(&f, r#"{"builtinIndexers": true}"#).unwrap();
+        let c = load_config_from(&f);
+        assert!(c.builtin_indexers);
+        save_config_to(&f, &c).unwrap();
+        assert!(load_config_from(&f).builtin_indexers, "a save keeps the hand-written key");
         let _ = std::fs::remove_dir_all(root);
     }
 

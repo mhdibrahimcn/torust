@@ -6,7 +6,8 @@
 //!   - `torrent_file::{magnet_from_torrent_bytes, read_torrent_link}`
 //!
 //! Also: `dedupe::{dedupe_results, default_order}`, `resolve_torrent_path`,
-//! `registry_by_group`, `get_source`, `indexer_problems`, `cached_search`.
+//! `registry_by_group`, `get_source`, `indexer_problems`, `cached_search`,
+//! `NO_SOURCES` (the registry is empty unless indexers or `builtinIndexers` are set).
 pub mod builtins;
 pub mod custom;
 pub mod dedupe;
@@ -104,17 +105,43 @@ struct Registry {
     problems: Vec<String>,
 }
 
+/// What every front end says when there is nothing to search.
+pub const NO_SOURCES: &str = "No search sources are set up. Search uses indexers you add yourself: \
+add them under \"indexers\" in config.json (torust help config), or turn the old built-in list back on \
+with \"builtinIndexers\": true. Magnets, info hashes, .torrent files and links still work.";
+
+/// The env var that turns the built-in sources on (1) or off (0) over config.json.
+pub const BUILTIN_ENV: &str = "TORUST_BUILTIN_INDEXERS";
+
+/// Whether to search the built-in sources: `env` (TORUST_BUILTIN_INDEXERS)
+/// wins when it says yes or no; otherwise config.json's `builtinIndexers`.
+pub fn builtin_opt_in(env: Option<&str>, config: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => config,
+    }
+}
+
+/// The sources to search: the built-ins only when opted in, then the
+/// custom indexers from config.json.
+fn build_registry(builtins: bool, custom: custom::ParsedIndexers) -> Registry {
+    let mut sources = if builtins { built_ins() } else { Vec::new() };
+    sources.extend(custom.sources.into_iter().map(|s| Arc::new(s) as Arc<dyn Source>));
+    Registry { sources, problems: custom.problems }
+}
+
 fn reg() -> &'static Registry {
     static R: OnceLock<Registry> = OnceLock::new();
     R.get_or_init(|| {
-        let mut sources = built_ins();
-        let custom = custom::load_indexers();
-        sources.extend(custom.sources.into_iter().map(|s| Arc::new(s) as Arc<dyn Source>));
-        Registry { sources, problems: custom.problems }
+        let env = std::env::var(BUILTIN_ENV).ok();
+        let builtins = builtin_opt_in(env.as_deref(), crate::config::load_config().builtin_indexers);
+        build_registry(builtins, custom::load_indexers())
     })
 }
 
-/// Built-ins followed by custom indexers from config.json (read once).
+/// Custom indexers from config.json, after the built-ins when opted in
+/// (read once). Empty when none are set up: see `NO_SOURCES`.
 pub fn registry() -> Vec<Arc<dyn Source>> {
     reg().sources.clone()
 }
@@ -124,15 +151,22 @@ pub fn indexer_problems() -> Vec<String> {
     reg().problems.clone()
 }
 
-/// getSource: the source with this id, else the first built-in.
-pub fn get_source(id: &str) -> Arc<dyn Source> {
-    let r = &reg().sources;
-    r.iter().find(|s| s.id() == id).cloned().unwrap_or_else(|| r[0].clone())
+/// getSource: the source with this id, else the first one; None when
+/// there are no sources at all.
+pub fn get_source(id: &str) -> Option<Arc<dyn Source>> {
+    pick_source(&reg().sources, id)
+}
+
+fn pick_source(r: &[Arc<dyn Source>], id: &str) -> Option<Arc<dyn Source>> {
+    r.iter().find(|s| s.id() == id).or_else(|| r.first()).cloned()
 }
 
 /// sourcesByGroup: each group in tab order with its sources; empty groups left out.
 pub fn registry_by_group() -> Vec<(SourceGroup, Vec<Arc<dyn Source>>)> {
-    let all = registry();
+    group_sources(&registry())
+}
+
+fn group_sources(all: &[Arc<dyn Source>]) -> Vec<(SourceGroup, Vec<Arc<dyn Source>>)> {
     SourceGroup::ORDER
         .iter()
         .map(|g| (*g, all.iter().filter(|s| s.groups().contains(g)).cloned().collect::<Vec<_>>()))
@@ -376,7 +410,10 @@ struct SearchDocument {
 
 /// runSearch: the document and exit code (1 only when no source answered).
 async fn run_search(query: String, group: Option<SourceGroup>, timeout: Duration) -> (SearchDocument, i32) {
-    let sources = select_sources(group);
+    run_search_with(select_sources(group), query, group, timeout).await
+}
+
+async fn run_search_with(sources: Vec<Arc<dyn Source>>, query: String, group: Option<SourceGroup>, timeout: Duration) -> (SearchDocument, i32) {
     let attempts = futures::future::join_all(sources.into_iter().map(|s| {
         let q = query.clone();
         // Spawned so sources parse in parallel; a panic reads as no answer.
@@ -437,6 +474,9 @@ pub async fn run_search_cli(query: String, group: Option<SourceGroup>, timeout: 
     for problem in indexer_problems() {
         eprintln!("torust: config.json: {problem}");
     }
+    if registry().is_empty() {
+        eprintln!("torust: {NO_SOURCES}");
+    }
     let (doc, code) = run_search(query, group, timeout).await;
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -450,15 +490,83 @@ pub async fn run_search_cli(query: String, group: Option<SourceGroup>, timeout: 
 mod tests {
     use super::*;
 
+    fn no_custom() -> custom::ParsedIndexers {
+        custom::ParsedIndexers::default()
+    }
+
+    fn one_custom() -> custom::ParsedIndexers {
+        custom::parse_indexers(&serde_json::json!([{"name": "mine", "url": "https://host/rss?q={query}", "categories": ["movies"]}]))
+    }
+
+    fn ids(r: &Registry) -> Vec<String> {
+        r.sources.iter().map(|s| s.id()).collect()
+    }
+
     #[test]
     fn registry_shape() {
         let ids: Vec<String> = built_ins().iter().map(|s| s.id()).collect();
         assert_eq!(ids, ["fitgirl", "yts", "tpb-movies", "eztv", "tpb-tv", "nyaa", "subsplease", "bittorrented"]);
-        let groups = registry_by_group();
+        // Opted in, the built-ins lead and keep their tab order.
+        let groups = group_sources(&build_registry(true, no_custom()).sources);
         let movies = groups.iter().find(|(g, _)| *g == Movies).unwrap();
         assert_eq!(movies.1.iter().map(|s| s.id()).take(3).collect::<Vec<_>>(), ["yts", "tpb-movies", "bittorrented"]);
         assert_eq!(secs_label(Duration::from_millis(45_000)), "45");
         assert_eq!(secs_label(Duration::from_millis(2_500)), "2.5");
+    }
+
+    #[test]
+    fn builtins_off_by_default() {
+        assert!(!builtin_opt_in(None, false));
+        assert!(!crate::config::Config::default().builtin_indexers);
+        assert_eq!(ids(&build_registry(builtin_opt_in(None, false), one_custom())), ["custom:mine"]);
+        assert!(build_registry(builtin_opt_in(None, false), no_custom()).sources.is_empty());
+    }
+
+    #[test]
+    fn builtins_opt_in_by_config() {
+        assert!(builtin_opt_in(None, true));
+        let r = build_registry(builtin_opt_in(None, true), one_custom());
+        let all = ids(&r);
+        assert_eq!(all.len(), built_ins().len() + 1);
+        assert_eq!(all[0], "fitgirl");
+        assert_eq!(all.last().unwrap(), "custom:mine", "custom indexers come after the built-ins");
+    }
+
+    #[test]
+    fn builtins_env_wins_both_ways() {
+        for on in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(builtin_opt_in(Some(on), false), "{on:?} turns them on over config");
+        }
+        for off in ["0", "false", "False", "no", "off"] {
+            assert!(!builtin_opt_in(Some(off), true), "{off:?} turns them off over config");
+        }
+        // Set but saying neither: config decides.
+        assert!(builtin_opt_in(Some(""), true));
+        assert!(!builtin_opt_in(Some("maybe"), false));
+        assert_eq!(ids(&build_registry(builtin_opt_in(Some("0"), true), one_custom())), ["custom:mine"]);
+        assert_eq!(build_registry(builtin_opt_in(Some("1"), false), no_custom()).sources.len(), built_ins().len());
+    }
+
+    #[test]
+    fn empty_registry_is_handled() {
+        let r = build_registry(false, no_custom());
+        assert!(r.sources.is_empty());
+        assert!(pick_source(&r.sources, "yts").is_none(), "no panic and no source");
+        assert!(group_sources(&r.sources).is_empty());
+        let one = build_registry(false, one_custom());
+        assert_eq!(pick_source(&one.sources, "custom:mine").unwrap().id(), "custom:mine");
+        assert_eq!(pick_source(&one.sources, "yts").unwrap().id(), "custom:mine", "unknown id falls back to the first");
+        assert!(NO_SOURCES.contains("torust help config") && NO_SOURCES.contains("\"builtinIndexers\": true"));
+    }
+
+    #[tokio::test]
+    async fn search_with_no_sources_finishes() {
+        let (doc, code) = run_search_with(Vec::new(), "x".into(), None, Duration::from_secs(1)).await;
+        assert_eq!(doc.count, 0);
+        assert!(doc.sources.0.is_empty());
+        assert_eq!(code, 1, "no source answered");
+        let (results, reports) = search_merged(Vec::new(), "x".into(), Duration::from_secs(1)).await;
+        assert!(results.is_empty() && reports.is_empty());
     }
 
     #[test]

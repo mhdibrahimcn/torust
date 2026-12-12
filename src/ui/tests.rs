@@ -194,6 +194,31 @@ fn pasted_magnet_on_splash_downloads() {
 }
 
 #[test]
+fn no_sources_says_so_and_magnets_still_work() {
+    let cfg = Config { download_dir: "/tmp/torust-test".into(), ..Default::default() };
+    let mut a = App::new(cfg, vec![], fake_parse);
+    a.cols = 100;
+    a.rows = 30;
+    let fx = a.submit_query("ubuntu");
+    let gen = match &fx[..] {
+        [Effect::Search { gen, .. }] => *gen,
+        other => panic!("expected a search, got {other:?}"),
+    };
+    assert!(matches!(a.results_status(), Status::Warn(ref t) if t == NO_SOURCES_HEAD), "not a spinner before the answer");
+    a.on_msg(Msg::Search { gen, event: SearchEvent::Finished });
+    assert!(matches!(a.results_status(), Status::Warn(ref t) if t == NO_SOURCES_HEAD));
+    let s = screen(&a, 120, 30);
+    assert!(s.contains("No search sources are set up."), "{s}");
+    assert!(s.contains("torust help config"), "{s}");
+    assert!(s.contains("\"builtinIndexers\": true"), "{s}");
+
+    let mut b = App::new(Config { download_dir: "/tmp/torust-test".into(), ..Default::default() }, vec![], fake_parse);
+    b.on_paste("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=x\n");
+    let fx = b.on_key(key(KeyCode::Enter));
+    assert!(fx.iter().any(|e| matches!(e, Effect::Download { inputs, .. } if inputs[0].id == "0123456789abcdef0123456789abcdef01234567")), "{fx:?}");
+}
+
+#[test]
 fn dropped_torrent_path_reads_file() {
     let mut a = browsing_app();
     let fx = a.on_paste("'/tmp/My Files/linux.torrent' ");

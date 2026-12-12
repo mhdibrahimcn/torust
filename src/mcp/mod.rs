@@ -77,12 +77,12 @@ pub fn tools() -> Value {
         {
             "name": "search_torrents",
             "title": "Search torrents",
-            "description": "Search torrust's torrent sources (movies, TV, anime, games, plus the user's own indexers). Returns name, size, seeders, leechers, source and a magnet (or a .torrent link) for each result, best first. Pass a result's magnet or link to add_download.",
+            "description": "Search the torrent search sources set up in torust (the user's own indexers; there may be none, and the tool then says how to add some). Returns name, size, seeders, leechers, source and a magnet (or a .torrent link) for each result, best first. Pass a result's magnet or link to add_download.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "What to look for, e.g. a title and year" },
-                    "source": { "type": "string", "description": "Only this category (movies, tv, anime, games) or source id (yts, eztv, nyaa, tpb-movies, ...). Omit for all" },
+                    "source": { "type": "string", "description": "Only this category (movies, tv, anime, games) or source id (custom:<name>, ...). Omit for all" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Most results to return (default 20)" },
                 },
                 "required": ["query"],

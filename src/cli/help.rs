@@ -306,8 +306,11 @@ bound to an interface
   {config_file}
   edits                    apply on the next start
   "corners": "square"      square box corners in the TUI, in place of round
-  "indexers": [...]        your own search feeds, beside the built-in sources
-                           in the TUI and torust search
+  "indexers": [...]        your own search feeds: what the TUI, desktop app,
+                           phone app and torust search look in
+  "builtinIndexers": true  also search the built-in list earlier versions
+                           searched by default (off unless set);
+                           TORUST_BUILTIN_INDEXERS=1 or 0 wins over it
   "downloadLimit": "5MB"   torrent download cap ("uploadLimit" for upload);
                            TORUST_DOWNLOAD_LIMIT / TORUST_UPLOAD_LIMIT and
                            --down-limit / --up-limit win over it

@@ -180,7 +180,7 @@ fun StatusChip(text: String, kind: ChipKind, icon: ImageVector? = null, modifier
     }
 }
 
-/** "TPB" style badge: 11/700 tan text, 1 dp tan@45% border, pill. */
+/** Source badge: 11/700 tan text, 1 dp tan@45% border, pill. */
 @Composable
 fun SourceBadge(label: String, color: Color = TColors.tan) {
     Text(

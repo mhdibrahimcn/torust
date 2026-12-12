@@ -27,7 +27,7 @@ engine's own tokio runtime.
 
 | Call | Notes |
 | --- | --- |
-| `sources()` | built-ins + custom indexers from `config.json` |
+| `sources()` | custom indexers from `config.json` (built-ins first only with `"builtinIndexers": true`); empty when none are set up |
 | `search(query, category?, SearchListener) -> Subscription` | streams `Results` / `SourceDone` / `Finished`; a new search cancels the previous one; `cancelSearch()` |
 | `add(input, dir?) -> AddResult` | magnet, info hash or http(s) `.torrent` link |
 | `addTorrentBytes(bytes, name?)` | `.torrent` contents (e.g. a `content://` uri read by the app) |

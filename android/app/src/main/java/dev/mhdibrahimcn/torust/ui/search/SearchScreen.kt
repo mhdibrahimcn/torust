@@ -134,6 +134,7 @@ fun SearchScreen(
 
             when {
                 s.isLink -> LinkRow(s.detected) { onOpenAdd(s.query.trim()) }
+                s.noSources -> NoSources()
                 s.submitted.isEmpty() -> RecentSearches(s, onPick = { vm.onQueryChange(it); vm.submit(it) }, onClear = vm::clearRecent)
                 s.finished && s.results.isEmpty() -> NoResults(s, onRetry = { vm.refresh() }, onPick = { vm.onQueryChange(it); vm.submit(it) }, onClear = vm::clearRecent)
                 else -> TorustPullToRefresh(s.refreshing, vm::refresh, Modifier.weight(1f)) {
@@ -488,6 +489,16 @@ private fun RecentChips(s: SearchUiState, onPick: (String) -> Unit, onClear: () 
 private fun RecentSearches(s: SearchUiState, onPick: (String) -> Unit, onClear: () -> Unit) {
     Spacer(Modifier.height(20.dp))
     RecentChips(s, onPick, onClear)
+}
+
+/** Shown in place of results when no search sources are set up. */
+internal const val NO_SOURCES_TITLE = "No search sources set up"
+internal const val NO_SOURCES_BODY = "Search uses indexers you add yourself: \"indexers\" in config.json, see torust help config. " +
+    "Or turn the old built-in list back on with \"builtinIndexers\": true. Magnets, .torrent files and links still work."
+
+@Composable
+private fun NoSources() {
+    EmptyState(Lucide.Search, NO_SOURCES_TITLE, NO_SOURCES_BODY)
 }
 
 @Composable

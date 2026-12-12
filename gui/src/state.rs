@@ -125,6 +125,16 @@ pub enum SourceStatus {
     Offline(String),
 }
 
+/// The search page's empty state when no sources are set up (no
+/// `indexers`, no `builtinIndexers`): title and body.
+pub fn no_sources_text() -> (&'static str, &'static str) {
+    (
+        "No search sources set up",
+        "Search uses indexers you add yourself: \"indexers\" in config.json, see torust help config. \
+         Or turn the old built-in list back on with \"builtinIndexers\": true. Magnets, .torrent files and links still work.",
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceInfo {
     pub id: String,
@@ -3897,6 +3907,23 @@ mod tests {
         assert!(s.marked.is_empty());
         assert_eq!(s.toasts.last().unwrap().text, "Adding 2 torrents");
         assert!(s.update(Message::DownloadMarked).is_empty());
+    }
+
+    #[test]
+    fn no_sources_search_finishes_and_magnets_still_work() {
+        let mut s = State::new(Prefs { download_dir: "/tmp/dl".into(), ..Prefs::default() }, vec![], EngineState::Ready);
+        let (title, body) = no_sources_text();
+        assert!(title.contains("No search sources"));
+        assert!(body.contains("torust help config") && body.contains("\"builtinIndexers\": true"));
+        s.update(Message::QueryChanged("ubuntu".into()));
+        s.update(Message::SubmitSearch);
+        assert!(s.sources.is_empty());
+        s.update(Message::Search(1, SearchUpdate::Finished));
+        assert!(!s.searching);
+        assert!(s.results.is_empty());
+        s.update(Message::QueryChanged(format!("magnet:?xt=urn:btih:{HASH}")));
+        let fx = s.update(Message::SubmitSearch);
+        assert!(matches!(&fx[0], Effect::Preview { source: PickSource::Magnet(m), .. } if m.info_hash == HASH));
     }
 
     #[test]

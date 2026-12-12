@@ -431,7 +431,9 @@ impl TorustEngine {
         Self::build(data_dir, download_dir, Self::mobile_tuning())
     }
 
-    /// Built-in sources plus custom indexers from config.json.
+    /// Custom indexers from config.json (after the built-in sources when
+    /// "builtinIndexers" is true). Empty when none are set up: the app says
+    /// so, and a search then only sends `Finished`.
     pub async fn sources(&self) -> Result<Vec<SourceInfo>, TorustError> {
         self.on_rt(async { Ok(torust::sources::registry().iter().map(|s| model::source_info(s.as_ref())).collect()) }).await
     }

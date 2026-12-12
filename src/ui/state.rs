@@ -21,6 +21,14 @@ use std::time::{Duration, Instant};
 
 pub const NOTICE_MS: u64 = 4000;
 pub const PLACEHOLDER: &str = "Search, paste a magnet, or drop a .torrent…";
+/// The results status when there is nothing to search, and the lines under it.
+pub const NO_SOURCES_HEAD: &str = "No search sources are set up.";
+pub const NO_SOURCES_HINT: [&str; 4] = [
+    "Search uses indexers you add yourself.",
+    "Add them under \"indexers\" in config.json: torust help config.",
+    "Or bring back the old built-in list: \"builtinIndexers\": true.",
+    "Magnets, info hashes, .torrent files and links still work.",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -568,6 +576,11 @@ impl App {
         self.query.trim().is_empty()
     }
 
+    /// Nothing to search: no indexers and no `builtinIndexers`.
+    pub fn no_sources(&self) -> bool {
+        self.sources.is_empty()
+    }
+
     pub fn results_status(&self) -> Status {
         let s = &self.search;
         let errored: Vec<&SourceMeta> = self
@@ -602,6 +615,9 @@ impl App {
         let worded = |f: &[String]| if f.is_empty() { String::new() } else { clean_text(&f.join(", ")) };
         let status_room = (self.content_width() as usize).saturating_sub(4).max(24);
 
+        if self.sources.is_empty() {
+            return Status::Warn(NO_SOURCES_HEAD.into());
+        }
         if pending {
             if n > 0 {
                 return Status::HeadSpinner(format!("{head}{sort_note}{filter_note}"));

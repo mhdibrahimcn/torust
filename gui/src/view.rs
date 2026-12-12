@@ -1579,7 +1579,11 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
     // chips wrap onto a second line rather than push the count off the edge
     let meta = row![container(chips.wrap().vertical_spacing(6.0)).width(FILL), count].spacing(12).align_y(Alignment::Center);
 
-    let table: El<'_> = if s.searched.is_none() {
+    let table: El<'_> = if s.source_info.is_empty() {
+        let (title, body) = no_sources_text();
+        let action: El<'_> = pill(Some(Icon::Plus), "Paste a magnet", Some(Message::OpenAdd), theme::tonal, TEXT).into();
+        container(empty_state(Icon::Search, title, body, Some(action))).width(FILL).height(FILL).style(theme::card).into()
+    } else if s.searched.is_none() {
         let action: El<'_> = if s.prefs.recent.is_empty() {
             pill(Some(Icon::Plus), "Paste a magnet", Some(Message::OpenAdd), theme::tonal, TEXT).into()
         } else {

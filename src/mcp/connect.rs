@@ -7,9 +7,10 @@
 use super::Host;
 use crate::config::agents::{self, AgentPermissions};
 use crate::daemon::agent::{read_discovery, CLIENT_HEADER};
-use crate::sources::SourceReport;
+use crate::sources::{Source, SourceReport};
 use crate::types::{SourceGroup, TorrentResult};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a just-started app gets to come up.
@@ -152,27 +153,36 @@ impl Host for Live {
     }
 
     async fn search(&self, query: &str, source: Option<&str>) -> Result<(Vec<TorrentResult>, Vec<SourceReport>), String> {
-        let sources = match source {
-            None => crate::sources::registry(),
-            Some(s) => match SourceGroup::from_category(s) {
-                Some(g) => crate::sources::select_sources(Some(g)),
-                None => {
-                    let all = crate::sources::registry();
-                    let one: Vec<_> = all.iter().filter(|x| x.id().eq_ignore_ascii_case(s)).cloned().collect();
-                    if one.is_empty() {
-                        let ids: Vec<String> = all.iter().map(|x| x.id()).collect();
-                        return Err(format!("unknown source \"{s}\": use movies, tv, anime, games, or one of {}", ids.join(", ")));
-                    }
-                    one
-                }
-            },
-        };
+        let sources = pick_sources(crate::sources::registry(), source)?;
         Ok(crate::sources::search_merged(sources, query.to_string(), super::SEARCH_TIMEOUT).await)
     }
 
     fn permissions(&self) -> AgentPermissions {
         agents::load()
     }
+}
+
+/// The sources a search_torrents call asks for: all of them, a category's,
+/// or one by id. An error the agent can relay when none are set up or the
+/// id is unknown.
+pub fn pick_sources(all: Vec<Arc<dyn Source>>, source: Option<&str>) -> Result<Vec<Arc<dyn Source>>, String> {
+    if all.is_empty() {
+        return Err(crate::sources::NO_SOURCES.into());
+    }
+    Ok(match source {
+        None => all,
+        Some(s) => match SourceGroup::from_category(s) {
+            Some(g) => all.into_iter().filter(|x| x.groups().contains(&g)).collect(),
+            None => {
+                let one: Vec<_> = all.iter().filter(|x| x.id().eq_ignore_ascii_case(s)).cloned().collect();
+                if one.is_empty() {
+                    let ids: Vec<String> = all.iter().map(|x| x.id()).collect();
+                    return Err(format!("unknown source \"{s}\": use movies, tv, anime, games, or one of {}", ids.join(", ")));
+                }
+                one
+            }
+        },
+    })
 }
 
 /// Start the desktop app in the background: this very app when we are
