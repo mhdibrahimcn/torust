@@ -95,11 +95,11 @@ class SearchViewModelTest : VmTest() {
         assertFalse(s.loading)
         val top = s.results.first()
         assertEquals("ubuntu-26.04-desktop-amd64.iso", top.primary.name)
-        assertEquals(3, top.sources.size) // TPB +2
+        assertEquals(3, top.sources.size) // Archive feed +2
         assertEquals(1, s.results.count { it.primary.name == top.primary.name })
         assertEquals(0, s.results.last().primary.seeders) // zero seeders sink
         assertTrue(s.results.dropLast(1).zipWithNext().all { (a, b) -> a.primary.seeders >= b.primary.seeders })
-        val fit = s.sources.indexOfFirst { it.id == "fitgirl" }
+        val fit = s.sources.indexOfFirst { it.id == "custom:games" }
         assertEquals(SourceStatus.FAILED, s.sources[fit].status)
         assertEquals(2, fit) // right after the first two chips
         assertEquals("ubuntu", prefs.value.recentSearches.first().query)
@@ -183,10 +183,10 @@ class SearchViewModelTest : VmTest() {
         advanceUntilIdle()
         assertTrue(vm.state.value.finished)
         assertTrue(vm.state.value.results.isEmpty())
-        assertEquals(listOf("fitgirl"), vm.state.value.failedSources.map { it.id })
-        vm.retrySource("fitgirl")
+        assertEquals(listOf("custom:games"), vm.state.value.failedSources.map { it.id })
+        vm.retrySource("custom:games")
         advanceUntilIdle()
-        assertEquals(SourceStatus.FAILED, vm.state.value.sources.first { it.id == "fitgirl" }.status)
+        assertEquals(SourceStatus.FAILED, vm.state.value.sources.first { it.id == "custom:games" }.status)
     }
 }
 
@@ -527,9 +527,9 @@ class SettingsViewModelTest : VmTest() {
         val vm = SettingsViewModel(repo, engine, prefs)
         val search = SearchViewModel(repo, prefs)
         advanceUntilIdle()
-        vm.toggleSource("fitgirl")
+        vm.toggleSource("custom:games")
         advanceUntilIdle()
-        assertTrue(search.state.value.sources.none { it.id == "fitgirl" })
+        assertTrue(search.state.value.sources.none { it.id == "custom:games" })
     }
 }
 

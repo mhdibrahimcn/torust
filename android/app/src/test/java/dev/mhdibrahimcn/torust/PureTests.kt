@@ -119,8 +119,8 @@ class FormatAndNotificationTest {
     @Test
     fun notificationText() {
         val d = listOf(
-            DownloadItem("a", "ubuntu-26.04-desktop-amd64.iso", "tpb", DownloadStatus.DOWNLOADING, 0.5, 1000, 500, 100, 10, 5, 5),
-            DownloadItem("b", "Sintel", "yts", DownloadStatus.DOWNLOADING, 0.9, 1000, 900, 100, 10, 5, 1),
+            DownloadItem("a", "ubuntu-26.04-desktop-amd64.iso", "custom:archive", DownloadStatus.DOWNLOADING, 0.5, 1000, 500, 100, 10, 5, 5),
+            DownloadItem("b", "Sintel", "custom:films", DownloadStatus.DOWNLOADING, 0.9, 1000, 900, 100, 10, 5, 1),
         )
         val c = NotificationText.ongoing(d, emptyList(), null)
         assertEquals("2 downloading · 70%", c.title)
@@ -140,7 +140,7 @@ class FormatAndNotificationTest {
 
     @Test
     fun notificationCoversDirectDownloads() {
-        val torrent = DownloadItem("a", "Sintel", "yts", DownloadStatus.DOWNLOADING, 0.5, 1000, 500, 100, 10, 5, 5)
+        val torrent = DownloadItem("a", "Sintel", "custom:films", DownloadStatus.DOWNLOADING, 0.5, 1000, 500, 100, 10, 5, 5)
         // Unknown size: counts toward speed and connections, not the percentage.
         val c = NotificationText.ongoing(listOf(torrent, link(DownloadStatus.DOWNLOADING, 0, 4000, 16)), emptyList(), null)
         assertEquals("2 downloading · 50%", c.title)
@@ -185,7 +185,7 @@ class FormatAndNotificationTest {
         assertTrue(link(DownloadStatus.QUEUED, 0, 0, 0).removeDeletes(false))
         assertFalse("finished file stays unless asked", link(DownloadStatus.COMPLETED, 100, 100, 0).removeDeletes(false))
         assertTrue(link(DownloadStatus.COMPLETED, 100, 100, 0).removeDeletes(true))
-        val torrent = DownloadItem("a", "Sintel", "yts", DownloadStatus.PAUSED, 0.5, 1000, 500, 0, 0, 0)
+        val torrent = DownloadItem("a", "Sintel", "custom:films", DownloadStatus.PAUSED, 0.5, 1000, 500, 0, 0, 0)
         assertFalse("torrents keep their pieces", torrent.removeDeletes(false))
     }
 

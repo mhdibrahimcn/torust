@@ -30,11 +30,17 @@ fn magnet(h: &str, name: &str) -> String {
     torust::sources::magnet::build_magnet(h, Some(name), &[])
 }
 
+/// Custom feeds (config.json "indexers") the demo pretends are set up.
 pub fn sources() -> Vec<SourceInfo> {
-    torust::sources::built_ins()
-        .into_iter()
-        .map(|s| SourceInfo { id: s.id(), label: s.label(), groups: s.groups().to_vec() })
-        .collect()
+    let feed = |id: &str, label: &str, groups: &[SourceGroup]| SourceInfo { id: id.into(), label: label.into(), groups: groups.to_vec() };
+    vec![
+        feed("custom:games", "Games feed", &[SourceGroup::Games]),
+        feed("custom:films", "Film feed", &[SourceGroup::Movies]),
+        feed("custom:archive", "Archive feed", &[SourceGroup::Movies]),
+        feed("custom:shows", "Shows feed", &[SourceGroup::TV]),
+        feed("custom:anime", "Anime feed", &[SourceGroup::Anime]),
+        feed("custom:mirror", "Mirror feed", &[SourceGroup::Movies, SourceGroup::TV]),
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,28 +158,28 @@ fn result(n: u32, name: &str, src: &str, size: f64, seeders: u32, leechers: u32,
 /// Every demo search result (the demo "search" filters these by query).
 pub fn results() -> Vec<TorrentResult> {
     let mut v = vec![
-        result(101, "ubuntu-26.04-desktop-amd64.iso", "tpb-movies", 5.91, 1204, 88, 2),
-        result(102, "ubuntu-26.04-live-server-amd64.iso", "nyaa", 2.14, 311, 12, 2),
-        result(103, "ubuntu-24.04.3-desktop-amd64.iso", "tpb-movies", 6.10, 896, 40, 120),
-        result(104, "kubuntu-26.04-desktop-amd64.iso", "tpb-movies", 4.30, 140, 9, 2),
-        result(105, "Free as in Freedom: The Ubuntu Story (2009) 1080p", "yts", 1.21, 46, 7, 400),
-        result(106, "Ubuntu 26.04 LTS Desktop arm64", "tpb-movies", 5.42, 42, 3, 3),
-        result(107, "Linux Weekly S03E12 Ubuntu 26.04 Review 720p", "eztv", 0.40, 22, 5, 6),
-        result(108, "ubuntustudio-26.04-dvd-amd64.iso", "nyaa", 4.82, 18, 2, 6),
-        result(109, "ubuntu-18.04-desktop-amd64.iso", "tpb-movies", 1.95, 0, 1, 2600),
-        result(110, "Big Buck Bunny (2008) 2160p 60fps", "yts", 4.23, 512, 31, 900),
-        result(111, "Sintel (2010) 1080p", "yts", 1.12, 288, 14, 1200),
-        result(112, "Tears of Steel (2012) 4K", "tpb-movies", 6.70, 97, 11, 1500),
-        result(113, "fedora-workstation-43-x86_64.iso", "tpb-movies", 2.31, 640, 22, 30),
-        result(114, "debian-13.2.0-amd64-DVD-1.iso", "tpb-movies", 3.98, 233, 8, 20),
+        result(101, "ubuntu-26.04-desktop-amd64.iso", "custom:archive", 5.91, 1204, 88, 2),
+        result(102, "ubuntu-26.04-live-server-amd64.iso", "custom:anime", 2.14, 311, 12, 2),
+        result(103, "ubuntu-24.04.3-desktop-amd64.iso", "custom:archive", 6.10, 896, 40, 120),
+        result(104, "kubuntu-26.04-desktop-amd64.iso", "custom:archive", 4.30, 140, 9, 2),
+        result(105, "Free as in Freedom: The Ubuntu Story (2009) 1080p", "custom:films", 1.21, 46, 7, 400),
+        result(106, "Ubuntu 26.04 LTS Desktop arm64", "custom:archive", 5.42, 42, 3, 3),
+        result(107, "Linux Weekly S03E12 Ubuntu 26.04 Review 720p", "custom:shows", 0.40, 22, 5, 6),
+        result(108, "ubuntustudio-26.04-dvd-amd64.iso", "custom:anime", 4.82, 18, 2, 6),
+        result(109, "ubuntu-18.04-desktop-amd64.iso", "custom:archive", 1.95, 0, 1, 2600),
+        result(110, "Big Buck Bunny (2008) 2160p 60fps", "custom:films", 4.23, 512, 31, 900),
+        result(111, "Sintel (2010) 1080p", "custom:films", 1.12, 288, 14, 1200),
+        result(112, "Tears of Steel (2012) 4K", "custom:archive", 6.70, 97, 11, 1500),
+        result(113, "fedora-workstation-43-x86_64.iso", "custom:archive", 2.31, 640, 22, 30),
+        result(114, "debian-13.2.0-amd64-DVD-1.iso", "custom:archive", 3.98, 233, 8, 20),
     ];
     // the same Ubuntu ISO also listed on two more sources (merged by dedupe)
     let mut dup = v[0].clone();
-    dup.source = "nyaa".into();
+    dup.source = "custom:anime".into();
     dup.seeders = 640;
     v.push(dup);
     let mut dup = v[0].clone();
-    dup.source = "bittorrented".into();
+    dup.source = "custom:mirror".into();
     dup.seeders = 210;
     v.push(dup);
     v
@@ -191,12 +197,12 @@ fn wave(n: usize, base: f32, amp: f32, seed: f32, end: f32) -> VecDeque<f32> {
 
 fn items() -> Vec<QueueItem> {
     vec![
-        item(1, "ubuntu-26.04-desktop-amd64.iso", "tpb-movies", DownloadStatus::Downloading, 0.64, gb(5.91), 18 * MB, 38, 4),
-        item(2, "Big Buck Bunny (2008) 2160p 60fps", "yts", DownloadStatus::Downloading, 0.87, gb(4.23), 4 * MB + 100 * 1024, 21, 9),
-        item(3, "debian-13.2.0-amd64-DVD-1.iso", "tpb-movies", DownloadStatus::Queued, 0.0, gb(3.98), 0, 0, 12),
-        item(4, "Night of the Living Dead (1968) 1080p", "yts", DownloadStatus::Paused, 0.31, gb(1.67), 0, 0, 20),
+        item(1, "ubuntu-26.04-desktop-amd64.iso", "custom:archive", DownloadStatus::Downloading, 0.64, gb(5.91), 18 * MB, 38, 4),
+        item(2, "Big Buck Bunny (2008) 2160p 60fps", "custom:films", DownloadStatus::Downloading, 0.87, gb(4.23), 4 * MB + 100 * 1024, 21, 9),
+        item(3, "debian-13.2.0-amd64-DVD-1.iso", "custom:archive", DownloadStatus::Queued, 0.0, gb(3.98), 0, 0, 12),
+        item(4, "Night of the Living Dead (1968) 1080p", "custom:films", DownloadStatus::Paused, 0.31, gb(1.67), 0, 0, 20),
         {
-            let mut f = item(5, "archlinux-2026.12.01-x86_64.iso", "tpb-movies", DownloadStatus::Failed, 0.41, gb(1.38), 0, 0, 40);
+            let mut f = item(5, "archlinux-2026.12.01-x86_64.iso", "custom:archive", DownloadStatus::Failed, 0.41, gb(1.38), 0, 0, 40);
             f.error = Some("Disk full: 410 MB short on Media".into());
             f
         },
@@ -230,16 +236,16 @@ pub fn state() -> State {
     let mut s = State::new(prefs, sources(), EngineState::Demo);
     let items = items();
     let seeds = vec![
-        seed(20, "Sintel (2010) 1080p", "yts", SeedStatus::Seeding, gb(1.12), 1100 * 1024, gb(1.59), 9),
-        seed(21, "Fedora-Workstation-Live-x86_64-43.iso", "tpb-movies", SeedStatus::Seeding, gb(2.31), 820 * 1024, gb(2.03), 14),
-        seed(22, "Tears of Steel (2012) 4K", "tpb-movies", SeedStatus::Paused, gb(6.70), 0, gb(3.1), 0),
+        seed(20, "Sintel (2010) 1080p", "custom:films", SeedStatus::Seeding, gb(1.12), 1100 * 1024, gb(1.59), 9),
+        seed(21, "Fedora-Workstation-Live-x86_64-43.iso", "custom:archive", SeedStatus::Seeding, gb(2.31), 820 * 1024, gb(2.03), 14),
+        seed(22, "Tears of Steel (2012) 4K", "custom:archive", SeedStatus::Paused, gb(6.70), 0, gb(3.1), 0),
     ];
     let history = vec![
-        hist(20, "Sintel (2010) 1080p", "yts", gb(1.12), 12),
-        hist(21, "Fedora-Workstation-Live-x86_64-43.iso", "tpb-movies", gb(2.31), 64),
-        hist(22, "Tears of Steel (2012) 4K", "tpb-movies", gb(6.70), 60 * 26),
-        hist(23, "Elephants Dream (2006) 1080p", "yts", gb(0.81), 60 * 50),
-        hist(24, "linuxmint-22.2-cinnamon-64bit.iso", "tpb-movies", gb(2.89), 60 * 24 * 6),
+        hist(20, "Sintel (2010) 1080p", "custom:films", gb(1.12), 12),
+        hist(21, "Fedora-Workstation-Live-x86_64-43.iso", "custom:archive", gb(2.31), 64),
+        hist(22, "Tears of Steel (2012) 4K", "custom:archive", gb(6.70), 60 * 26),
+        hist(23, "Elephants Dream (2006) 1080p", "custom:films", gb(0.81), 60 * 50),
+        hist(24, "linuxmint-22.2-cinnamon-64bit.iso", "custom:archive", gb(2.89), 60 * 24 * 6),
     ];
     s.apply_snapshot(Snapshot {
         items,
@@ -297,11 +303,11 @@ pub fn state() -> State {
     let ubuntu_rows: Vec<TorrentResult> = all.into_iter().filter(|r| r.name.to_lowercase().contains("ubuntu")).collect();
     s.update(Message::Search(1, SearchUpdate::Results(ubuntu_rows)));
     s.sources = vec![
-        SourceState { id: "tpb-movies".into(), label: "TPB".into(), status: SourceStatus::Ok(14) },
-        SourceState { id: "nyaa".into(), label: "Nyaa".into(), status: SourceStatus::Ok(3) },
-        SourceState { id: "yts".into(), label: "YTS".into(), status: SourceStatus::Ok(2) },
-        SourceState { id: "eztv".into(), label: "EZTV".into(), status: SourceStatus::Ok(1) },
-        SourceState { id: "fitgirl".into(), label: "FitGirl".into(), status: SourceStatus::Offline("HTTP 503".into()) },
+        SourceState { id: "custom:archive".into(), label: "Archive feed".into(), status: SourceStatus::Ok(14) },
+        SourceState { id: "custom:anime".into(), label: "Anime feed".into(), status: SourceStatus::Ok(3) },
+        SourceState { id: "custom:films".into(), label: "Film feed".into(), status: SourceStatus::Ok(2) },
+        SourceState { id: "custom:shows".into(), label: "Shows feed".into(), status: SourceStatus::Ok(1) },
+        SourceState { id: "custom:games".into(), label: "Games feed".into(), status: SourceStatus::Offline("HTTP 503".into()) },
     ];
     let first: Vec<String> = s.visible_results().iter().take(2).map(|r| r.info_hash.clone()).collect();
     for k in first {

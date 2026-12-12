@@ -54,6 +54,8 @@ data class SearchUiState(
     val refreshing: Boolean = false,
     val recent: List<RecentSearch> = emptyList(),
     val freeBytes: Long = Long.MAX_VALUE,
+    /** No search sources are set up (no indexers, no builtinIndexers): search explains instead. */
+    val noSources: Boolean = false,
 ) {
     val detected: InputKind = InputParser.parse(query).kind
     val isLink: Boolean
@@ -140,6 +142,7 @@ class SearchViewModel(
         }
         viewModelScope.launch {
             allSources = repo.sources()
+            _state.update { it.copy(noSources = allSources.isEmpty()) }
             applySources()
         }
         viewModelScope.launch {

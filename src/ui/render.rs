@@ -395,6 +395,16 @@ fn draw_status(app: &App, buf: &mut Buffer, x: u16, y: u16, w: usize) {
 fn draw_result_rows(app: &App, buf: &mut Buffer, inner: Rect, focused: bool) {
     let (x, w) = (inner.x, inner.width as usize);
     draw_status(app, buf, x, inner.y, w);
+    if app.no_sources() {
+        for (i, line) in NO_SOURCES_HINT.iter().enumerate() {
+            let y = inner.y + 2 + i as u16;
+            if y >= inner.y + inner.height {
+                break;
+            }
+            put(buf, x, y, w, line, dim());
+        }
+        return;
+    }
     if app.list.is_empty() {
         return;
     }

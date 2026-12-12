@@ -24,7 +24,7 @@ fn queue_item(id: &str) -> core::QueueItem {
     core::QueueItem {
         id: id.into(),
         name: "Big Buck Bunny".into(),
-        source: Some("yts".into()),
+        source: Some("custom:films".into()),
         magnet: format!("magnet:?xt=urn:btih:{id}"),
         dir: "/sdcard/Download".into(),
         status: core::DownloadStatus::Downloading,
@@ -50,7 +50,7 @@ fn maps_queue_item() {
     assert_eq!(d.status, DownloadStatus::Downloading);
     assert_eq!(d.progress, 1.0, "progress is clamped to 0..1");
     assert_eq!((d.speed_bps, d.upload_bps, d.peers, d.eta_seconds), (2048, 0, 7, Some(42)));
-    assert_eq!(d.source, "yts");
+    assert_eq!(d.source, "custom:films");
     let mut q = queue_item("cd");
     q.source = None;
     q.status = core::DownloadStatus::Failed;
@@ -67,30 +67,30 @@ fn maps_search_rows_and_events() {
         size_bytes: 10,
         seeders: 3,
         leechers: 1,
-        source: "nyaa".into(),
+        source: "custom:anime".into(),
         magnet: String::new(),
         link: Some("https://x/a.torrent".into()),
         added: Some(5),
         ..Default::default()
     };
-    let groups: HashMap<String, Category> = [("nyaa".to_string(), Category::Anime)].into();
+    let groups: HashMap<String, Category> = [("custom:anime".to_string(), Category::Anime)].into();
     let ev = model::search_event(
-        torust::sources::SearchEvent::Results { source: "nyaa".into(), results: vec![r.clone()] },
+        torust::sources::SearchEvent::Results { source: "custom:anime".into(), results: vec![r.clone()] },
         None,
         &groups,
     );
     let SearchEvent::Results { source, results } = ev else { panic!("results") };
-    assert_eq!(source, "nyaa");
+    assert_eq!(source, "custom:anime");
     assert_eq!(results[0].magnet, "https://x/a.torrent", "link stands in for a missing magnet");
     assert_eq!(results[0].category, Category::Anime);
     assert_eq!(results[0].added, Some(5));
     // A category search labels every row with it.
-    assert_eq!(model::result_category(Some(Category::Tv), "nyaa", &groups), Category::Tv);
+    assert_eq!(model::result_category(Some(Category::Tv), "custom:anime", &groups), Category::Tv);
     assert_eq!(model::result_category(None, "unknown", &groups), Category::Movies);
 
     let rep = |code: &str, error: Option<&str>| SourceReport {
-        id: "yts".into(),
-        label: "YTS".into(),
+        id: "custom:films".into(),
+        label: "Film feed".into(),
         code: code.into(),
         error: error.map(String::from),
         count: 0,
@@ -98,17 +98,18 @@ fn maps_search_rows_and_events() {
     };
     assert_eq!(
         model::search_event(torust::sources::SearchEvent::Done(rep("ok", None)), None, &groups),
-        SearchEvent::SourceDone { id: "yts".into(), ok: true, error: None }
+        SearchEvent::SourceDone { id: "custom:films".into(), ok: true, error: None }
     );
     assert_eq!(
         model::search_event(torust::sources::SearchEvent::Done(rep("timeout", Some("timed out"))), None, &groups),
-        SearchEvent::SourceDone { id: "yts".into(), ok: false, error: Some("timed out".into()) }
+        SearchEvent::SourceDone { id: "custom:films".into(), ok: false, error: Some("timed out".into()) }
     );
     assert_eq!(model::search_event(torust::sources::SearchEvent::Finished, None, &groups), SearchEvent::Finished);
 }
 
 #[test]
 fn source_list_has_groups() {
+    // The opt-in built-in list (builtinIndexers) still maps to the app's shape.
     let all = torust::sources::built_ins();
     let infos: Vec<SourceInfo> = all.iter().map(|s| model::source_info(s.as_ref())).collect();
     let bt = infos.iter().find(|s| s.id == "bittorrented").unwrap();
@@ -319,6 +320,26 @@ fn new_search_cancels_previous() {
     let b = second.0.lock().len();
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!((first.0.lock().len(), second.0.lock().len()), (a, b), "no events after cancel");
+    futures::executor::block_on(e.shutdown()).unwrap();
+}
+
+/// No indexers and no `builtinIndexers` (the default): no sources, and a
+/// search ends at once with just `Finished` for the app to explain.
+#[test]
+fn search_with_no_sources_just_finishes() {
+    let root = tmp("nosrc");
+    let e = TorustEngine::build(root.join("s").to_string_lossy().into(), root.join("d").to_string_lossy().into(), quiet()).unwrap();
+    let sources = futures::executor::block_on(e.sources()).unwrap();
+    if std::env::var_os(torust::sources::BUILTIN_ENV).is_some() || !sources.is_empty() {
+        eprintln!("skipped: sources are set up in this environment");
+        futures::executor::block_on(e.shutdown()).unwrap();
+        return;
+    }
+    assert!(model::source_groups(&torust::sources::registry()).is_empty());
+    let ev = Arc::new(Events(Mutex::new(vec![])));
+    e.search("ubuntu".into(), None, ev.clone());
+    assert!(wait(5, || ev.0.lock().iter().any(|e| matches!(e, SearchEvent::Finished))));
+    assert_eq!(*ev.0.lock(), vec![SearchEvent::Finished]);
     futures::executor::block_on(e.shutdown()).unwrap();
 }
 

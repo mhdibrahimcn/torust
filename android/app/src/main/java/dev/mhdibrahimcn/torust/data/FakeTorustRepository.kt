@@ -81,7 +81,7 @@ class FakeTorustRepository(
         val jobs = order.map { src ->
             launch {
                 delay(searchDelayMs * (SOURCE_LATENCY[src.id] ?: 3))
-                if (src.id == "fitgirl") {
+                if (src.id == "custom:games") {
                     send(SearchEvent.SourceDone(src.id, ok = false, error = "offline"))
                     return@launch
                 }
@@ -359,8 +359,8 @@ class FakeTorustRepository(
     // ---- demo data ------------------------------------------------------------------
 
     private fun demoDownloads(): List<DownloadItem> = listOf(
-        dl("ubuntu-26.04-desktop-amd64.iso", "tpb", DownloadStatus.DOWNLOADING, 0.64, 5.91 * GB, 18 * MB, 38, 121),
-        dl("Big Buck Bunny (2008) 2160p", "yts", DownloadStatus.DOWNLOADING, 0.87, 4.23 * GB, 4 * MB, 21, 141),
+        dl("ubuntu-26.04-desktop-amd64.iso", "custom:archive", DownloadStatus.DOWNLOADING, 0.64, 5.91 * GB, 18 * MB, 38, 121),
+        dl("Big Buck Bunny (2008) 2160p", "custom:films", DownloadStatus.DOWNLOADING, 0.87, 4.23 * GB, 4 * MB, 21, 141),
         DownloadItem(
             id = DownloadItem.LINK_KEY + "blender43",
             name = "blender-4.3.2-linux-x64.tar.xz", source = "download.blender.org",
@@ -372,9 +372,9 @@ class FakeTorustRepository(
                 LinkOrigin.LINK, connections = 16, resumable = true, sizeKnown = true, savedPath = "$defaultDir/blender-4.3.2-linux-x64.tar.xz",
             ),
         ),
-        dl("debian-13.2.0-amd64-DVD-1.iso", "tpb", DownloadStatus.QUEUED, 0.0, 3.98 * GB, 0, 0, null),
-        dl("Night of the Living Dead (1968)", "yts", DownloadStatus.PAUSED, 0.31, 1.67 * GB, 0, 0, null),
-        dl("archlinux-2026.12.01-x86_64.iso", "tpb", DownloadStatus.FAILED, 0.88, 1.21 * GB, 0, 0, null)
+        dl("debian-13.2.0-amd64-DVD-1.iso", "custom:archive", DownloadStatus.QUEUED, 0.0, 3.98 * GB, 0, 0, null),
+        dl("Night of the Living Dead (1968)", "custom:films", DownloadStatus.PAUSED, 0.31, 1.67 * GB, 0, 0, null),
+        dl("archlinux-2026.12.01-x86_64.iso", "custom:archive", DownloadStatus.FAILED, 0.88, 1.21 * GB, 0, 0, null)
             .copy(error = "Disk full: 410 MB short"),
     )
 
@@ -387,20 +387,20 @@ class FakeTorustRepository(
     )
 
     private fun demoSeeds() = listOf(
-        SeedItem(hashOf("Sintel (2010) 1080p"), "Sintel (2010) 1080p", "yts", (1.12 * GB).toLong(), SeedStatus.SEEDING, (1.1 * MB).toLong(), (1.59 * GB).toLong(), 9),
-        SeedItem(hashOf("Fedora-Workstation-Live-43"), "Fedora-Workstation-Live-43", "tpb", (2.31 * GB).toLong(), SeedStatus.SEEDING, 820 * KB, (2.03 * GB).toLong(), 14),
-        SeedItem(hashOf("Tears of Steel (2012) 4K"), "Tears of Steel (2012) 4K", "yts", (6.70 * GB).toLong(), SeedStatus.PAUSED, 0, (3.08 * GB).toLong(), 0),
-        SeedItem(hashOf("Cosmos Laundromat (2015)"), "Cosmos Laundromat (2015)", "yts", (1.98 * GB).toLong(), SeedStatus.PAUSED, 0, (3.96 * GB).toLong(), 0),
+        SeedItem(hashOf("Sintel (2010) 1080p"), "Sintel (2010) 1080p", "custom:films", (1.12 * GB).toLong(), SeedStatus.SEEDING, (1.1 * MB).toLong(), (1.59 * GB).toLong(), 9),
+        SeedItem(hashOf("Fedora-Workstation-Live-43"), "Fedora-Workstation-Live-43", "custom:archive", (2.31 * GB).toLong(), SeedStatus.SEEDING, 820 * KB, (2.03 * GB).toLong(), 14),
+        SeedItem(hashOf("Tears of Steel (2012) 4K"), "Tears of Steel (2012) 4K", "custom:films", (6.70 * GB).toLong(), SeedStatus.PAUSED, 0, (3.08 * GB).toLong(), 0),
+        SeedItem(hashOf("Cosmos Laundromat (2015)"), "Cosmos Laundromat (2015)", "custom:films", (1.98 * GB).toLong(), SeedStatus.PAUSED, 0, (3.96 * GB).toLong(), 0),
     )
 
     private fun demoHistory(): List<HistoryItem> {
         val n = now()
         val day = 86_400_000L
         return listOf(
-            HistoryItem(hashOf("Cosmos Laundromat (2015)"), "Cosmos Laundromat (2015)", "yts", (1.98 * GB).toLong(), 3, n - 2 * 3_600_000),
-            HistoryItem(hashOf("Sintel (2010) 1080p"), "Sintel (2010) 1080p", "yts", (1.12 * GB).toLong(), 2, n - day - 3_600_000),
-            HistoryItem(hashOf("The General (1926)"), "The General (1926)", "yts", (1.40 * GB).toLong(), 2, n - day - 5 * 3_600_000),
-            HistoryItem(hashOf("Fedora-Workstation-Live-43"), "Fedora-Workstation-Live-43", "tpb", (2.31 * GB).toLong(), 1, n - 3 * day),
+            HistoryItem(hashOf("Cosmos Laundromat (2015)"), "Cosmos Laundromat (2015)", "custom:films", (1.98 * GB).toLong(), 3, n - 2 * 3_600_000),
+            HistoryItem(hashOf("Sintel (2010) 1080p"), "Sintel (2010) 1080p", "custom:films", (1.12 * GB).toLong(), 2, n - day - 3_600_000),
+            HistoryItem(hashOf("The General (1926)"), "The General (1926)", "custom:films", (1.40 * GB).toLong(), 2, n - day - 5 * 3_600_000),
+            HistoryItem(hashOf("Fedora-Workstation-Live-43"), "Fedora-Workstation-Live-43", "custom:archive", (2.31 * GB).toLong(), 1, n - 3 * day),
         )
     }
 
@@ -415,16 +415,17 @@ class FakeTorustRepository(
             "udp://tracker.torrent.eu.org:451/announce",
         )
 
+        /** Custom feeds (config.json "indexers") the demo pretends are set up. */
         val SOURCES = listOf(
-            SourceInfo("tpb", "TPB", Category.entries.toList()),
-            SourceInfo("nyaa", "Nyaa", listOf(Category.ANIME)),
-            SourceInfo("fitgirl", "FitGirl", listOf(Category.GAMES)),
-            SourceInfo("yts", "YTS", listOf(Category.MOVIES)),
-            SourceInfo("eztv", "EZTV", listOf(Category.TV)),
-            SourceInfo("subsplease", "SubsPlease", listOf(Category.ANIME)),
-            SourceInfo("bitorrented", "BitTorrented", listOf(Category.MOVIES, Category.TV)),
+            SourceInfo("custom:archive", "Archive feed", Category.entries.toList()),
+            SourceInfo("custom:anime", "Anime feed", listOf(Category.ANIME)),
+            SourceInfo("custom:games", "Games feed", listOf(Category.GAMES)),
+            SourceInfo("custom:films", "Film feed", listOf(Category.MOVIES)),
+            SourceInfo("custom:shows", "Shows feed", listOf(Category.TV)),
+            SourceInfo("custom:toons", "Toons feed", listOf(Category.ANIME)),
+            SourceInfo("custom:mirror", "Mirror feed", listOf(Category.MOVIES, Category.TV)),
         )
-        private val SOURCE_LATENCY = mapOf("tpb" to 1L, "yts" to 1L, "nyaa" to 2L, "eztv" to 2L, "fitgirl" to 3L, "subsplease" to 3L, "bitorrented" to 4L)
+        private val SOURCE_LATENCY = mapOf("custom:archive" to 1L, "custom:films" to 1L, "custom:anime" to 2L, "custom:shows" to 2L, "custom:games" to 3L, "custom:toons" to 3L, "custom:mirror" to 4L)
 
         fun hashOf(name: String): String = sha1(name)
 
@@ -454,33 +455,33 @@ class FakeTorustRepository(
         private fun mb(x: Int) = x * MB
 
         private val CATALOG = listOf(
-            Entry("ubuntu-26.04-desktop-amd64.iso", gb(5.91), 1204, 88, 2, null, listOf("tpb", "nyaa", "bitorrented")),
-            Entry("ubuntu-24.04.3-desktop-amd64.iso", gb(6.10), 896, 40, 120, null, listOf("tpb")),
-            Entry("ubuntu-26.04-live-server-amd64.iso", gb(2.14), 311, 12, 2, null, listOf("nyaa")),
-            Entry("kubuntu-26.04-desktop-amd64.iso", gb(4.30), 140, 9, 2, null, listOf("tpb")),
-            Entry("Free as in Freedom: The Ubuntu Story (2024)", gb(1.21), 46, 7, 365, Category.MOVIES, listOf("yts")),
-            Entry("Linux Weekly S03E12 Ubuntu 26.04 review 1080p", mb(410), 22, 5, 6, Category.TV, listOf("eztv")),
-            Entry("ubuntu-18.04-desktop-i386.iso", gb(1.95), 0, 0, 2900, null, listOf("tpb")),
-            Entry("debian-13.2.0-amd64-DVD-1.iso", gb(3.98), 512, 31, 20, null, listOf("tpb")),
-            Entry("Fedora-Workstation-Live-43", gb(2.31), 388, 22, 40, null, listOf("tpb")),
-            Entry("archlinux-2026.12.01-x86_64.iso", gb(1.21), 640, 51, 10, null, listOf("tpb")),
-            Entry("Sintel (2010) 1080p", gb(1.12), 284, 12, 3000, Category.MOVIES, listOf("yts", "tpb")),
-            Entry("Sintel (2010) 4K", gb(4.40), 61, 5, 3000, Category.MOVIES, listOf("yts")),
-            Entry("Big Buck Bunny (2008) 2160p", gb(4.23), 402, 19, 3100, Category.MOVIES, listOf("yts", "tpb")),
-            Entry("Tears of Steel (2012) 4K", gb(6.70), 93, 8, 2800, Category.MOVIES, listOf("yts")),
-            Entry("Elephants Dream (2006)", mb(815), 57, 3, 3400, Category.MOVIES, listOf("yts", "bitorrented")),
-            Entry("Cosmos Laundromat (2015)", gb(1.98), 77, 6, 2600, Category.MOVIES, listOf("yts")),
-            Entry("Spring (2019) Blender open movie", mb(920), 66, 4, 2000, Category.MOVIES, listOf("yts")),
-            Entry("Night of the Living Dead (1968)", gb(1.67), 133, 10, 1500, Category.MOVIES, listOf("yts", "bitorrented")),
-            Entry("The General (1926)", gb(1.40), 48, 2, 1200, Category.MOVIES, listOf("yts")),
-            Entry("Nosferatu (1922) restored", gb(1.05), 71, 4, 900, Category.MOVIES, listOf("yts")),
-            Entry("Charade (1963)", gb(1.62), 39, 3, 800, Category.MOVIES, listOf("bitorrented")),
-            Entry("The Cabinet of Dr. Caligari (1920)", mb(980), 28, 1, 1300, Category.MOVIES, listOf("yts")),
-            Entry("Pioneer One S01E01 720p", mb(350), 18, 2, 3500, Category.TV, listOf("eztv")),
-            Entry("0 A.D. Alpha 27 Agni", gb(2.60), 84, 9, 200, Category.GAMES, listOf("tpb")),
-            Entry("SuperTuxKart 1.5 Linux", mb(780), 52, 3, 300, Category.GAMES, listOf("tpb")),
-            Entry("Xonotic 0.8.6", gb(1.10), 35, 2, 700, Category.GAMES, listOf("tpb")),
-            Entry("Pepper and Carrot Motion Comic Ep01", mb(220), 25, 1, 1500, Category.ANIME, listOf("nyaa", "subsplease")),
+            Entry("ubuntu-26.04-desktop-amd64.iso", gb(5.91), 1204, 88, 2, null, listOf("custom:archive", "custom:anime", "custom:mirror")),
+            Entry("ubuntu-24.04.3-desktop-amd64.iso", gb(6.10), 896, 40, 120, null, listOf("custom:archive")),
+            Entry("ubuntu-26.04-live-server-amd64.iso", gb(2.14), 311, 12, 2, null, listOf("custom:anime")),
+            Entry("kubuntu-26.04-desktop-amd64.iso", gb(4.30), 140, 9, 2, null, listOf("custom:archive")),
+            Entry("Free as in Freedom: The Ubuntu Story (2024)", gb(1.21), 46, 7, 365, Category.MOVIES, listOf("custom:films")),
+            Entry("Linux Weekly S03E12 Ubuntu 26.04 review 1080p", mb(410), 22, 5, 6, Category.TV, listOf("custom:shows")),
+            Entry("ubuntu-18.04-desktop-i386.iso", gb(1.95), 0, 0, 2900, null, listOf("custom:archive")),
+            Entry("debian-13.2.0-amd64-DVD-1.iso", gb(3.98), 512, 31, 20, null, listOf("custom:archive")),
+            Entry("Fedora-Workstation-Live-43", gb(2.31), 388, 22, 40, null, listOf("custom:archive")),
+            Entry("archlinux-2026.12.01-x86_64.iso", gb(1.21), 640, 51, 10, null, listOf("custom:archive")),
+            Entry("Sintel (2010) 1080p", gb(1.12), 284, 12, 3000, Category.MOVIES, listOf("custom:films", "custom:archive")),
+            Entry("Sintel (2010) 4K", gb(4.40), 61, 5, 3000, Category.MOVIES, listOf("custom:films")),
+            Entry("Big Buck Bunny (2008) 2160p", gb(4.23), 402, 19, 3100, Category.MOVIES, listOf("custom:films", "custom:archive")),
+            Entry("Tears of Steel (2012) 4K", gb(6.70), 93, 8, 2800, Category.MOVIES, listOf("custom:films")),
+            Entry("Elephants Dream (2006)", mb(815), 57, 3, 3400, Category.MOVIES, listOf("custom:films", "custom:mirror")),
+            Entry("Cosmos Laundromat (2015)", gb(1.98), 77, 6, 2600, Category.MOVIES, listOf("custom:films")),
+            Entry("Spring (2019) Blender open movie", mb(920), 66, 4, 2000, Category.MOVIES, listOf("custom:films")),
+            Entry("Night of the Living Dead (1968)", gb(1.67), 133, 10, 1500, Category.MOVIES, listOf("custom:films", "custom:mirror")),
+            Entry("The General (1926)", gb(1.40), 48, 2, 1200, Category.MOVIES, listOf("custom:films")),
+            Entry("Nosferatu (1922) restored", gb(1.05), 71, 4, 900, Category.MOVIES, listOf("custom:films")),
+            Entry("Charade (1963)", gb(1.62), 39, 3, 800, Category.MOVIES, listOf("custom:mirror")),
+            Entry("The Cabinet of Dr. Caligari (1920)", mb(980), 28, 1, 1300, Category.MOVIES, listOf("custom:films")),
+            Entry("Pioneer One S01E01 720p", mb(350), 18, 2, 3500, Category.TV, listOf("custom:shows")),
+            Entry("0 A.D. Alpha 27 Agni", gb(2.60), 84, 9, 200, Category.GAMES, listOf("custom:archive")),
+            Entry("SuperTuxKart 1.5 Linux", mb(780), 52, 3, 300, Category.GAMES, listOf("custom:archive")),
+            Entry("Xonotic 0.8.6", gb(1.10), 35, 2, 700, Category.GAMES, listOf("custom:archive")),
+            Entry("Pepper and Carrot Motion Comic Ep01", mb(220), 25, 1, 1500, Category.ANIME, listOf("custom:anime", "custom:toons")),
         )
     }
 }
