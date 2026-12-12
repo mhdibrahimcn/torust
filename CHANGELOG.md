@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Search uses only the indexers you add.** The built-in search list is now off by default, so a fresh install searches nothing until you add your own feeds under `"indexers"` in config.json (`torust help config`). The TUI, desktop app, phone app, `torust search` and `torust mcp` say so instead of showing an empty list. To search the old built-in list again, set `"builtinIndexers": true` in config.json, or `TORUST_BUILTIN_INDEXERS=1` (`0` turns it off over the config). Magnets, info hashes, `.torrent` files and web links work as before.
+
 ## 0.5.0 (2026-12-11)
 
 ### New

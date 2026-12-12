@@ -45,7 +45,7 @@ Download the `.dmg` (macOS, Apple Silicon + Intel), `torust-setup-*-x64.exe` (Wi
 
 ## Android app
 
-The same Rust engine runs on Android (arm64, armv7, x86_64) behind a Jetpack Compose interface: search every source, download several results at once, swipe to pause or remove, seeding and history, a progress notification, Wi-Fi-only and low-battery pausing, and "Export to Downloads". Tapping a magnet link or a `.torrent` file opens torust. Get `torust-android-*.apk` from [Releases](https://github.com/mhdibrahimcn/torust/releases) and sideload it (Android 8 and newer). Paste a web link, or share one to torust from the browser, and it downloads over up to 32 connections with pause, resume and Export, in the same list as torrents.
+The same Rust engine runs on Android (arm64, armv7, x86_64) behind a Jetpack Compose interface: search your indexers, download several results at once, swipe to pause or remove, seeding and history, a progress notification, Wi-Fi-only and low-battery pausing, and "Export to Downloads". Tapping a magnet link or a `.torrent` file opens torust. Get `torust-android-*.apk` from [Releases](https://github.com/mhdibrahimcn/torust/releases) and sideload it (Android 8 and newer). Paste a web link, or share one to torust from the browser, and it downloads over up to 32 connections with pause, resume and Export, in the same list as torrents.
 
 ## Install
 
@@ -88,14 +88,9 @@ Finished downloads keep seeding; the Seeding tab pauses or stops them. Folders w
 
 ## Sources
 
-| Category | Sources |
-| --- | --- |
-| Games | FitGirl |
-| Movies | YTS, The Pirate Bay, BitTorrented |
-| TV | EZTV, The Pirate Bay, BitTorrented |
-| Anime | Nyaa, SubsPlease |
+Search uses indexers you add yourself: any feed-based (RSS or Atom) search URL, listed under `indexers` in `config.json`. `torust help config` shows the format and where the file is. With none set up, search says so; magnets, info hashes, `.torrent` files and web links work without any.
 
-You can add your own feed-based indexers in `config.json` (`torust help config`). BitTorrented currently asks for a sign-in, so it returns nothing.
+Versions before this one shipped a built-in list of search sources. It is off now; set `"builtinIndexers": true` in `config.json` (or `TORUST_BUILTIN_INDEXERS=1`) to turn it back on.
 
 ## Headless
 
@@ -185,7 +180,7 @@ Tools:
 
 | Tool | What it does |
 | --- | --- |
-| `search_torrents` | `query`, `source?` (movies, tv, anime, games or a source id), `limit?`: name, size, seeders, leechers, source, magnet |
+| `search_torrents` | `query`, `source?` (movies, tv, anime, games or a source id), `limit?`: name, size, seeders, leechers, source, magnet. With no indexers set up it says how to add some |
 | `add_download` | `link` (magnet, info hash, `.torrent` URL or any http(s) link), `folder?` |
 | `list_downloads` | `status?` (all, active, queued, paused, failed, seeding, finished): id, name, status, percent, speeds, ETA, peers, size. Direct downloads included |
 | `download_details` | `id`: also each file's progress, trackers and the torrent's own limits |
