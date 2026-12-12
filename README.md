@@ -6,9 +6,15 @@
   █  █▄█ █▀▄ █▄█ ▄▄█  █
 ```
 
-A torrent finder and downloader, written in Rust, plus a fast multi-connection downloader for normal web links. One search checks a short list of sources at once, and whatever you pick downloads straight to your computer.
+**A fast, resumable download manager for Mac, Linux, Windows and Android. Open source, written in Rust.**
 
-It comes as a terminal app, a desktop app (macOS, Windows, Linux), an Android app, and a browser extension that hands your downloads to torust.
+Paste a link, or let the browser extension hand downloads over with the site's cookies. torust splits each file across up to 16 connections, swaps out slow ones, and carries on after a crash or Ctrl-C. On a bad network it can use Wi-Fi, Ethernet and a phone tether at once (`--bond auto`).
+
+- **Fastest where networks misbehave.** In our tests it beat aria2 and axel with slow, dropped or limited connections (650 vs 274 MB/s when a server allows only 8 connections). It is behind axel on a clean fast link; the [full table](#direct-downloads-compared-with-aria2-and-axel) has both.
+- **One 16 MB binary.** Desktop app, terminal app, Android app, and a browser extension for Chrome, Edge, Brave and Firefox.
+- **It also downloads torrents** (engine: [librqbit](https://github.com/ikatson/rqbit)), with search over feed-based indexers.
+
+Early project (v0.5.0). The builds are not signed, so the first launch needs one extra click.
 
 torust is a Rust port of [torlink](https://github.com/baairon/torlink) by bairon (MIT). The same features, keys and JSON output as torlink, apart from the known gaps listed below. The download engine is [librqbit](https://github.com/ikatson/rqbit) instead of WebTorrent, and the interface is [ratatui](https://ratatui.rs) instead of ink.
 
