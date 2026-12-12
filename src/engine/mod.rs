@@ -988,20 +988,31 @@ impl Inner {
                 let _ = std::fs::remove_file(f);
             }
         }
-        let opts = AddTorrentOptions {
+        let opts = || AddTorrentOptions {
             overwrite: true,
             output_folder: Some(folder.to_string_lossy().into_owned()),
-            trackers: (!trackers.is_empty()).then_some(trackers),
-            initial_peers: (!peers.is_empty()).then_some(peers),
-            only_files,
+            trackers: (!trackers.is_empty()).then(|| trackers.clone()),
+            initial_peers: (!peers.is_empty()).then(|| peers.clone()),
+            only_files: only_files.clone(),
             ratelimits: spec.limits.to_librqbit(),
             ..Default::default()
         };
-        let h = sess
-            .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
-            .await?
-            .into_handle()
-            .context("torrent was not added")?;
+        // librqbit returns a torrent it already holds as-is, ignoring the
+        // folder and file selection asked for (e.g. an earlier add of the same
+        // hash still settling). Drop that copy and add once more with ours.
+        let h = match sess.add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(opts())).await? {
+            AddTorrentResponse::Added(_, h) => h,
+            AddTorrentResponse::AlreadyManaged(tid, old) => {
+                tracing::debug!("{id} was already in the session: re-adding with the requested files");
+                self.remember_peers(id, &old);
+                let _ = sess.delete(tid.into(), false).await;
+                sess.add_torrent(AddTorrent::from_bytes(bytes), Some(opts()))
+                    .await?
+                    .into_handle()
+                    .context("torrent was not added")?
+            }
+            AddTorrentResponse::ListOnly(_) => anyhow::bail!("torrent was not added"),
+        };
         {
             let mut s = self.st.lock();
             s.applied_limits.insert(id.to_string(), spec.limits);
