@@ -366,8 +366,8 @@ fn http_op(m: &Arc<HttpManager>, op: HttpOp) -> Option<Message> {
         }
         HttpOp::Refresh { id, url } => {
             return Some(match m.replace_url(&id, &url) {
-                Ok(()) => Message::Toast("New link set. It continues where it stopped if the file is the same".into(), false),
-                Err(e) => Message::Toast(format!("Link not changed: {e}"), true),
+                Ok(()) => Message::Toast(torust::i18n::tr("New link set. It continues where it stopped if the file is the same").into(), false),
+                Err(e) => Message::Toast(torust::i18n::trf("Link not changed: {e}", &[&e]), true),
             });
         }
     }
@@ -426,7 +426,7 @@ pub fn system_action(a: FinishAction) -> Result<(), String> {
             .args(["/s", "/t", "0"])
             .status()
             .map_err(|e| e.to_string())
-            .and_then(|s| if s.success() { Ok(()) } else { Err(format!("shutdown exited with {s}")) }),
+            .and_then(|s| if s.success() { Ok(()) } else { Err(torust::i18n::trf("shutdown exited with {s}", &[&s])) }),
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         FinishAction::Sleep => run_cmd("systemctl", &["suspend"]),
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -582,7 +582,7 @@ fn read_torrent_file(path: PathBuf) -> impl Future<Output = Result<torust::sourc
     async move {
         let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let res = tokio::task::spawn_blocking(move || torust::sources::torrent_file::magnet_from_torrent_file(&path)).await.ok().flatten();
-        res.ok_or_else(|| format!("Not a readable .torrent: {shown}"))
+        res.ok_or_else(|| torust::i18n::trf("Not a readable .torrent: {shown}", &[&shown]))
     }
 }
 
@@ -591,14 +591,14 @@ pub fn preview_error(e: torust::engine::PreviewError) -> String {
     use torust::engine::PreviewError as E;
     let secs = torust::engine::PREVIEW_TIMEOUT.as_secs();
     match e {
-        E::Timeout => format!("No peer sent the file list in {secs} seconds. The torrent may have no seeds right now."),
-        E::Offline => "The torrent network is offline. If torust is bound to a VPN, check that it is connected.".into(),
-        E::Cancelled => "Cancelled".into(),
+        E::Timeout => torust::i18n::trf("No peer sent the file list in {secs} seconds. The torrent may have no seeds right now.", &[&secs]),
+        E::Offline => torust::i18n::tr("The torrent network is offline. If torust is bound to a VPN, check that it is connected.").into(),
+        E::Cancelled => torust::i18n::tr("Cancelled").into(),
         E::Invalid(m) | E::Failed(m) => {
             let mut c = m.chars();
             match c.next() {
                 Some(f) => f.to_uppercase().chain(c).collect(),
-                None => "Could not read the torrent".into(),
+                None => torust::i18n::tr("Could not read the torrent").into(),
             }
         }
     }
@@ -614,7 +614,7 @@ async fn preview(q: Queue, source: PickSource) -> Result<TorrentPreview, String>
         PickSource::Result(r) if !r.magnet.is_empty() => PreviewSource::Text(r.magnet),
         PickSource::Result(r) => match r.link {
             Some(l) => PreviewSource::Link(l),
-            None => return Err("This result has no magnet or .torrent link".into()),
+            None => return Err(torust::i18n::tr("This result has no magnet or .torrent link").into()),
         },
     };
     let token = tokio_util::sync::CancellationToken::new();
@@ -636,7 +636,7 @@ async fn add_direct(q: Queue, source: PickSource, dir: PathBuf, seed_time_ms: Op
         },
         PickSource::Link(u) => match torust::sources::torrent_file::read_torrent_link(&u).await {
             Ok(info) => add_loaded(q, loaded(info), None, dir, seed_time_ms).await,
-            Err(e) => Message::Added { name: label, result: AddResult::Error(format!("Link failed: {}", torust::sources::net::error_message(&e))) },
+            Err(e) => Message::Added { name: label, result: AddResult::Error(torust::i18n::trf("Link failed: {}", &[&(torust::sources::net::error_message(&e))])) },
         },
         PickSource::Result(r) => {
             let name = r.name.clone();
@@ -871,7 +871,7 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             Message::PickerSlow(gen)
         }),
         Effect::PickDirFor { gen, start } => Task::future(async move {
-            let mut d = rfd::AsyncFileDialog::new().set_title("Save the download in");
+            let mut d = rfd::AsyncFileDialog::new().set_title(torust::i18n::tr("Save the download in"));
             if start.is_dir() {
                 d = d.set_directory(&start);
             }
@@ -928,7 +928,7 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             Message::Noop
         }),
         Effect::PickTorrent => Task::future(async move {
-            let f = rfd::AsyncFileDialog::new().add_filter("Torrent", &["torrent"]).set_title("Add a .torrent").pick_file().await;
+            let f = rfd::AsyncFileDialog::new().add_filter("Torrent", &["torrent"]).set_title(torust::i18n::tr("Add a .torrent")).pick_file().await;
             match f {
                 Some(h) => Message::FileDropped(h.path().to_path_buf()),
                 None => Message::Noop,
@@ -937,7 +937,7 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
         Effect::PickDir => {
             let start = prefs.download_dir.clone();
             Task::future(async move {
-                let mut d = rfd::AsyncFileDialog::new().set_title("Download folder");
+                let mut d = rfd::AsyncFileDialog::new().set_title(torust::i18n::tr("Download folder"));
                 if start.is_dir() {
                     d = d.set_directory(&start);
                 }
@@ -1032,7 +1032,7 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
         Effect::PrepareFinish(a) if !demo => Task::future(async move {
             match tokio::task::spawn_blocking(move || prepare_system_action(a)).await {
                 Ok(Err(e)) => Message::Toast(
-                    format!("macOS did not let torust shut down the computer ({e}). Allow it in System Settings, Privacy & Security, Automation"),
+                    torust::i18n::trf("macOS did not let torust shut down the computer ({e}). Allow it in System Settings, Privacy & Security, Automation", &[&e]),
                     true,
                 ),
                 _ => Message::Noop,
@@ -1060,7 +1060,7 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
             Some(m) => http_op(&m, op).map(Task::done).unwrap_or_else(Task::none),
             None if demo => not_ready(true, None),
             None if matches!(op, HttpOp::Add(_)) => {
-                Task::done(Message::Toast("Direct downloads are still starting, try again in a moment".into(), true))
+                Task::done(Message::Toast(torust::i18n::tr("Direct downloads are still starting, try again in a moment").into(), true))
             }
             None => Task::none(),
         },
@@ -1072,27 +1072,27 @@ pub fn run(effect: Effect, queue: Option<Queue>, http: Option<Arc<HttpManager>>,
         }),
         Effect::InstallBrowsers(list) => {
             if demo {
-                return Task::done(Message::BrowserDone(Err("Demo mode: nothing is installed".into())));
+                return Task::done(Message::BrowserDone(Err(torust::i18n::tr("Demo mode: nothing is installed").into())));
             }
             Task::future(async move {
                 let r = tokio::task::spawn_blocking(move || torust::http::browser::install(&list).map_err(|e| format!("Install failed: {e:#}")))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
-                Message::BrowserDone(r.map(|_| "Browser connection installed. Restart the browser if the extension was open".into()))
+                Message::BrowserDone(r.map(|_| torust::i18n::tr("Browser connection installed. Restart the browser if the extension was open").into()))
             })
         }
         Effect::UninstallBrowsers(list) => {
             if demo {
-                return Task::done(Message::BrowserDone(Err("Demo mode: nothing is removed".into())));
+                return Task::done(Message::BrowserDone(Err(torust::i18n::tr("Demo mode: nothing is removed").into())));
             }
             Task::future(async move {
                 let r = tokio::task::spawn_blocking(move || torust::http::browser::uninstall(&list)).await;
-                Message::BrowserDone(r.map(|_| "Browser connection removed".to_string()).map_err(|e| e.to_string()))
+                Message::BrowserDone(r.map(|_| torust::i18n::tr("Browser connection removed").to_string()).map_err(|e| e.to_string()))
             })
         }
         Effect::RegisterHandlers => {
             if demo {
-                return Task::done(Message::HandlersDone(Err("Demo mode: nothing is registered".into())));
+                return Task::done(Message::HandlersDone(Err(torust::i18n::tr("Demo mode: nothing is registered").into())));
             }
             Task::future(async move {
                 let r = tokio::task::spawn_blocking(crate::links::register_handlers).await.unwrap_or_else(|e| Err(e.to_string()));
@@ -1169,9 +1169,9 @@ fn not_ready(demo: bool, failed: Option<&str>) -> Task<Message> {
 
 pub fn not_ready_text(demo: bool, failed: Option<&str>) -> String {
     match (demo, failed) {
-        (true, _) => "Demo mode: nothing is downloaded".into(),
-        (false, Some(e)) => format!("Download engine failed to start: {e}. Restart the app to try again"),
-        (false, None) => "The download engine is still starting, try again in a moment".into(),
+        (true, _) => torust::i18n::tr("Demo mode: nothing is downloaded").into(),
+        (false, Some(e)) => torust::i18n::trf("Download engine failed to start: {e}. Restart the app to try again", &[&e]),
+        (false, None) => torust::i18n::tr("The download engine is still starting, try again in a moment").into(),
     }
 }
 

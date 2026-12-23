@@ -102,17 +102,17 @@ pub struct Tray {
 impl Tray {
     pub fn new(v: &TrayView) -> Result<Self, String> {
         install_handlers();
-        let show = MenuItem::with_id(SHOW, "Show torust", true, None);
-        let pause = MenuItem::with_id(PAUSE, "Pause all", v.can_pause, None);
-        let resume = MenuItem::with_id(RESUME, "Resume all", v.can_resume, None);
-        let alt = CheckMenuItem::with_id(ALT, "Alternative speed", true, v.alt, None);
-        let quit = MenuItem::with_id(QUIT, "Quit torust", true, None);
+        let show = MenuItem::with_id(SHOW, torust::i18n::tr("Show torust"), true, None);
+        let pause = MenuItem::with_id(PAUSE, torust::i18n::tr("Pause all"), v.can_pause, None);
+        let resume = MenuItem::with_id(RESUME, torust::i18n::tr("Resume all"), v.can_resume, None);
+        let alt = CheckMenuItem::with_id(ALT, torust::i18n::tr("Alternative speed"), true, v.alt, None);
+        let quit = MenuItem::with_id(QUIT, torust::i18n::tr("Quit torust"), true, None);
         let menu = Menu::new();
         menu.append_items(&[&show, &PredefinedMenuItem::separator(), &pause, &resume, &alt, &PredefinedMenuItem::separator(), &quit])
             .map_err(|e| e.to_string())?;
-        let cancel = MenuItem::with_id(CANCEL, "Cancel", true, None);
+        let cancel = MenuItem::with_id(CANCEL, torust::i18n::tr("Cancel"), true, None);
         let cancel_sep = PredefinedMenuItem::separator();
-        let rgba = logo_rgba(ICON_PX).ok_or("could not draw the tray icon")?;
+        let rgba = logo_rgba(ICON_PX).ok_or(torust::i18n::tr("could not draw the tray icon"))?;
         let image = Icon::from_rgba(rgba, ICON_PX, ICON_PX).map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new()
             .with_id("torust")

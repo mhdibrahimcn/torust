@@ -48,11 +48,11 @@ impl DlFilter {
     pub const ALL: [DlFilter; 5] = [Self::All, Self::Active, Self::Queued, Self::Paused, Self::Failed];
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Active => "Active",
-            Self::Queued => "Queued",
-            Self::Paused => "Paused",
-            Self::Failed => "Failed",
+            Self::All => torust::i18n::tr("All"),
+            Self::Active => torust::i18n::tr("Active"),
+            Self::Queued => torust::i18n::tr("Queued"),
+            Self::Paused => torust::i18n::tr("Paused"),
+            Self::Failed => torust::i18n::tr("Failed"),
         }
     }
     pub fn matches(self, s: DownloadStatus) -> bool {
@@ -129,7 +129,7 @@ pub enum SourceStatus {
 /// `indexers`, no `builtinIndexers`): title and body.
 pub fn no_sources_text() -> (&'static str, &'static str) {
     (
-        "No search sources set up",
+        torust::i18n::tr("No search sources set up"),
         "Search uses indexers you add yourself: \"indexers\" in config.json, see torust help config. \
          Or turn the old built-in list back on with \"builtinIndexers\": true. Magnets, .torrent files and links still work.",
     )
@@ -234,8 +234,8 @@ impl NoticeInfo {
     }
 }
 
-/// The system notification's body: the name, then "5.91 GB in 4m 12s ·
-/// 23 MB/s avg" (a failed one: its error, then "1.20 GB of 5.91 GB in …").
+/// The system notification's body: the name, then torust::i18n::tr("5.91 GB in 4m 12s ·
+/// 23 MB/s avg") (a failed one: its error, then "1.20 GB of 5.91 GB in …").
 pub fn notice_body(name: &str, error: Option<&str>, info: &NoticeInfo) -> String {
     use torust::util::format::{format_bytes, format_bytes_per_sec, format_eta_short};
     let mut out = name.to_string();
@@ -252,7 +252,7 @@ pub fn notice_body(name: &str, error: Option<&str>, info: &NoticeInfo) -> String
         line.push_str(&format!(" in {}", format_eta_short(Some(secs))));
         let rate = format_bytes_per_sec(bytes / secs);
         if !rate.is_empty() {
-            line.push_str(&format!(" · {rate} avg"));
+            line.push_str(&torust::i18n::trf(" · {rate} avg", &[&rate]));
         }
     }
     out.push('\n');
@@ -583,7 +583,7 @@ pub fn missed_notices(prev: &[QueueItem], next: &Snapshot, seen: &[String], path
         match next.items.iter().find(|i| i.id == p.id) {
             Some(n) if n.status == DownloadStatus::Failed && p.status != DownloadStatus::Failed => out.push(Notice::Failed {
                 name: n.name.clone(),
-                error: n.error.clone().unwrap_or_else(|| "Failed".into()),
+                error: n.error.clone().unwrap_or_else(|| torust::i18n::tr("Failed").into()),
                 small: false,
                 info: failed_info(n, torust::util::format::now_unix_ms()),
             }),
@@ -891,6 +891,7 @@ pub enum Message {
     FormOnFinish(FinishAction),
     /// Open at login, tray, notifications, keep awake (the whole group).
     FormDesktop(Desktop),
+    FormLanguage(Option<torust::i18n::Lang>),
     PickDir,
     DirPicked(Option<PathBuf>),
     /// The new download folder passed the write check (or why it failed).
@@ -1597,8 +1598,8 @@ impl State {
         let d = &self.prefs.desktop;
         let background = self.window_hidden || !self.window_focused;
         let (title, body, small, chime, open) = match notice {
-            Notice::Completed { name, small, info } => ("Download finished", notice_body(name, None, info), *small, Chime::Done, info.path.clone()),
-            Notice::Failed { name, error, small, info } => ("Download failed", notice_body(name, Some(error), info), *small, Chime::Problem, None),
+            Notice::Completed { name, small, info } => (torust::i18n::tr("Download finished"), notice_body(name, None, info), *small, Chime::Done, info.path.clone()),
+            Notice::Failed { name, error, small, info } => (torust::i18n::tr("Download failed"), notice_body(name, Some(error), info), *small, Chime::Problem, None),
         };
         if self.engine != EngineState::Demo && d.notify && (!small || d.notify_small) && (background || d.notify_in_front) {
             out.push(Effect::Notify { title: title.to_string(), body, sound: d.notify_sound.then_some(chime), open });
@@ -2236,6 +2237,7 @@ impl State {
         let new_dir = p.download_dir.clone();
         let dir_changed = new_dir != self.prefs.download_dir;
         p.download_dir = self.prefs.download_dir.clone();
+        torust::i18n::set(p.language.unwrap_or_else(torust::i18n::Lang::system));
         let old = std::mem::replace(&mut self.prefs, p.clone());
         self.form = Form::from_prefs(&p);
         if old != p {
@@ -3041,6 +3043,7 @@ impl State {
                 self.form.on_finish = a;
             }
             Message::FormDesktop(d) => self.form.desktop = d,
+            Message::FormLanguage(l) => self.form.language = l,
             Message::PickDir => out.push(Effect::PickDir),
             // Browse… applies the folder at once (after a write check).
             Message::DirPicked(Some(p)) => {

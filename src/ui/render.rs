@@ -211,7 +211,7 @@ fn splash(app: &App, buf: &mut Buffer, area: Rect) {
     let mut y = area.y + avail.saturating_sub(total) / 2;
     let center = |w: u16| area.x + cols.saturating_sub(w) / 2;
     if app.recovered {
-        let t = "↻ recovered from a crashed start · downloads paused";
+        let t = crate::i18n::tr("↻ recovered from a crashed start · downloads paused");
         put(buf, center(sw(t) as u16), y, cols as usize, t, dim());
         y += 1;
     }
@@ -221,7 +221,7 @@ fn splash(app: &App, buf: &mut Buffer, area: Rect) {
         put(buf, center(7), y, 7, "torust", bold(fg(ACCENT)));
     }
     y += logo_h + 2;
-    let tag = "A curated, terminal-native torrent downloader.";
+    let tag = crate::i18n::tr("A curated, terminal-native torrent downloader.");
     put(buf, center(sw(tag) as u16), y, cols as usize, tag, fg(TEXT));
     y += 1;
     let groups: Vec<String> = SourceGroup::ORDER
@@ -233,18 +233,18 @@ fn splash(app: &App, buf: &mut Buffer, area: Rect) {
     put(buf, center(sw(&cats) as u16), y, cols as usize, &cats, dim());
     y += 2;
     let bar_w = (cols as i32 - 6).min(62).max(24) as u16;
-    search_bar(buf, center(bar_w), y, bar_w, "", Some(&app.splash_field), PLACEHOLDER, square(app));
+    search_bar(buf, center(bar_w), y, bar_w, "", Some(&app.splash_field), crate::i18n::tr(PLACEHOLDER), square(app));
     y += 4;
     let sep = format!("  {}  ", icon::DOT);
     let parts: Vec<(&str, Style)> = vec![
         ("↵", fg(ALT)),
-        (" search", dim()),
+        (crate::i18n::tr(" search"), dim()),
         (&sep, dim()),
         ("⇥", fg(ALT)),
-        (" browse", dim()),
+        (crate::i18n::tr(" browse"), dim()),
         (&sep, dim()),
         ("^c", fg(ALT)),
-        (" quit", dim()),
+        (crate::i18n::tr(" quit"), dim()),
     ];
     let w: usize = parts.iter().map(|(t, _)| sw(t)).sum();
     spans(buf, center(w as u16), y, cols as usize, &parts);
@@ -297,7 +297,7 @@ fn browser(app: &App, buf: &mut Buffer, area: Rect) {
                 parts.push((gap.into(), dim()));
             }
             parts.push((h.keys.into(), fg(ALT)));
-            parts.push((format!(" {}", h.label), dim()));
+            parts.push((format!(" {}", crate::i18n::tr(h.label)), dim()));
         }
         let refs: Vec<(&str, Style)> = parts.iter().map(|(t, s)| (t.as_str(), *s)).collect();
         spans(buf, x0, fy, inner_w as usize, &refs);
@@ -346,7 +346,7 @@ fn results(app: &App, buf: &mut Buffer, x: u16, y: u16, sq: bool) {
     let w = app.content_width();
     let focused = app.results_focused();
     let editing = focused && app.mode == ResultMode::Search;
-    search_bar(buf, x, y, w, &app.query, editing.then_some(&app.search_field), PLACEHOLDER, sq);
+    search_bar(buf, x, y, w, &app.query, editing.then_some(&app.search_field), crate::i18n::tr(PLACEHOLDER), sq);
     let py = y + 4;
     let outer = app.results_panel_outer();
     let detail = focused && app.mode == ResultMode::Detail && app.detail.is_some();
@@ -361,7 +361,7 @@ fn results(app: &App, buf: &mut Buffer, x: u16, y: u16, sq: bool) {
     if app.filter_visible() {
         let fy = py + outer + 1;
         let fx = x + 1;
-        let label = format!("Filter {} ", icon::POINTER);
+        let label = crate::i18n::trf("Filter {} ", &[&(icon::POINTER)]);
         let n = put(buf, fx, fy, w as usize, &label, fg(ACCENT));
         let fw = (w as i32 - 10).max(1) as u16;
         if focused && app.mode == ResultMode::Filter {
@@ -401,7 +401,7 @@ fn draw_result_rows(app: &App, buf: &mut Buffer, inner: Rect, focused: bool) {
             if y >= inner.y + inner.height {
                 break;
             }
-            put(buf, x, y, w, line, dim());
+            put(buf, x, y, w, crate::i18n::tr(line), dim());
         }
         return;
     }
@@ -419,7 +419,7 @@ fn draw_result_rows(app: &App, buf: &mut Buffer, inner: Rect, focused: bool) {
     let hy = inner.y + 2;
     let hs = bold(dim());
     put_right(buf, x + GUTTER + MARK_W, hy, num_w as usize, "#", hs);
-    put(buf, name_x, hy, name_w, "Name", hs);
+    put(buf, name_x, hy, name_w, crate::i18n::tr("Name"), hs);
     let sort_mark = |field: SortField, label: &str| -> (String, bool) {
         match app.sort {
             Sort::By(f, asc) if f == field => (format!("{}{label}", sort_arrow(asc)), true),
@@ -436,15 +436,15 @@ fn draw_result_rows(app: &App, buf: &mut Buffer, inner: Rect, focused: bool) {
     };
     let mut cx = col_x + 1;
     if show_stats {
-        head_cell(buf, cx, 10, Some(SortField::Size), "Size");
+        head_cell(buf, cx, 10, Some(SortField::Size), crate::i18n::tr("Size"));
         cx += 11;
         head_cell(buf, cx, 9, Some(SortField::Seeders), "Seed:Lch");
         cx += 10;
     } else {
-        head_cell(buf, cx, 12, None, "Added");
+        head_cell(buf, cx, 12, None, crate::i18n::tr("Added"));
         cx += 13;
     }
-    head_cell(buf, cx, 4, Some(SortField::Source), "Src");
+    head_cell(buf, cx, 4, Some(SortField::Source), crate::i18n::tr("Src"));
 
     let (start, rows) = results_window(app);
     let clamped = app.clamped();
@@ -501,38 +501,38 @@ fn draw_detail(buf: &mut Buffer, inner: Rect, r: &TorrentResult) {
     };
     let size = format_bytes(r.size_bytes);
     if r.size_bytes > 0 {
-        row(buf, y, "Size", &[(&size, fg(TEXT))]);
+        row(buf, y, crate::i18n::tr("Size"), &[(&size, fg(TEXT))]);
     } else {
-        row(buf, y, "Size", &[("unknown", dim())]);
+        row(buf, y, crate::i18n::tr("Size"), &[("unknown", dim())]);
     }
     y += 1;
     if r.seeders > 0 || r.leechers > 0 {
         let s = r.seeders.to_string();
         let rest = format!(" seeders {} {} leechers", icon::DOT, r.leechers);
         let ss = if r.seeders > 0 { bold(fg(GOOD)) } else { Style::default() };
-        row(buf, y, "Health", &[(&s, ss), (&rest, dim())]);
+        row(buf, y, crate::i18n::tr("Health"), &[(&s, ss), (&rest, dim())]);
     } else {
-        row(buf, y, "Health", &[("unknown", dim())]);
+        row(buf, y, crate::i18n::tr("Health"), &[("unknown", dim())]);
     }
     y += 1;
     if let Some(n) = r.num_files.filter(|n| *n > 0) {
-        row(buf, y, "Files", &[(&n.to_string(), dim())]);
+        row(buf, y, crate::i18n::tr("Files"), &[(&n.to_string(), dim())]);
         y += 1;
     }
     let date = format_relative(r.added);
     if !date.is_empty() {
-        row(buf, y, "Added", &[(&date, dim())]);
+        row(buf, y, crate::i18n::tr("Added"), &[(&date, dim())]);
         y += 1;
     }
     let alt_dim = fg(ALT).add_modifier(Modifier::DIM);
     if r.info_hash.starts_with(LINK_KEY) {
-        row(buf, y, "Hash", &[("known once added", dim())]);
+        row(buf, y, "Hash", &[(crate::i18n::tr("known once added"), dim())]);
     } else {
         row(buf, y, "Hash", &[(&strip_control(&r.info_hash), alt_dim)]);
     }
     y += 1;
     if r.magnet.is_empty() {
-        row(buf, y, "Magnet", &[("none, added through its torrent file", dim())]);
+        row(buf, y, "Magnet", &[(crate::i18n::tr("none, added through its torrent file"), dim())]);
     } else {
         row(buf, y, "Magnet", &[(&strip_control(&r.magnet), alt_dim)]);
     }
@@ -546,16 +546,16 @@ fn draw_detail(buf: &mut Buffer, inner: Rect, r: &TorrentResult) {
         w,
         &[
             ("d", k),
-            (" Download", fg(TEXT)),
+            (crate::i18n::tr(" Download"), fg(TEXT)),
             (&sep, dim()),
             ("y", k),
-            (" Copy", fg(TEXT)),
+            (crate::i18n::tr(" Copy"), fg(TEXT)),
             (&sep, dim()),
             ("e", k),
-            (" Export", fg(TEXT)),
+            (crate::i18n::tr(" Export"), fg(TEXT)),
             (&sep, dim()),
             ("esc", fg(ALT)),
-            (" back", dim()),
+            (crate::i18n::tr(" back"), dim()),
         ],
     );
 }
@@ -598,8 +598,8 @@ pub fn right_stats(it: &QueueItem) -> String {
             let eta = it.eta.filter(|e| *e > 0).map(|e| format!("  {}", format_eta_short(Some(e)))).unwrap_or_default();
             format!("{p}%  {speed}  {}{}{eta}", icon::PEER, it.peers)
         }
-        DownloadStatus::Paused => format!("paused  {p}%"),
-        DownloadStatus::Queued => format!("queued  {p}%"),
+        DownloadStatus::Paused => crate::i18n::trf("paused  {p}%", &[&p]),
+        DownloadStatus::Queued => crate::i18n::trf("queued  {p}%", &[&p]),
         DownloadStatus::Completed => "done".into(),
         DownloadStatus::Failed => truncate(it.error.as_deref().unwrap_or("failed"), 28),
     }
@@ -651,7 +651,7 @@ fn downloads(app: &App, buf: &mut Buffer, x: u16, y: u16, sq: bool) {
     let total = active.len() + recent.len();
     if total == 0 {
         let inner = panel(buf, x, y, w, panel_h, "downloads", None, focused, sq);
-        put(buf, inner.x, inner.y, inner.width as usize, "No downloads yet. Find something and press d to grab it.", dim());
+        put(buf, inner.x, inner.y, inner.width as usize, crate::i18n::tr("No downloads yet. Find something and press d to grab it."), dim());
         return;
     }
     let count = (!active.is_empty()).then(|| format!("({})", active.len()));
@@ -714,7 +714,7 @@ fn downloads(app: &App, buf: &mut Buffer, x: u16, y: u16, sq: bool) {
     }
     if has_recent {
         ry += gap_rows as u16;
-        let head = if recent.len() > 1 { format!("Recently downloaded  ({})", recent.len()) } else { "Recently downloaded".into() };
+        let head = if recent.len() > 1 { crate::i18n::trf("Recently downloaded  ({})", &[&(recent.len())]) } else { crate::i18n::tr("Recently downloaded").into() };
         put(buf, inner.x, ry, iw, &head, dim());
         ry += 1;
         let right = 1 + 10 + 1 + 12 + 1 + 4;
@@ -757,7 +757,7 @@ fn seeding(app: &App, buf: &mut Buffer, x: u16, y: u16, sq: bool) {
             inner.x,
             inner.y,
             inner.width as usize,
-            "Nothing here yet. Downloads start seeding automatically when they finish, and show up here.",
+            crate::i18n::tr("Nothing here yet. Downloads start seeding automatically when they finish, and show up here."),
             dim(),
         );
         return;
@@ -778,23 +778,23 @@ fn seeding(app: &App, buf: &mut Buffer, x: u16, y: u16, sq: bool) {
         let speed = format_bytes_per_sec(up);
         let speed = if speed.is_empty() { "0 B/s".to_string() } else { speed };
         let a = format!("{} {speed}", icon::UP);
-        let b = format!("  {}  {peers} peers  {}  {} shared back", icon::DOT, icon::DOT, format_bytes(shared));
+        let b = crate::i18n::trf("  {}  {peers} peers  {}  {} shared back", &[&(icon::DOT), &peers, &(icon::DOT), &(format_bytes(shared))]);
         spans(buf, inner.x, inner.y, iw, &[(&a, fg(GOOD)), (&b, fg(GOOD).add_modifier(Modifier::DIM))]);
     } else {
-        put(buf, inner.x, inner.y, iw, "Downloads seed automatically when they finish. Press p to pause or resume any of them.", dim());
+        put(buf, inner.x, inner.y, iw, crate::i18n::tr("Downloads seed automatically when they finish. Press p to pause or resume any of them."), dim());
     }
     let (size_w, status_w, src_w) = (10usize, 14usize, 4usize);
     let name_x = inner.x + 4 + 1;
     let name_w = iw.saturating_sub(5 + 1 + size_w + 1 + status_w + 1 + src_w);
     let hy = inner.y + 2;
     let hs = bold(dim());
-    put(buf, name_x, hy, name_w, "Name", hs);
+    put(buf, name_x, hy, name_w, crate::i18n::tr("Name"), hs);
     let mut cx = name_x + name_w as u16 + 1;
-    put_right(buf, cx, hy, size_w, "Size", hs);
+    put_right(buf, cx, hy, size_w, crate::i18n::tr("Size"), hs);
     cx += size_w as u16 + 1;
     put_right(buf, cx, hy, status_w, "Status", hs);
     cx += status_w as u16 + 1;
-    put_right(buf, cx, hy, src_w, "Src", hs);
+    put_right(buf, cx, hy, src_w, crate::i18n::tr("Src"), hs);
 
     let rows = (inner.height as usize).saturating_sub(3).max(1);
     let clamped = app.seed_cursor.min(total - 1);
@@ -834,7 +834,7 @@ fn seeding(app: &App, buf: &mut Buffer, x: u16, y: u16, sq: bool) {
                 }
             }
             Some(s) if s.status == SeedStatus::Paused => ("paused".into(), None),
-            Some(_) => ("file gone".into(), Some(WARN)),
+            Some(_) => (crate::i18n::tr("file gone").into(), Some(WARN)),
         };
         put_right(buf, cx, ry, status_w, &truncate(&text, status_w), row_style(here, color));
         cx += status_w as u16 + 1;
@@ -861,7 +861,7 @@ fn help_overlay(app: &App, buf: &mut Buffer, x: u16, y: u16, area: Rect) {
     let rows = area.height as usize;
     let m = pick_layout(cols);
     let width = m.width.min(cols.saturating_sub(2));
-    let foot_full = "Your downloaded files always stay on disk.";
+    let foot_full = crate::i18n::tr("Your downloaded files always stay on disk.");
     let short = rows < m.grid_h + 12 || width.saturating_sub(FRAME) < foot_full.len();
     let pad_y = if short { 0 } else { 1 };
     let height = 2 + 2 * pad_y + 2 + m.grid_h + if short { 1 } else { 3 };
@@ -870,7 +870,7 @@ fn help_overlay(app: &App, buf: &mut Buffer, x: u16, y: u16, area: Rect) {
     let ix = x + 2;
     let iw = width.saturating_sub(FRAME);
     let mut cy = y + 1 + pad_y as u16;
-    put(buf, ix, cy, iw, "Keyboard", bold(fg(ACCENT)));
+    put(buf, ix, cy, iw, crate::i18n::tr("Keyboard"), bold(fg(ACCENT)));
     cy += 2;
     let mut col_x = ix;
     for (ci, col) in m.layout.iter().enumerate() {
@@ -881,12 +881,12 @@ fn help_overlay(app: &App, buf: &mut Buffer, x: u16, y: u16, area: Rect) {
                 gy += 1;
             }
             let g = &HELP_GROUPS[*gi];
-            put(buf, col_x, gy, cw, g.title, bold(Style::default()));
+            put(buf, col_x, gy, cw, crate::i18n::tr(g.title), bold(Style::default()));
             gy += 1;
             let kw = key_w(*gi);
             for h in g.hints {
                 put(buf, col_x, gy, kw.min(cw), h.keys, fg(ALT));
-                put(buf, col_x + kw as u16, gy, cw.saturating_sub(kw), h.label, dim());
+                put(buf, col_x + kw as u16, gy, cw.saturating_sub(kw), crate::i18n::tr(h.label), dim());
                 gy += 1;
             }
         }
@@ -894,24 +894,24 @@ fn help_overlay(app: &App, buf: &mut Buffer, x: u16, y: u16, area: Rect) {
     }
     cy += m.grid_h as u16;
     if short {
-        put(buf, ix, cy, iw, &format!("? or esc closes {} files stay on disk", icon::DOT), dim());
+        put(buf, ix, cy, iw, &crate::i18n::trf("? or esc closes {} files stay on disk", &[&(icon::DOT)]), dim());
     } else {
         put(buf, ix, cy + 1, iw, foot_full, dim());
-        put(buf, ix, cy + 2, iw, "Press ? or esc to close", dim());
+        put(buf, ix, cy + 2, iw, crate::i18n::tr("Press ? or esc to close"), dim());
     }
 }
 
 fn prompt_hints(buf: &mut Buffer, x: u16, y: u16, submit: &str) {
     let sep = format!("  {}  ", icon::DOT);
     let s = format!(" {submit}");
-    spans(buf, x, y, 80, &[("↵", bold(fg(ACCENT))), (&s, fg(TEXT)), (&sep, dim()), ("esc", fg(ALT)), (" cancel", dim())]);
+    spans(buf, x, y, 80, &[("↵", bold(fg(ACCENT))), (&s, fg(TEXT)), (&sep, dim()), ("esc", fg(ALT)), (crate::i18n::tr(" cancel"), dim())]);
 }
 
 fn prompt(app: &App, p: &Prompt, buf: &mut Buffer, x: u16, y: u16, cols: u16, sq: bool) {
     let (title, field, subject, submit, width, placeholder) = match p {
-        Prompt::Folder(f) => ("default download folder", f, None, "save", 62, "~/Downloads/torust"),
+        Prompt::Folder(f) => (crate::i18n::tr("default download folder"), f, None, "save", 62, "~/Downloads/torust"),
         Prompt::Trackers(f) => (
-            "extra trackers",
+            crate::i18n::tr("extra trackers"),
             f,
             Some(trackers_status(&app.config.trackers, &f.value())),
             "save",
@@ -919,7 +919,7 @@ fn prompt(app: &App, p: &Prompt, buf: &mut Buffer, x: u16, y: u16, cols: u16, sq
             "udp://tracker.example:1337/announce, https://...",
         ),
         Prompt::DownloadTo { inputs, field, .. } => {
-            ("download to", field, Some(download_subject(inputs)), "download", 62, "~/Downloads/torust")
+            (crate::i18n::tr("download to"), field, Some(download_subject(inputs)), "download", 62, "~/Downloads/torust")
         }
     };
     let w = (cols as i32 - 4).min(width).max(24) as u16;

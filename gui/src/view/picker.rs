@@ -33,7 +33,7 @@ fn tree_height(win_h: f32, extra: f32) -> f32 {
 pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
     let name = p.preview().map(|pv| pv.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| p.label.clone());
     let header = row![
-        dialog_head("Choose files", ell(crate::links::display_safe(&name), 13.0, TEXT3, INTER)),
+        dialog_head(torust::i18n::tr("Choose files"), ell(crate::links::display_safe(&name), 13.0, TEXT3, INTER)),
         icon_button(Icon::X, Message::PickerCancel, false),
     ]
     .spacing(16)
@@ -55,7 +55,7 @@ pub fn picker_dialog<'a>(s: &'a State, p: &'a Picker, win_h: f32) -> El<'a> {
         col = col.push(
             row![
                 icon_w(Icon::Alert, 14.0, TEXT2, 2.0),
-                ell(format!("Already in your list ({st}). Its folder and files stay as they are."), 13.0, TEXT2, INTER)
+                ell(torust::i18n::trf("Already in your list ({st}). Its folder and files stay as they are.", &[&st]), 13.0, TEXT2, INTER)
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -94,18 +94,18 @@ pub fn skeleton<'a>(phase: Option<f32>) -> El<'a> {
 
 fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
     let what = match (&p.source, p.sent) {
-        (_, false) => "Waiting for the torrent engine to start…",
-        (PickSource::File(_), _) => "Reading the .torrent file…",
-        (PickSource::Link(_), _) => "Downloading the .torrent file…",
-        (PickSource::Result(r), _) if r.magnet.is_empty() => "Downloading the .torrent file…",
-        _ => "Getting the file list from peers…",
+        (_, false) => torust::i18n::tr("Waiting for the torrent engine to start…"),
+        (PickSource::File(_), _) => torust::i18n::tr("Reading the .torrent file…"),
+        (PickSource::Link(_), _) => torust::i18n::tr("Downloading the .torrent file…"),
+        (PickSource::Result(r), _) if r.magnet.is_empty() => torust::i18n::tr("Downloading the .torrent file…"),
+        _ => torust::i18n::tr("Getting the file list from peers…"),
     };
     let hint = if p.slow {
-        "Still looking for peers. Magnets with few seeds can take a minute."
+        torust::i18n::tr("Still looking for peers. Magnets with few seeds can take a minute.")
     } else if p.source.has_magnet() {
-        "Nothing downloads until you pick the files."
+        torust::i18n::tr("Nothing downloads until you pick the files.")
     } else {
-        "Nothing downloads until you confirm."
+        torust::i18n::tr("Nothing downloads until you confirm.")
     };
     let status = row![
         spinner(p.phase, 22.0, TEXT2),
@@ -118,8 +118,8 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
         let can = p.dir_check == DirCheck::Ok && s.engine != EngineState::Demo;
         c = c.push(
             row![
-                pill_sm(Some(Icon::Down), "Add without choosing", can.then_some(Message::PickerAddAll), theme::tonal, TEXT),
-                t("Downloads every file", 13.0, TEXT3)
+                pill_sm(Some(Icon::Down), torust::i18n::tr("Add without choosing"), can.then_some(Message::PickerAddAll), theme::tonal, TEXT),
+                t(torust::i18n::tr("Downloads every file"), 13.0, TEXT3)
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -130,10 +130,10 @@ fn loading_body<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
 }
 
 fn failed_body<'a>(p: &'a Picker, e: &'a str) -> El<'a> {
-    let mut actions = row![pill_sm(Some(Icon::Refresh), "Try again", Some(Message::PickerRetry), theme::tonal, TEXT)].spacing(8).align_y(Alignment::Center);
+    let mut actions = row![pill_sm(Some(Icon::Refresh), torust::i18n::tr("Try again"), Some(Message::PickerRetry), theme::tonal, TEXT)].spacing(8).align_y(Alignment::Center);
     if p.source.has_magnet() {
         let can = p.dir_check == DirCheck::Ok;
-        actions = actions.push(pill_sm(None, "Add without choosing", can.then_some(Message::PickerAddAll), theme::ghost, TEXT2));
+        actions = actions.push(pill_sm(None, torust::i18n::tr("Add without choosing"), can.then_some(Message::PickerAddAll), theme::ghost, TEXT2));
     }
     container(
         column![
@@ -262,8 +262,8 @@ fn tree_body<'a>(p: &'a Picker, pv: &'a TorrentPreview, max_h: f32) -> El<'a> {
     let summary = format!("{n} of {m} file{} · {}", if m == 1 { "" } else { "s" }, size(p.selected_bytes()));
     let link = |label: &'static str, msg: Message| button(one_line(label, 13.0, TEXT2, INTER_MEDIUM)).padding([4, 6]).style(theme::link_btn).on_press(msg);
     let toolbar = row![
-        link("Select all", Message::PickerAll(true)),
-        link("Select none", Message::PickerAll(false)),
+        link(torust::i18n::tr("Select all"), Message::PickerAll(true)),
+        link(torust::i18n::tr("Select none"), Message::PickerAll(false)),
         hfill(),
         one_line(summary, 13.0, TEXT2, INTER_MEDIUM),
     ]
@@ -284,7 +284,7 @@ fn tree_body<'a>(p: &'a Picker, pv: &'a TorrentPreview, max_h: f32) -> El<'a> {
     let mut c = column![toolbar, list].spacing(8);
     if p.only_files().is_some() {
         // torrents cut data into pieces that can span two files
-        c = c.push(t("Unticked files are skipped (one sharing a piece with a ticked file may be partly saved).", 12.5, TEXT3));
+        c = c.push(t(torust::i18n::tr("Unticked files are skipped (one sharing a piece with a ticked file may be partly saved)."), 12.5, TEXT3));
     }
     c.into()
 }
@@ -293,19 +293,19 @@ fn folder_card<'a>(s: &'a State, p: &'a Picker, offers_default: bool) -> El<'a> 
     let free = p.disk.map(|(f, _)| f);
     let status: El<'a> = match &p.dir_check {
         DirCheck::Err(e) => t(e.clone(), 12.5, RED_TEXT).into(),
-        DirCheck::Checking => ell("Checking the folder…".into(), 12.5, TEXT3, INTER),
+        DirCheck::Checking => ell(torust::i18n::tr("Checking the folder…").into(), 12.5, TEXT3, INTER),
         DirCheck::Ok if p.short_of_space() => ell(
-            format!("Not enough space: {} selected, {} free", size(p.selected_bytes()), size(free.unwrap_or(0))),
+            torust::i18n::trf("Not enough space: {} selected, {} free", &[&(size(p.selected_bytes())), &(size(free.unwrap_or(0)))]),
             12.0,
             RED_TEXT,
             INTER_MEDIUM,
         ),
-        DirCheck::Ok => ell(free.map(|f| format!("{} free", size(f))).unwrap_or_else(|| "Free space unknown".into()), 12.5, TEXT3, INTER),
+        DirCheck::Ok => ell(free.map(|f| format!("{} free", size(f))).unwrap_or_else(|| torust::i18n::tr("Free space unknown").into()), 12.5, TEXT3, INTER),
     };
     let mut c = column![row![
         icon_w(Icon::Folder, 18.0, TEXT3, 1.9),
         column![ell(short_dir(&p.dir.to_string_lossy()), 14.0, TEXT, INTER), status].spacing(3).width(FILL),
-        pill_sm(None, "Change…", Some(Message::PickerChangeDir), theme::tonal, TEXT),
+        pill_sm(None, torust::i18n::tr("Change…"), Some(Message::PickerChangeDir), theme::tonal, TEXT),
     ]
     .spacing(12)
     .align_y(Alignment::Center)]
@@ -313,7 +313,7 @@ fn folder_card<'a>(s: &'a State, p: &'a Picker, offers_default: bool) -> El<'a> 
     if offers_default {
         c = c.push(
             button(
-                row![check_box(p.make_default), t(format!("Use this folder from now on (instead of {})", short_dir(&s.prefs.download_dir.to_string_lossy())), 12.5, TEXT2)]
+                row![check_box(p.make_default), t(torust::i18n::trf("Use this folder from now on (instead of {})", &[&(short_dir(&s.prefs.download_dir.to_string_lossy()))]), 12.5, TEXT2)]
                     .spacing(10)
                     .align_y(Alignment::Center),
             )
@@ -333,20 +333,20 @@ fn footer<'a>(s: &'a State, p: &'a Picker) -> El<'a> {
         r = r.push(t(format!("{more} more waiting"), 13.0, TEXT3));
     }
     let label = match p.only_files() {
-        Some(_) => "Download selected",
-        None => "Download",
+        Some(_) => torust::i18n::tr("Download selected"),
+        None => torust::i18n::tr("Download"),
     };
     let go: El<'a> = if p.dir_check == DirCheck::Checking && p.preview().is_some() {
         // the folder is still being checked: wait for it, show that
         // (no on_press: drawn with the neutral Disabled style, so grey ink like pill())
-        button(row![spinner(p.phase, 15.0, TEXT3), one_line("Checking folder…", 14.0, TEXT3, INTER_SEMIBOLD)].spacing(8).align_y(Alignment::Center))
+        button(row![spinner(p.phase, 15.0, TEXT3), one_line(torust::i18n::tr("Checking folder…"), 14.0, TEXT3, INTER_SEMIBOLD)].spacing(8).align_y(Alignment::Center))
             .padding([11, 16])
             .style(theme::primary)
             .into()
     } else {
         pill(Some(Icon::Down), label, p.can_download().then_some(Message::PickerConfirm), theme::primary, ON_ACCENT).into()
     };
-    r.push(hfill()).push(pill(None, "Cancel", Some(Message::PickerCancel), theme::ghost, TEXT2)).push(go).into()
+    r.push(hfill()).push(pill(None, torust::i18n::tr("Cancel"), Some(Message::PickerCancel), theme::ghost, TEXT2)).push(go).into()
 }
 
 #[cfg(test)]

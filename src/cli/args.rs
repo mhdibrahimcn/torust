@@ -446,7 +446,7 @@ fn parse_command(argv: &[String]) -> CliCommand {
             None => CliCommand::Help(None),
             Some(t) => match is_help_topic(t) {
                 Some(t) => CliCommand::Help(Some(t)),
-                None => invalid(format!("help (no topic '{t}')")),
+                None => invalid(crate::i18n::trf("help (no topic '{t}')", &[&t])),
             },
         };
     }
@@ -465,7 +465,7 @@ fn parse_command(argv: &[String]) -> CliCommand {
         "watch" => {
             let (bools, r0) = split_booleans(tail);
             let f = read_flags(&r0);
-            let Some(dir) = f.rest.first().cloned() else { return invalid("watch (missing directory)") };
+            let Some(dir) = f.rest.first().cloned() else { return invalid(crate::i18n::tr("watch (missing directory)")) };
             return CliCommand::Watch(WatchCmd {
                 dir,
                 download_dir: f.owned("to").or_else(|| f.owned("dir")),
@@ -492,7 +492,7 @@ fn parse_command(argv: &[String]) -> CliCommand {
         "seed" => {
             let (bools, r0) = split_booleans(tail);
             let f = read_flags(&r0);
-            let Some(path) = f.rest.first().cloned() else { return invalid("seed (missing path)") };
+            let Some(path) = f.rest.first().cloned() else { return invalid(crate::i18n::tr("seed (missing path)")) };
             return CliCommand::Seed(SeedCmd {
                 path,
                 seed_time_ms: seed_time_from(f.get("seed-time")),
@@ -529,34 +529,34 @@ fn parse_command(argv: &[String]) -> CliCommand {
 fn parse_get(tail: &[String]) -> CliCommand {
     let f = read_flags(tail);
     if let Some((k, _)) = f.pairs.iter().find(|(k, _)| !matches!(k.as_str(), "dir" | "to" | "connections" | "out" | "sha256" | "limit" | "bond")) {
-        return invalid(format!("get (unknown --{k})"));
+        return invalid(crate::i18n::trf("get (unknown --{k})", &[&k]));
     }
     if let Some(d) = f.rest.iter().find(|a| a.starts_with("--")) {
-        return invalid(format!("get (invalid {d})"));
+        return invalid(crate::i18n::trf("get (invalid {d})", &[&d]));
     }
     let url = match f.rest.as_slice() {
         [u] => u.trim().to_string(),
-        [] => return invalid("get (missing url)"),
-        _ => return invalid("get (one url at a time)"),
+        [] => return invalid(crate::i18n::tr("get (missing url)")),
+        _ => return invalid(crate::i18n::tr("get (one url at a time)")),
     };
     let connections = match f.get("connections") {
         None => None,
         Some(raw) => match raw.trim().parse::<usize>() {
             Ok(n) if (1..=32).contains(&n) => Some(n),
-            _ => return invalid(format!("get (invalid connections '{raw}', 1-32)")),
+            _ => return invalid(crate::i18n::trf("get (invalid connections '{raw}', 1-32)", &[&raw])),
         },
     };
     let limit = match f.get("limit") {
         None => None,
         Some(raw) => match crate::http::limiter::parse_rate(raw) {
             Some(n) => Some(n),
-            None => return invalid(format!("get (invalid limit '{raw}')")),
+            None => return invalid(crate::i18n::trf("get (invalid limit '{raw}')", &[&raw])),
         },
     };
     let sha256 = match f.get("sha256") {
         None => None,
         Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(h.to_ascii_lowercase()),
-        Some(h) => return invalid(format!("get (invalid sha256 '{h}')")),
+        Some(h) => return invalid(crate::i18n::trf("get (invalid sha256 '{h}')", &[&h])),
     };
     CliCommand::Get(GetCmd {
         url,
@@ -575,13 +575,13 @@ fn parse_browser(tail: &[String]) -> CliCommand {
         Some("install") => BrowserAction::Install,
         Some("uninstall") => BrowserAction::Uninstall,
         Some("status") | None => BrowserAction::Status,
-        Some(o) => return invalid(format!("browser (unknown action '{o}')")),
+        Some(o) => return invalid(crate::i18n::trf("browser (unknown action '{o}')", &[&o])),
     };
     let mut browsers = vec![];
     for a in tail.iter().skip(1) {
         match a.strip_prefix("--").filter(|b| crate::http::browser::Browser::from_flag(b).is_some()) {
             Some(b) if action != BrowserAction::Status => browsers.push(b.to_string()),
-            _ => return invalid(format!("browser (invalid {a})")),
+            _ => return invalid(crate::i18n::trf("browser (invalid {a})", &[&a])),
         }
     }
     CliCommand::Browser(BrowserCmd { action, browsers })
@@ -590,27 +590,27 @@ fn parse_browser(tail: &[String]) -> CliCommand {
 fn parse_search(tail: &[String]) -> CliCommand {
     let f = read_flags(tail);
     if let Some((k, _)) = f.pairs.iter().find(|(k, _)| k != "category" && k != "timeout") {
-        return invalid(format!("search (unknown --{k})"));
+        return invalid(crate::i18n::trf("search (unknown --{k})", &[&k]));
     }
     if let Some(d) = f.rest.iter().find(|a| a.starts_with("--")) {
-        return invalid(format!("search (invalid {d})"));
+        return invalid(crate::i18n::trf("search (invalid {d})", &[&d]));
     }
     let query = f.rest.join(" ").trim().to_string();
     if query.is_empty() {
-        return invalid("search (missing query)");
+        return invalid(crate::i18n::tr("search (missing query)"));
     }
     // 0 is refused rather than read as "no limit".
     let timeout_ms = match f.get("timeout") {
         None => None,
         Some(raw) => match parse_duration(raw) {
             Some(n) if n > 0 => Some(n),
-            _ => return invalid(format!("search (invalid timeout '{raw}')")),
+            _ => return invalid(crate::i18n::trf("search (invalid timeout '{raw}')", &[&raw])),
         },
     };
     let category = match f.get("category") {
         None => None,
         Some(c @ ("games" | "movies" | "tv" | "anime")) => SourceGroup::from_category(c),
-        Some(c) => return invalid(format!("search (invalid category '{c}')")),
+        Some(c) => return invalid(crate::i18n::trf("search (invalid category '{c}')", &[&c])),
     };
     CliCommand::Search(SearchCmd { query, category, timeout_ms, network: None })
 }

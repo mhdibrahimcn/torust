@@ -89,7 +89,7 @@ pub async fn run_get(c: GetCmd) -> anyhow::Result<()> {
     tokio::pin!(task);
     let result = loop {
         tokio::select! {
-            r = &mut task => break r.map_err(|e| anyhow::anyhow!("download task failed: {e}"))?,
+            r = &mut task => break r.map_err(|e| anyhow::anyhow!("{}", crate::i18n::trf("download task failed: {e}", &[&e])))?,
             _ = tokio::signal::ctrl_c(), if !interrupted => {
                 interrupted = true;
                 cancel.cancel();
@@ -143,7 +143,7 @@ pub fn run_browser(c: BrowserCmd) -> anyhow::Result<()> {
                 eprintln!("warning: TORUST_EXTENSION_ID is set: the browser manifests allow extension {id}, not the published torust extension ({})", browser::EXTENSION_ID);
             }
             let mut l = browser::install(&list)?;
-            l.push(format!("extension id {}", browser::chrome_extension_id()));
+            l.push(crate::i18n::trf("extension id {}", &[&(browser::chrome_extension_id())]));
             l
         }
         BrowserAction::Uninstall => browser::uninstall(&list),

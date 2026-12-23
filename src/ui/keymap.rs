@@ -77,32 +77,32 @@ pub fn footer_hints(
     detail: bool,
 ) -> Vec<Hint> {
     if region == Region::Sidebar {
-        return vec![NAVIGATE, h("↵", "Open"), SWITCH, ALWAYS, h("q", "Quit")];
+        return vec![NAVIGATE, h("↵", crate::i18n::tr("Open")), SWITCH, ALWAYS, h("q", crate::i18n::tr("Quit"))];
     }
     match section {
         Section::Seeding => {
             let label = match seed_focus {
-                Some(SeedFocus::Seeding) => "Pause",
-                Some(SeedFocus::Missing) => "Retry",
-                _ => "Resume",
+                Some(SeedFocus::Seeding) => crate::i18n::tr("Pause"),
+                Some(SeedFocus::Missing) => crate::i18n::tr("Retry"),
+                _ => crate::i18n::tr("Resume"),
             };
-            vec![h("p", label), h("c", "Remove from list"), FOLDER, SWITCH, ALWAYS]
+            vec![h("p", label), h("c", crate::i18n::tr("Remove from list")), FOLDER, SWITCH, ALWAYS]
         }
         Section::Downloads => match download_focus {
-            Some(DownloadFocus::Paused) => vec![h("p", "Resume"), h("c", "Cancel"), FOLDER, TORRENT, SWITCH, ALWAYS],
-            Some(DownloadFocus::Failed) => vec![h("f", "Retry"), h("c", "Remove"), FOLDER, TORRENT, SWITCH, ALWAYS],
+            Some(DownloadFocus::Paused) => vec![h("p", crate::i18n::tr("Resume")), h("c", crate::i18n::tr("Cancel")), FOLDER, TORRENT, SWITCH, ALWAYS],
+            Some(DownloadFocus::Failed) => vec![h("f", crate::i18n::tr("Retry")), h("c", crate::i18n::tr("Remove")), FOLDER, TORRENT, SWITCH, ALWAYS],
             Some(DownloadFocus::Recent) => {
-                vec![h("d", "Redownload"), h("c", "Remove from list"), FOLDER, TORRENT, SWITCH, ALWAYS]
+                vec![h("d", crate::i18n::tr("Redownload")), h("c", crate::i18n::tr("Remove from list")), FOLDER, TORRENT, SWITCH, ALWAYS]
             }
-            _ => vec![h("p", "Pause"), h("c", "Cancel"), FOLDER, TORRENT, SWITCH, ALWAYS],
+            _ => vec![h("p", crate::i18n::tr("Pause")), h("c", crate::i18n::tr("Cancel")), FOLDER, TORRENT, SWITCH, ALWAYS],
         },
         _ => vec![
             NAVIGATE,
-            h("d", "Download"),
-            h("y", "Copy"),
-            if detail { EXPORT } else { h("s", "Sort") },
-            h("/", "Search"),
-            h("f", "Filter"),
+            h("d", crate::i18n::tr("Download")),
+            h("y", crate::i18n::tr("Copy")),
+            if detail { EXPORT } else { h("s", crate::i18n::tr("Sort")) },
+            h("/", crate::i18n::tr("Search")),
+            h("f", crate::i18n::tr("Filter")),
             SWITCH,
             ALWAYS,
         ],

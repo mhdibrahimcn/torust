@@ -29,7 +29,7 @@ fn show(title: &str, body: &str, sound: Option<Chime>, open: Option<PathBuf>) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // The freedesktop "default" action is a click on the notification.
-        n.icon("torust").action("default", "Open torust");
+        n.icon("torust").action("default", torust::i18n::tr("Open torust"));
         // freedesktop sound theme names; servers that play a sound of their
         // own are asked not to when sounds are off
         match sound {
@@ -45,15 +45,15 @@ fn show(title: &str, body: &str, sound: Option<Chime>, open: Option<PathBuf>) {
     }
     #[cfg(windows)]
     if sound.is_some() {
-        n.sound_name("Default");
+        n.sound_name(torust::i18n::tr("Default"));
     }
     if open.is_some() {
-        n.action(OPEN, "Open").action(REVEAL, "Show in folder");
+        n.action(OPEN, torust::i18n::tr("Open")).action(REVEAL, torust::i18n::tr("Show in folder"));
         // two actions are one button with a menu: it reads "Open"
         #[cfg(target_os = "macos")]
         {
             use notify_rust::NsNotificationExt;
-            n.actions_label("Open");
+            n.actions_label(torust::i18n::tr("Open"));
         }
     }
     #[cfg(windows)]

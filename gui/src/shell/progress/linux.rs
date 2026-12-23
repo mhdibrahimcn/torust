@@ -37,7 +37,7 @@ fn spawn() -> Sender<IconProgress> {
             while let Ok(n) = rx.try_recv() {
                 v = n;
             }
-            let _ = conn.emit_signal(None::<&str>, PATH, IFACE, "Update", &(APP_URI, props(v)));
+            let _ = conn.emit_signal(None::<&str>, PATH, IFACE, torust::i18n::tr("Update"), &(APP_URI, props(v)));
         }
     });
     tx

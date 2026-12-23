@@ -27,7 +27,7 @@ fn done_text(it: &HttpItem) -> String {
     match it.total {
         Some(t) if t > 0 => of_size(it.downloaded, t),
         _ if it.downloaded > 0 => format!("{} so far", size(it.downloaded)),
-        _ => "Connecting…".into(),
+        _ => torust::i18n::tr("Connecting…").into(),
     }
 }
 
@@ -48,29 +48,29 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
     let meta = match it.status {
         HttpStatus::Failed => {
             let msg = match it.error.as_deref() {
-                Some("cancelled") => "Cancelled".to_string(),
+                Some("cancelled") => torust::i18n::tr("Cancelled").to_string(),
                 Some(e) if it.link_expired() => {
                     let code = e.find("HTTP ").map(|i| e[i..].chars().take(8).collect::<String>()).unwrap_or_default();
                     format!("{code}: paste a new link")
                 }
                 Some(e) => clip(e, 40),
-                None => "Failed".into(),
+                None => torust::i18n::tr("Failed").into(),
             };
             meta_line(Some((msg, RED_TEXT)), vec![done_text(it), src], TEXT3)
         }
         HttpStatus::Queued => {
-            meta_line(None, vec![it.total.map(size).unwrap_or_else(|| "Size unknown".into()), "starts when a slot frees up".into(), src], TEXT3)
+            meta_line(None, vec![it.total.map(size).unwrap_or_else(|| torust::i18n::tr("Size unknown").into()), torust::i18n::tr("starts when a slot frees up").into(), src], TEXT3)
         }
         HttpStatus::Paused => {
             let mut segs = vec![done_text(it)];
             if !(it.resumable || it.downloaded == 0) {
-                segs.push("starts over (no resume)".into());
+                segs.push(torust::i18n::tr("starts over (no resume)").into());
             }
             segs.push(src);
             meta_line(pct.clone().map(|p| (p, TEXT2)), segs, TEXT3)
         }
         HttpStatus::Completed => meta_line(None, vec![size(it.total.unwrap_or(it.downloaded)), src], TEXT3),
-        HttpStatus::Running if lv.connecting => meta_line(Some(("Connecting".into(), TEXT2)), vec![connections(it.connections), src], TEXT3),
+        HttpStatus::Running if lv.connecting => meta_line(Some((torust::i18n::tr("Connecting").into(), TEXT2)), vec![connections(it.connections), src], TEXT3),
         HttpStatus::Running => meta_line(pct.clone().map(|p| (p, TEXT2)), vec![done_text(it), connections(it.connections), src], TEXT3),
     };
 
@@ -81,22 +81,22 @@ pub fn http_card<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
             .width(110)
             .align_x(Horizontal::Right)
             .into(),
-        HttpStatus::Queued => state_word("Queued", TEXT2, Mark::Ring),
-        HttpStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
-        HttpStatus::Completed => state_word("Done", GREEN, Mark::Dot),
+        HttpStatus::Queued => state_word(torust::i18n::tr("Queued"), TEXT2, Mark::Ring),
+        HttpStatus::Paused => state_word(torust::i18n::tr("Paused"), TEXT2, Mark::Icon(Icon::Pause)),
+        HttpStatus::Completed => state_word(torust::i18n::tr("Done"), GREEN, Mark::Dot),
         // a failed row keeps its fixes in view, hovered or not
         // an expired link needs a new one, not a retry
         HttpStatus::Failed if it.link_expired() => row![
-            state_word("Link expired", RED_TEXT, Mark::Dot),
-            pill_sm(Some(Icon::Link), "Refresh link", Some(Message::AskRefreshLink(it.id.clone())), theme::tonal, TEXT),
+            state_word(torust::i18n::tr("Link expired"), RED_TEXT, Mark::Dot),
+            pill_sm(Some(Icon::Link), torust::i18n::tr("Refresh link"), Some(Message::AskRefreshLink(it.id.clone())), theme::tonal, TEXT),
             icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
         .into(),
         HttpStatus::Failed => row![
-            state_word("Failed", RED_TEXT, Mark::Dot),
-            pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT),
+            state_word(torust::i18n::tr("Failed"), RED_TEXT, Mark::Dot),
+            pill_sm(Some(Icon::Refresh), torust::i18n::tr("Retry"), Some(Message::Retry(it.id.clone())), theme::tonal, TEXT),
             icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false),
         ]
         .spacing(10)
@@ -144,23 +144,23 @@ pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
     let mut buttons = Row::new().spacing(6);
     match it.status {
         HttpStatus::Running | HttpStatus::Queued => {
-            buttons = buttons.push(pill_sm(Some(Icon::Pause), "Pause", Some(Message::Pause(it.id.clone())), theme::tonal, TEXT));
+            buttons = buttons.push(pill_sm(Some(Icon::Pause), torust::i18n::tr("Pause"), Some(Message::Pause(it.id.clone())), theme::tonal, TEXT));
         }
         HttpStatus::Paused => {
-            buttons = buttons.push(pill_sm(Some(Icon::Play), "Resume", Some(Message::Resume(it.id.clone())), theme::tonal, TEXT));
+            buttons = buttons.push(pill_sm(Some(Icon::Play), torust::i18n::tr("Resume"), Some(Message::Resume(it.id.clone())), theme::tonal, TEXT));
         }
-        HttpStatus::Failed => buttons = buttons.push(pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)),
+        HttpStatus::Failed => buttons = buttons.push(pill_sm(Some(Icon::Refresh), torust::i18n::tr("Retry"), Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)),
         HttpStatus::Completed => {}
     }
     if matches!(it.status, HttpStatus::Failed | HttpStatus::Paused) {
-        buttons = buttons.push(pill_sm(Some(Icon::Link), "Refresh link", Some(Message::AskRefreshLink(it.id.clone())), theme::tonal, TEXT));
+        buttons = buttons.push(pill_sm(Some(Icon::Link), torust::i18n::tr("Refresh link"), Some(Message::AskRefreshLink(it.id.clone())), theme::tonal, TEXT));
     }
     buttons = buttons
-        .push(pill_sm(Some(Icon::Folder), "Open folder", Some(Message::OpenFolder(dir.clone())), theme::tonal, TEXT))
+        .push(pill_sm(Some(Icon::Folder), torust::i18n::tr("Open folder"), Some(Message::OpenFolder(dir.clone())), theme::tonal, TEXT))
         .push(icon_button_sized(Icon::Copy, Message::CopyLink(it.url().to_string()), false, 30.0));
     // Cancel is an icon like Copy (one row of actions, as in the torrent inspector)
     if matches!(it.status, HttpStatus::Running | HttpStatus::Queued | HttpStatus::Paused) {
-        let tip = container(t("Cancel download", 12.5, TEXT)).padding([6, 10]).style(theme::raised_box(R_SM));
+        let tip = container(t(torust::i18n::tr("Cancel download"), 12.5, TEXT)).padding([6, 10]).style(theme::raised_box(R_SM));
         buttons = buttons.push(iced::widget::tooltip(icon_button_sized(Icon::X, Message::Cancel(it.id.clone()), false, 30.0), tip, iced::widget::tooltip::Position::Bottom));
     }
 
@@ -176,13 +176,13 @@ pub fn http_inspector<'a>(s: &'a State, it: &'a HttpItem) -> El<'a> {
         buttons.align_y(Alignment::Center).wrap().vertical_spacing(8.0),
         speed_chart(s, &it.id, s.shown_speed(&it.id, it.speed)),
         kv_list(vec![
-            kv("Download", kv_text(rate(s.shown_speed(&it.id, it.speed)))),
-            kv("Connections", kv_text(it.connections.to_string())),
-            kv("Size", kv_text(it.total.map(size).unwrap_or_else(|| "—".into()))),
-            kv("From", kv_text(source_tag(it))),
+            kv(torust::i18n::tr("Download"), kv_text(rate(s.shown_speed(&it.id, it.speed)))),
+            kv(torust::i18n::tr("Connections"), kv_text(it.connections.to_string())),
+            kv(torust::i18n::tr("Size"), kv_text(it.total.map(size).unwrap_or_else(|| "—".into()))),
+            kv(torust::i18n::tr("From"), kv_text(source_tag(it))),
             kv("Host", kv_text(clip(&crate::links::url_host(it.url()), 26))),
-            kv("Resumable", kv_text(if it.resumable { "Yes" } else { "No" })),
-            kv("Saved to", kv_text(clip(&short_dir(&dir), 26))),
+            kv(torust::i18n::tr("Resumable"), kv_text(if it.resumable { torust::i18n::tr("Yes") } else { "No" })),
+            kv(torust::i18n::tr("Saved to"), kv_text(clip(&short_dir(&dir), 26))),
         ]),
         container(one_line(clip(&url, 44), 11.5, TEXT2, MONO)).padding([10, 12]).width(FILL).style(theme::well(R_SM)),
     ]
@@ -196,8 +196,8 @@ pub fn incoming_sheet<'a>(s: &'a State, i: &'a crate::state::Incoming) -> El<'a>
     let link = &i.link;
     let origin_label = match link {
         Link::Magnet(_) => "Info hash",
-        Link::TorrentFile(_) => "Folder",
-        Link::TorrentUrl(_) | Link::Http(_) => "From",
+        Link::TorrentFile(_) => torust::i18n::tr("Folder"),
+        Link::TorrentUrl(_) | Link::Http(_) => torust::i18n::tr("From"),
     };
     let origin = link.origin();
     let origin_el: El<'a> = match link {
@@ -213,22 +213,22 @@ pub fn incoming_sheet<'a>(s: &'a State, i: &'a crate::state::Incoming) -> El<'a>
     if more > 0 {
         actions = actions.push(t(format!("{more} more waiting"), 13.0, TEXT3));
     }
-    actions = actions.push(hfill()).push(pill(None, "Skip", Some(Message::IncomingSkip), theme::ghost, TEXT2));
+    actions = actions.push(hfill()).push(pill(None, torust::i18n::tr("Skip"), Some(Message::IncomingSkip), theme::ghost, TEXT2));
     if more > 0 {
-        actions = actions.push(pill(None, "Add all", Some(Message::IncomingAddAll), theme::tonal, TEXT));
+        actions = actions.push(pill(None, torust::i18n::tr("Add all"), Some(Message::IncomingAddAll), theme::tonal, TEXT));
     }
-    actions = actions.push(pill(Some(Icon::Down), "Add", Some(Message::IncomingAdd), theme::primary, ON_ACCENT));
+    actions = actions.push(pill(Some(Icon::Down), torust::i18n::tr("Add"), Some(Message::IncomingAdd), theme::primary, ON_ACCENT));
     container(
         column![
-            dialog_head("Add download?", t("A link asked torust to download this. Check it before it starts.", 13.0, TEXT3).into()),
+            dialog_head(torust::i18n::tr("Add download?"), t(torust::i18n::tr("A link asked torust to download this. Check it before it starts."), 13.0, TEXT3).into()),
             container(
                 column![
                     container(ell(link.title(), 15.0, TEXT, INTER_SEMIBOLD)).padding(Padding { bottom: 6.0, ..Padding::ZERO }),
                     kv_list(vec![
-                        kv("Kind", kv_text(link.kind())),
+                        kv(torust::i18n::tr("Kind"), kv_text(link.kind())),
                         kv(origin_label, origin_el),
-                        kv("Engine", kv_text(engine)),
-                        kv("Saves to", kv_text(clip(&short_dir(&s.prefs.download_dir.to_string_lossy()), 36))),
+                        kv(torust::i18n::tr("Engine"), kv_text(engine)),
+                        kv(torust::i18n::tr("Saves to"), kv_text(clip(&short_dir(&s.prefs.download_dir.to_string_lossy()), 36))),
                     ]),
                 ]
             )
