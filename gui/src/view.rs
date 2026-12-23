@@ -154,15 +154,15 @@ pub fn age(added: Option<i64>) -> String {
     if r.is_empty() {
         return "—".into();
     }
-    r.trim_end_matches(" ago").split(' ').next().unwrap_or("").replace("hr", "h")
+    r.trim_end_matches(torust::i18n::tr(" ago")).split(' ').next().unwrap_or("").replace("hr", "h")
 }
 
 fn ago_ms(ms: i64) -> String {
     let r = format_relative(Some(ms / 1000));
     if r == "now" {
-        "just now".into()
+        torust::i18n::tr("just now").into()
     } else {
-        r.replace("hr", " hr").replace("m ago", " min ago").replace("  ", " ")
+        r.replace("hr", " hr").replace(torust::i18n::tr("m ago"), torust::i18n::tr(" min ago")).replace("  ", " ")
     }
 }
 
@@ -314,7 +314,7 @@ fn header<'a>(title: &'a str, sub: El<'a>, action: Option<El<'a>>) -> El<'a> {
 }
 
 fn fab<'a>() -> El<'a> {
-    pill(Some(Icon::Plus), "Add download", Some(Message::OpenAdd), theme::fab, ON_ACCENT).into()
+    pill(Some(Icon::Plus), torust::i18n::tr("Add download"), Some(Message::OpenAdd), theme::fab, ON_ACCENT).into()
 }
 
 fn segmented_sized<'a, T: Copy + 'a>(items: Vec<(T, String, Option<usize>, bool)>, msg: impl Fn(T) -> Message + 'a, compact: bool) -> El<'a> {
@@ -437,26 +437,26 @@ fn row_menu<'a>(s: &'a State, m: &'a RowMenu, size: iced::Size) -> Option<El<'a>
     let mut items: Vec<(Icon, &'static str, Message, bool)> = Vec::new();
     if let Some(it) = s.items.iter().find(|i| i.id == m.id) {
         match it.status {
-            DownloadStatus::Downloading | DownloadStatus::Queued => items.push((Icon::Pause, "Pause", Message::Pause(it.id.clone()), false)),
-            DownloadStatus::Paused => items.push((Icon::Play, "Resume", Message::Resume(it.id.clone()), false)),
-            DownloadStatus::Failed => items.push((Icon::Refresh, "Retry", Message::Retry(it.id.clone()), false)),
+            DownloadStatus::Downloading | DownloadStatus::Queued => items.push((Icon::Pause, torust::i18n::tr("Pause"), Message::Pause(it.id.clone()), false)),
+            DownloadStatus::Paused => items.push((Icon::Play, torust::i18n::tr("Resume"), Message::Resume(it.id.clone()), false)),
+            DownloadStatus::Failed => items.push((Icon::Refresh, torust::i18n::tr("Retry"), Message::Retry(it.id.clone()), false)),
             DownloadStatus::Completed => {}
         }
-        items.push((Icon::Bolt, "Speed limit…", Message::AskTorrentLimits(it.id.clone()), false));
-        items.push((Icon::Folder, "Open folder", Message::OpenFolder(it.dir.clone()), false));
-        items.push((Icon::Copy, "Copy magnet link", Message::CopyMagnet(it.magnet.clone()), false));
-        items.push((Icon::Trash, "Remove…", Message::AskRemove(it.id.clone()), true));
+        items.push((Icon::Bolt, torust::i18n::tr("Speed limit…"), Message::AskTorrentLimits(it.id.clone()), false));
+        items.push((Icon::Folder, torust::i18n::tr("Open folder"), Message::OpenFolder(it.dir.clone()), false));
+        items.push((Icon::Copy, torust::i18n::tr("Copy magnet link"), Message::CopyMagnet(it.magnet.clone()), false));
+        items.push((Icon::Trash, torust::i18n::tr("Remove…"), Message::AskRemove(it.id.clone()), true));
     } else if let Some(h) = s.http.iter().find(|h| h.id == m.id) {
         use torust::http::HttpStatus;
         match h.status {
-            HttpStatus::Running | HttpStatus::Queued => items.push((Icon::Pause, "Pause", Message::Pause(h.id.clone()), false)),
-            HttpStatus::Paused => items.push((Icon::Play, "Resume", Message::Resume(h.id.clone()), false)),
-            HttpStatus::Failed => items.push((Icon::Refresh, "Retry", Message::Retry(h.id.clone()), false)),
+            HttpStatus::Running | HttpStatus::Queued => items.push((Icon::Pause, torust::i18n::tr("Pause"), Message::Pause(h.id.clone()), false)),
+            HttpStatus::Paused => items.push((Icon::Play, torust::i18n::tr("Resume"), Message::Resume(h.id.clone()), false)),
+            HttpStatus::Failed => items.push((Icon::Refresh, torust::i18n::tr("Retry"), Message::Retry(h.id.clone()), false)),
             HttpStatus::Completed => {}
         }
-        items.push((Icon::Folder, "Open folder", Message::OpenFolder(h.dir.to_string_lossy().into_owned()), false));
-        items.push((Icon::Copy, "Copy link", Message::CopyLink(h.url().to_string()), false));
-        items.push((Icon::Trash, "Remove…", Message::AskRemove(h.id.clone()), true));
+        items.push((Icon::Folder, torust::i18n::tr("Open folder"), Message::OpenFolder(h.dir.to_string_lossy().into_owned()), false));
+        items.push((Icon::Copy, torust::i18n::tr("Copy link"), Message::CopyLink(h.url().to_string()), false));
+        items.push((Icon::Trash, torust::i18n::tr("Remove…"), Message::AskRemove(h.id.clone()), true));
     } else {
         return None;
     }
@@ -501,7 +501,7 @@ fn modal<'a>(dialog: El<'a>, cancel: Message) -> El<'a> {
 /// While a file is dragged over the window: a solid black scrim and one line.
 fn drop_overlay<'a>() -> El<'a> {
     container(center(
-        row![icon_w(Icon::Down, 20.0, TEXT2, 2.0), ts("Drop to add. You pick the files and the folder first.", 17.0, TEXT)]
+        row![icon_w(Icon::Down, 20.0, TEXT2, 2.0), ts(torust::i18n::tr("Drop to add. You pick the files and the folder first."), 17.0, TEXT)]
             .spacing(12)
             .align_y(Alignment::Center),
     ))
@@ -536,7 +536,7 @@ fn dialog_head<'a>(title: impl text::IntoFragment<'a>, sub: El<'a>) -> El<'a> {
 }
 
 fn add_dialog(s: &State) -> El<'_> {
-    let input = text_input("Paste a magnet, info hash, .torrent or https:// link", &s.magnet_input)
+    let input = text_input(torust::i18n::tr("Paste a magnet, info hash, .torrent or https:// link"), &s.magnet_input)
         .on_input(Message::MagnetInput)
         .on_submit(Message::SubmitMagnet)
         .padding([12, 16])
@@ -546,22 +546,19 @@ fn add_dialog(s: &State) -> El<'_> {
     let can_add = !s.magnet_input.trim().is_empty();
     container(
         column![
-            dialog_head("Add a download", t("Torrents go to the torrent engine, other web links download directly", 13.0, TEXT3).into()),
+            dialog_head(torust::i18n::tr("Add a download"), t(torust::i18n::tr("Torrents go to the torrent engine, other web links download directly"), 13.0, TEXT3).into()),
             input,
             row![
-                pill_sm(Some(Icon::Folder), "Browse .torrent…", Some(Message::BrowseTorrent), theme::tonal, TEXT),
-                pill_sm(Some(Icon::Copy), "Paste", Some(Message::PasteShortcut), theme::tonal, TEXT),
+                pill_sm(Some(Icon::Folder), torust::i18n::tr("Browse .torrent…"), Some(Message::BrowseTorrent), theme::tonal, TEXT),
+                pill_sm(Some(Icon::Copy), torust::i18n::tr("Paste"), Some(Message::PasteShortcut), theme::tonal, TEXT),
                 hfill(),
-                pill_sm(None, "Cancel", Some(Message::CloseAdd), theme::ghost, TEXT2),
-                pill_sm(Some(Icon::Down), "Add", can_add.then_some(Message::SubmitMagnet), theme::primary, ON_ACCENT),
+                pill_sm(None, torust::i18n::tr("Cancel"), Some(Message::CloseAdd), theme::ghost, TEXT2),
+                pill_sm(Some(Icon::Down), torust::i18n::tr("Add"), can_add.then_some(Message::SubmitMagnet), theme::primary, ON_ACCENT),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
             t(
-                format!(
-                    "Torrents show their files first, so you can pick what to get and where. Default folder: {}",
-                    short_dir(&s.prefs.download_dir.to_string_lossy())
-                ),
+                torust::i18n::trf("Torrents show their files first, so you can pick what to get and where. Default folder: {}", &[&(short_dir(&s.prefs.download_dir.to_string_lossy()))]),
                 12.5,
                 TEXT3
             ),
@@ -592,16 +589,16 @@ fn check_tri<'a>(v: Tri) -> El<'a> {
 
 fn confirm_dialog(c: &Confirm) -> El<'_> {
     let (title, body, action): (String, &str, &str) = match c.kind {
-        ConfirmKind::Remove => (format!("Remove “{}”?", clip(&c.name, 48)), "It leaves your lists and stops transferring.", "Remove"),
+        ConfirmKind::Remove => (torust::i18n::trf("Remove “{}”?", &[&(clip(&c.name, 48))]), torust::i18n::tr("It leaves your lists and stops transferring."), torust::i18n::tr("Remove")),
         ConfirmKind::ClearHistory => {
-            ("Clear history?".into(), "Finished items are forgotten and stop seeding. Files stay on disk.", "Clear history")
+            (torust::i18n::tr("Clear history?").into(), torust::i18n::tr("Finished items are forgotten and stop seeding. Files stay on disk."), torust::i18n::tr("Clear history"))
         }
     };
     let mut col = column![dialog_head(title, t(body, 13.5, TEXT2).into())].spacing(16);
     if c.kind == ConfirmKind::Remove {
         col = col.push(
             button(
-                row![check_box(c.delete_files), t("Also delete the downloaded files", 13.5, TEXT)]
+                row![check_box(c.delete_files), t(torust::i18n::tr("Also delete the downloaded files"), 13.5, TEXT)]
                     .spacing(10)
                     .align_y(Alignment::Center),
             )
@@ -613,7 +610,7 @@ fn confirm_dialog(c: &Confirm) -> El<'_> {
     col = col.push(
         row![
             hfill(),
-            pill(None, "Cancel", Some(Message::ConfirmCancel), theme::ghost, TEXT2),
+            pill(None, torust::i18n::tr("Cancel"), Some(Message::ConfirmCancel), theme::ghost, TEXT2),
             pill(Some(Icon::Trash), action, Some(Message::ConfirmOk), theme::danger, Color::WHITE),
         ]
         .spacing(8),
@@ -632,8 +629,8 @@ fn refresh_dialog(r: &RefreshLink) -> El<'_> {
         .style(theme::input);
     let mut col = column![
         dialog_head(
-            format!("New link for “{}”", clip(&r.name, 40)),
-            t("Paste a fresh link to the same file. If the server sends the same file, the download continues where it stopped; otherwise it starts over.", 13.0, TEXT3).into()
+            torust::i18n::trf("New link for “{}”", &[&(clip(&r.name, 40))]),
+            t(torust::i18n::tr("Paste a fresh link to the same file. If the server sends the same file, the download continues where it stopped; otherwise it starts over."), 13.0, TEXT3).into()
         ),
         input,
     ]
@@ -644,8 +641,8 @@ fn refresh_dialog(r: &RefreshLink) -> El<'_> {
     col = col.push(
         row![
             hfill(),
-            pill(None, "Cancel", Some(Message::RefreshCancel), theme::ghost, TEXT2),
-            pill(Some(Icon::Link), "Use link", (!r.url.trim().is_empty()).then_some(Message::RefreshSubmit), theme::primary, ON_ACCENT),
+            pill(None, torust::i18n::tr("Cancel"), Some(Message::RefreshCancel), theme::ghost, TEXT2),
+            pill(Some(Icon::Link), torust::i18n::tr("Use link"), (!r.url.trim().is_empty()).then_some(Message::RefreshSubmit), theme::primary, ON_ACCENT),
         ]
         .spacing(8),
     );
@@ -660,17 +657,17 @@ fn limit_dialog(e: &TorrentLimitEdit) -> El<'_> {
     let field = |label: &'static str, input: El<'static>| -> El<'static> { column![tm(label, 13.5, TEXT), input].spacing(8).width(FILL).into() };
     let mut col = column![
         dialog_head(
-            format!("Speed limit for “{}”", clip(&e.name, 40)),
-            t("Per second, e.g. 500KB or 5MB, on top of the global limits. Empty = no limit of its own. Changing it restarts the torrent; verified pieces are kept.", 13.0, TEXT3).into()
+            torust::i18n::trf("Speed limit for “{}”", &[&(clip(&e.name, 40))]),
+            t(torust::i18n::tr("Per second, e.g. 500KB or 5MB, on top of the global limits. Empty = no limit of its own. Changing it restarts the torrent; verified pieces are kept."), 13.0, TEXT3).into()
         ),
-        row![field("Download", inp("Unlimited", &e.down, Message::LimitDown)), field("Upload", inp("Unlimited", &e.up, Message::LimitUp))].spacing(16),
+        row![field(torust::i18n::tr("Download"), inp(torust::i18n::tr("Unlimited"), &e.down, Message::LimitDown)), field("Upload", inp(torust::i18n::tr("Unlimited"), &e.up, Message::LimitUp))].spacing(16),
     ]
     .spacing(16);
     if let Some(err) = &e.error {
         col = col.push(row![icon_w(Icon::Alert, 14.0, RED_TEXT, 2.0), t(err, 13.0, RED_TEXT)].spacing(8).align_y(Alignment::Center));
     }
     col = col.push(
-        row![hfill(), pill(None, "Cancel", Some(Message::LimitCancel), theme::ghost, TEXT2), pill(Some(Icon::Check), "Save", Some(Message::LimitSave), theme::primary, ON_ACCENT)]
+        row![hfill(), pill(None, torust::i18n::tr("Cancel"), Some(Message::LimitCancel), theme::ghost, TEXT2), pill(Some(Icon::Check), torust::i18n::tr("Save"), Some(Message::LimitSave), theme::primary, ON_ACCENT)]
             .spacing(8),
     );
     container(col).padding(24).width(500).style(theme::modal).into()
@@ -680,20 +677,20 @@ fn limit_dialog(e: &TorrentLimitEdit) -> El<'_> {
 fn finish_dialog(f: &Finish) -> El<'_> {
     let doing = f.action.doing();
     let now = match f.action {
-        FinishAction::Quit => "Quit now",
-        FinishAction::Sleep => "Sleep now",
-        FinishAction::Shutdown => "Shut down now",
+        FinishAction::Quit => torust::i18n::tr("Quit now"),
+        FinishAction::Sleep => torust::i18n::tr("Sleep now"),
+        FinishAction::Shutdown => torust::i18n::tr("Shut down now"),
         FinishAction::None => "OK",
     };
     let style: fn(&iced::Theme, button::Status) -> button::Style = if f.action == FinishAction::Shutdown { theme::danger } else { theme::tonal };
     let fg = if f.action == FinishAction::Shutdown { Color::WHITE } else { TEXT };
     container(
         column![
-            dialog_head("All downloads finished", t(format!("{doing} in {} s. Change this in Settings.", f.left), 13.5, TEXT2).into()),
+            dialog_head(torust::i18n::tr("All downloads finished"), t(format!("{doing} in {} s. Change this in Settings.", f.left), 13.5, TEXT2).into()),
             row![
                 hfill(),
                 pill(None, now, Some(Message::FinishNow), style, fg),
-                pill(None, "Cancel", Some(Message::FinishCancel), theme::primary, ON_ACCENT),
+                pill(None, torust::i18n::tr("Cancel"), Some(Message::FinishCancel), theme::primary, ON_ACCENT),
             ]
             .spacing(8),
         ]
@@ -730,13 +727,13 @@ fn sidebar(s: &State, compact: bool) -> El<'_> {
         return container(
             column![
                 container(logo(30.0)).center_x(FILL).padding(Padding { top: 2.0, bottom: 28.0, ..Padding::ZERO }),
-                nav(Icon::Search, "Search", View::Search, None),
+                nav(Icon::Search, torust::i18n::tr("Search"), View::Search, None),
                 nav(Icon::Down, "Downloads", View::Downloads, None),
-                nav(Icon::Up, "Seeding", View::Seeding, None),
-                nav(Icon::History, "History", View::History, None),
+                nav(Icon::Up, torust::i18n::tr("Seeding"), View::Seeding, None),
+                nav(Icon::History, torust::i18n::tr("History"), View::History, None),
                 gap(16.0),
-                nav(Icon::Plug, "Integration", View::Integration, None),
-                nav(Icon::Gear, "Settings", View::Settings, None),
+                nav(Icon::Plug, torust::i18n::tr("Integration"), View::Integration, None),
+                nav(Icon::Gear, torust::i18n::tr("Settings"), View::Settings, None),
             ]
             .spacing(2),
         )
@@ -750,13 +747,13 @@ fn sidebar(s: &State, compact: bool) -> El<'_> {
         column![
             container(row![logo(30.0), text("torust").size(19).color(TEXT).font(INTER_SEMIBOLD)].spacing(10).align_y(Alignment::Center))
                 .padding(Padding { top: 0.0, right: 0.0, bottom: 28.0, left: 8.0 }),
-            nav(Icon::Search, "Search", View::Search, None),
+            nav(Icon::Search, torust::i18n::tr("Search"), View::Search, None),
             nav(Icon::Down, "Downloads", View::Downloads, Some(s.download_count())),
-            nav(Icon::Up, "Seeding", View::Seeding, Some(s.seeding_count())),
-            nav(Icon::History, "History", View::History, Some(s.history.len())),
+            nav(Icon::Up, torust::i18n::tr("Seeding"), View::Seeding, Some(s.seeding_count())),
+            nav(Icon::History, torust::i18n::tr("History"), View::History, Some(s.history.len())),
             gap(16.0),
-            nav(Icon::Plug, "Integration", View::Integration, None),
-            nav(Icon::Gear, "Settings", View::Settings, None),
+            nav(Icon::Plug, torust::i18n::tr("Integration"), View::Integration, None),
+            nav(Icon::Gear, torust::i18n::tr("Settings"), View::Settings, None),
         ]
         .spacing(2),
     )
@@ -774,11 +771,11 @@ fn vpn_badge(s: &State) -> El<'_> {
             .spacing(6)
             .align_y(Alignment::Center)
             .into(),
-        (Some(i), false) => row![icon_w(Icon::Alert, 14.0, RED_TEXT, 2.0), one_line(format!("VPN {i} down"), 13.0, RED_TEXT, INTER_MEDIUM)]
+        (Some(i), false) => row![icon_w(Icon::Alert, 14.0, RED_TEXT, 2.0), one_line(torust::i18n::trf("VPN {i} down", &[&i]), 13.0, RED_TEXT, INTER_MEDIUM)]
             .spacing(6)
             .align_y(Alignment::Center)
             .into(),
-        (None, _) => row![icon_w(Icon::Shield, 14.0, TEXT3, 2.0), one_line("No VPN bound", 13.0, TEXT3, INTER)].spacing(6).align_y(Alignment::Center).into(),
+        (None, _) => row![icon_w(Icon::Shield, 14.0, TEXT3, 2.0), one_line(torust::i18n::tr("No VPN bound"), 13.0, TEXT3, INTER)].spacing(6).align_y(Alignment::Center).into(),
     }
 }
 
@@ -787,11 +784,11 @@ fn status_bar(s: &State) -> El<'_> {
         row![icon_w(ic, 14.0, ic_c, 2.0), one_line(label, 13.0, c, font)].spacing(7).align_y(Alignment::Center).into()
     };
     let engine: El<'_> = match &s.engine {
-        EngineState::Starting => one_line("Starting engine…", 13.0, TEXT3, INTER).into(),
-        EngineState::Failed(_) => one_line("Engine offline", 13.0, RED_TEXT, INTER_MEDIUM).into(),
+        EngineState::Starting => one_line(torust::i18n::tr("Starting engine…"), 13.0, TEXT3, INTER).into(),
+        EngineState::Failed(_) => one_line(torust::i18n::tr("Engine offline"), 13.0, RED_TEXT, INTER_MEDIUM).into(),
         EngineState::Demo => space().into(),
         EngineState::Ready => match s.net.listen_port {
-            Some(p) => one_line(format!("Port {p}"), 13.0, TEXT3, INTER).into(),
+            Some(p) => one_line(torust::i18n::trf("Port {p}", &[&p]), 13.0, TEXT3, INTER).into(),
             None => space().into(),
         },
     };
@@ -825,7 +822,7 @@ fn status_bar(s: &State) -> El<'_> {
 /// bright when on, with the limits in force on hover.
 fn alt_speed_toggle(s: &State) -> El<'_> {
     let on = s.bw.alt_active;
-    let label = if on { "Alt speed on" } else { "Alt speed" };
+    let label = if on { torust::i18n::tr("Alt speed on") } else { torust::i18n::tr("Alt speed") };
     let b = button(
         row![icon_w(Icon::Bolt, 13.0, if on { TEXT } else { TEXT3 }, 2.0), one_line(label, 12.5, if on { TEXT } else { TEXT3 }, INTER_MEDIUM)]
             .spacing(6)
@@ -837,9 +834,9 @@ fn alt_speed_toggle(s: &State) -> El<'_> {
     let lim = |v: Option<u64>| v.map(rate).unwrap_or_else(|| "unlimited".into());
     let l = s.bw.limits;
     let tip = if on {
-        format!("Alternative limits on{}: ↓ {}, ↑ {}", if s.bw.scheduled { " (scheduled)" } else { "" }, lim(l.down), lim(l.up))
+        torust::i18n::trf("Alternative limits on{}: ↓ {}, ↑ {}", &[&(if s.bw.scheduled { torust::i18n::tr(" (scheduled)") } else { "" }), &(lim(l.down)), &(lim(l.up))])
     } else {
-        format!("Normal limits: ↓ {}, ↑ {}. Click for the alternative limits", lim(l.down), lim(l.up))
+        torust::i18n::trf("Normal limits: ↓ {}, ↑ {}. Click for the alternative limits", &[&(lim(l.down)), &(lim(l.up))])
     };
     let tip = container(t(tip, 12.5, TEXT)).padding([6, 10]).style(theme::raised_box(R_SM));
     iced::widget::tooltip(b, tip, iced::widget::tooltip::Position::Top).into()
@@ -865,7 +862,7 @@ fn downloads_view(s: &State, compact: bool) -> El<'_> {
     let failed = s.count(DlFilter::Failed);
     let mut spans: Vec<Span<'_, (), Font>> = Vec::new();
     if s.items.is_empty() && s.http.is_empty() {
-        spans.push(sp("Nothing in the queue", TEXT2, INTER));
+        spans.push(sp(torust::i18n::tr("Nothing in the queue"), TEXT2, INTER));
     } else {
         // the filter counts below already say how many wait, pause or failed
         spans.push(sp(format!("{downloading} active"), TEXT2, INTER));
@@ -890,15 +887,15 @@ fn downloads_view(s: &State, compact: bool) -> El<'_> {
     let list: El<'_> = if s.items.is_empty() && s.http.is_empty() && s.finishing.is_empty() && s.starting.is_empty() {
         empty_state(
             Icon::Down,
-            "Nothing downloading yet",
-            "Search every source at once, paste a magnet or any download link with ⌘V, or drop a .torrent anywhere on this window.",
-            Some(pill(Some(Icon::Search), "Search torrents", Some(Message::Nav(View::Search)), theme::tonal, TEXT).into()),
+            torust::i18n::tr("Nothing downloading yet"),
+            torust::i18n::tr("Search every source at once, paste a magnet or any download link with ⌘V, or drop a .torrent anywhere on this window."),
+            Some(pill(Some(Icon::Search), torust::i18n::tr("Search torrents"), Some(Message::Nav(View::Search)), theme::tonal, TEXT).into()),
         )
     } else {
         let mut col = Column::new().spacing(12);
         let visible = s.visible_rows();
         if visible.is_empty() && starting.is_empty() {
-            col = col.push(container(t("Nothing here with this filter.", 13.5, TEXT2)).padding(24));
+            col = col.push(container(t(torust::i18n::tr("Nothing here with this filter."), 13.5, TEXT2)).padding(24));
         } else {
             let rows = starting
                 .into_iter()
@@ -914,9 +911,9 @@ fn downloads_view(s: &State, compact: bool) -> El<'_> {
             col = col.push(gap(8.0));
             col = col.push(
                 row![
-                    ts("Recently finished", 14.0, TEXT2),
+                    ts(torust::i18n::tr("Recently finished"), 14.0, TEXT2),
                     hfill(),
-                    button(one_line("Show all in History", 13.0, TEXT2, INTER_MEDIUM)).padding([4, 8]).style(theme::link_btn).on_press(Message::Nav(View::History)),
+                    button(one_line(torust::i18n::tr("Show all in History"), 13.0, TEXT2, INTER_MEDIUM)).padding([4, 8]).style(theme::link_btn).on_press(Message::Nav(View::History)),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -929,7 +926,7 @@ fn downloads_view(s: &State, compact: bool) -> El<'_> {
     let toolbar: El<'_> = if compact {
         filters
     } else {
-        row![filters, hfill(), one_line("Newest first", 13.5, TEXT3, INTER)].align_y(Alignment::Center).into()
+        row![filters, hfill(), one_line(torust::i18n::tr("Newest first"), 13.5, TEXT3, INTER)].align_y(Alignment::Center).into()
     };
     let center_col = column![header("Downloads", sub, Some(fab())), toolbar, list]
         .spacing(18)
@@ -1072,7 +1069,7 @@ fn connecting_glyph<'a>(s: &State, peers: usize) -> El<'a> {
 /// "Done" with the green check popping in.
 fn finish_mark<'a>(age: f32) -> El<'a> {
     let pop = motion::overshoot(age / motion::POP_SECS);
-    row![canvas(graph::Check { scale: pop }).width(18).height(18), one_line("Done", 13.5, GREEN, INTER_MEDIUM)]
+    row![canvas(graph::Check { scale: pop }).width(18).height(18), one_line(torust::i18n::tr("Done"), 13.5, GREEN, INTER_MEDIUM)]
         .spacing(7)
         .align_y(Alignment::Center)
         .into()
@@ -1081,8 +1078,8 @@ fn finish_mark<'a>(age: f32) -> El<'a> {
 /// "Connecting · 9 peers found" (peers found so far, connected or not).
 fn found_text(n: u32) -> String {
     match n {
-        0 => "looking for peers".into(),
-        1 => "1 peer found".into(),
+        0 => torust::i18n::tr("looking for peers").into(),
+        1 => torust::i18n::tr("1 peer found").into(),
         n => format!("{n} peers found"),
     }
 }
@@ -1140,23 +1137,23 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     let of = of_size(it.downloaded_bytes, it.total_bytes);
     let meta = match it.status {
         DownloadStatus::Failed => meta_line(
-            Some((clip(it.error.as_deref().unwrap_or("Failed"), 40), RED_TEXT)),
+            Some((clip(it.error.as_deref().unwrap_or(torust::i18n::tr("Failed")), 40), RED_TEXT)),
             with_src(vec![format!("{pct}% done"), of]),
             TEXT3,
         ),
-        DownloadStatus::Queued => meta_line(None, with_src(vec![size(it.total_bytes), "starts when a slot frees up".into()]), TEXT3),
+        DownloadStatus::Queued => meta_line(None, with_src(vec![size(it.total_bytes), torust::i18n::tr("starts when a slot frees up").into()]), TEXT3),
         DownloadStatus::Paused => meta_line(Some((format!("{pct}%"), TEXT2)), with_src(vec![of]), TEXT3),
         DownloadStatus::Completed => meta_line(None, with_src(vec![size(it.total_bytes)]), TEXT3),
         DownloadStatus::Downloading if lv.connecting => {
             let found = found_text(s.shown_found(&it.id, it.peers_found));
-            let rest = if it.total_bytes > 0 { of } else { "fetching metadata".into() };
-            meta_line(Some(("Connecting".into(), TEXT2)), with_src(vec![found, rest]), TEXT3)
+            let rest = if it.total_bytes > 0 { of } else { torust::i18n::tr("fetching metadata").into() };
+            meta_line(Some((torust::i18n::tr("Connecting").into(), TEXT2)), with_src(vec![found, rest]), TEXT3)
         }
         DownloadStatus::Downloading => {
             if it.total_bytes > 0 {
                 meta_line(Some((format!("{pct}%"), TEXT2)), with_src(vec![of, format!("{} peers", it.peers)]), TEXT3)
             } else {
-                meta_line(None, with_src(vec!["Fetching metadata…".into(), format!("{} peers", it.peers)]), TEXT3)
+                meta_line(None, with_src(vec![torust::i18n::tr("Fetching metadata…").into(), format!("{} peers", it.peers)]), TEXT3)
             }
         }
     };
@@ -1172,13 +1169,13 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
             .width(110)
             .align_x(Horizontal::Right)
             .into(),
-        DownloadStatus::Queued => state_word("Queued", TEXT2, Mark::Ring),
-        DownloadStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
-        DownloadStatus::Completed => state_word("Done", GREEN, Mark::Dot),
+        DownloadStatus::Queued => state_word(torust::i18n::tr("Queued"), TEXT2, Mark::Ring),
+        DownloadStatus::Paused => state_word(torust::i18n::tr("Paused"), TEXT2, Mark::Icon(Icon::Pause)),
+        DownloadStatus::Completed => state_word(torust::i18n::tr("Done"), GREEN, Mark::Dot),
         // a failed row keeps its fixes in view, hovered or not
         DownloadStatus::Failed => row![
-            state_word("Failed", RED_TEXT, Mark::Dot),
-            pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT),
+            state_word(torust::i18n::tr("Failed"), RED_TEXT, Mark::Dot),
+            pill_sm(Some(Icon::Refresh), torust::i18n::tr("Retry"), Some(Message::Retry(it.id.clone())), theme::tonal, TEXT),
             icon_button(Icon::Trash, Message::AskRemove(it.id.clone()), false),
         ]
         .spacing(10)
@@ -1214,7 +1211,7 @@ fn download_card<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
 fn starting_card<'a>(s: &'a State, p: &'a Starting) -> El<'a> {
     let m = s.motion();
     let phase = m.then(|| motion::shimmer(s.secs()));
-    let meta = meta_line(Some(("Starting…".into(), TEXT2)), vec![if p.http { "direct download".into() } else { "adding to the queue".into() }], TEXT3);
+    let meta = meta_line(Some((torust::i18n::tr("Starting…").into(), TEXT2)), vec![if p.http { torust::i18n::tr("direct download").into() } else { torust::i18n::tr("adding to the queue").into() }], TEXT3);
     let skel = |w: f32, h: f32| -> El<'a> { canvas(graph::Skeleton { phase }).width(w).height(h).into() };
     let trail = container(column![skel(64.0, 12.0), skel(44.0, 10.0)].spacing(8).align_x(Alignment::End)).width(TRAIL_DL).align_x(Horizontal::Right);
     let bar: El<'a> = match phase {
@@ -1241,11 +1238,11 @@ fn starting_card<'a>(s: &'a State, p: &'a Starting) -> El<'a> {
 
 fn status_word<'a>(st: DownloadStatus) -> El<'a> {
     match st {
-        DownloadStatus::Downloading => state_word("Downloading", TEXT2, Mark::Dot),
-        DownloadStatus::Queued => state_word("Queued", TEXT2, Mark::Ring),
-        DownloadStatus::Paused => state_word("Paused", TEXT2, Mark::Icon(Icon::Pause)),
-        DownloadStatus::Completed => state_word("Completed", GREEN, Mark::Dot),
-        DownloadStatus::Failed => state_word("Failed", RED_TEXT, Mark::Dot),
+        DownloadStatus::Downloading => state_word(torust::i18n::tr("Downloading"), TEXT2, Mark::Dot),
+        DownloadStatus::Queued => state_word(torust::i18n::tr("Queued"), TEXT2, Mark::Ring),
+        DownloadStatus::Paused => state_word(torust::i18n::tr("Paused"), TEXT2, Mark::Icon(Icon::Pause)),
+        DownloadStatus::Completed => state_word(torust::i18n::tr("Completed"), GREEN, Mark::Dot),
+        DownloadStatus::Failed => state_word(torust::i18n::tr("Failed"), RED_TEXT, Mark::Dot),
     }
 }
 
@@ -1281,14 +1278,14 @@ fn speed_chart<'a>(s: &'a State, id: &str, now: u64) -> El<'a> {
         BG,
     );
     let range_label = match s.range {
-        GraphRange::M1 => "1 min ago",
-        GraphRange::M10 => "10 min ago",
-        GraphRange::H1 => "1 hr ago",
+        GraphRange::M1 => torust::i18n::tr("1 min ago"),
+        GraphRange::M10 => torust::i18n::tr("10 min ago"),
+        GraphRange::H1 => torust::i18n::tr("1 hr ago"),
     };
     column![
-        row![t("Down", 13.5, TEXT2), ts(rate(now), 13.5, TEXT), hfill(), ranges].spacing(6).align_y(Alignment::Center),
+        row![t(torust::i18n::tr("Down"), 13.5, TEXT2), ts(rate(now), 13.5, TEXT), hfill(), ranges].spacing(6).align_y(Alignment::Center),
         canvas(g).width(FILL).height(112),
-        row![t(range_label, 11.5, TEXT3), hfill(), t(format!("peak {}", rate(max as u64)), 11.5, TEXT3), hfill(), t("now", 11.5, TEXT3)],
+        row![t(range_label, 11.5, TEXT3), hfill(), t(torust::i18n::trf("peak {}", &[&(rate(max as u64))]), 11.5, TEXT3), hfill(), t("now", 11.5, TEXT3)],
     ]
     .spacing(8)
     .into()
@@ -1316,7 +1313,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     let eta = format_eta_short(s.shown_eta(&it.id, it.eta));
     let mut of = of_size(it.downloaded_bytes, it.total_bytes);
     if lv.connecting {
-        of = format!("Connecting · {}", found_text(s.shown_found(&it.id, it.peers_found)));
+        of = torust::i18n::trf("Connecting · {}", &[&(found_text(s.shown_found(&it.id, it.peers_found)))]);
     } else if active && !eta.is_empty() {
         of = format!("{of} · {eta} left");
     }
@@ -1325,7 +1322,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         vec![
             (
                 InspTab::Files,
-                "Files".to_string(),
+                torust::i18n::tr("Files").to_string(),
                 // the read list counts every file, skipped ones too, so the
                 // tab agrees with the "N files · M skipped" line under it
                 s.files.as_ref().filter(|f| f.id == it.id).and_then(|f| f.list.as_ref()).map(|l| l.total).or(it.files.map(|n| n as usize)),
@@ -1333,7 +1330,7 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
             ),
             (InspTab::Peers, "Peers".to_string(), Some(it.peers as usize), s.tab == InspTab::Peers),
             (InspTab::Trackers, "Trackers".to_string(), Some(trackers.len()), s.tab == InspTab::Trackers),
-            (InspTab::Speed, "Speed".to_string(), None, s.tab == InspTab::Speed),
+            (InspTab::Speed, torust::i18n::tr("Speed").to_string(), None, s.tab == InspTab::Speed),
         ],
         Message::Tab,
         true,
@@ -1345,14 +1342,14 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         InspTab::Speed => speed_chart(s, &it.id, s.shown_speed(&it.id, it.speed)),
         InspTab::Files => files::files_body(s, it, fill_color(status_fill(it.status, true)), lv.glint),
         InspTab::Peers => kv_list(vec![
-            kv("Connected", row![health_bars(it.peers), kv_text(it.peers.to_string())].spacing(8).align_y(Alignment::Center).into()),
-            kv("Listen port", kv_text(s.net.listen_port.map(|p| p.to_string()).unwrap_or_else(|| "—".into()))),
-            kv("Bound to", kv_text(s.net.interface.clone().unwrap_or_else(|| "any interface".into()))),
+            kv(torust::i18n::tr("Connected"), row![health_bars(it.peers), kv_text(it.peers.to_string())].spacing(8).align_y(Alignment::Center).into()),
+            kv(torust::i18n::tr("Listen port"), kv_text(s.net.listen_port.map(|p| p.to_string()).unwrap_or_else(|| "—".into()))),
+            kv(torust::i18n::tr("Bound to"), kv_text(s.net.interface.clone().unwrap_or_else(|| torust::i18n::tr("any interface").into()))),
         ]),
         InspTab::Trackers => {
             let mut c = Column::new().spacing(8);
             if trackers.is_empty() {
-                c = c.push(t("DHT only: this magnet lists no trackers.", 13.0, TEXT2));
+                c = c.push(t(torust::i18n::tr("DHT only: this magnet lists no trackers."), 13.0, TEXT2));
             }
             for tr in trackers.iter().take(12) {
                 c = c.push(
@@ -1369,19 +1366,19 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
     let mut actions = Row::new().spacing(6);
     match it.status {
         DownloadStatus::Downloading | DownloadStatus::Queued => {
-            actions = actions.push(pill_sm(Some(Icon::Pause), "Pause", Some(Message::Pause(it.id.clone())), theme::tonal, TEXT))
+            actions = actions.push(pill_sm(Some(Icon::Pause), torust::i18n::tr("Pause"), Some(Message::Pause(it.id.clone())), theme::tonal, TEXT))
         }
-        DownloadStatus::Paused => actions = actions.push(pill_sm(Some(Icon::Play), "Resume", Some(Message::Resume(it.id.clone())), theme::tonal, TEXT)),
-        DownloadStatus::Failed => actions = actions.push(pill_sm(Some(Icon::Refresh), "Retry", Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)),
+        DownloadStatus::Paused => actions = actions.push(pill_sm(Some(Icon::Play), torust::i18n::tr("Resume"), Some(Message::Resume(it.id.clone())), theme::tonal, TEXT)),
+        DownloadStatus::Failed => actions = actions.push(pill_sm(Some(Icon::Refresh), torust::i18n::tr("Retry"), Some(Message::Retry(it.id.clone())), theme::tonal, TEXT)),
         DownloadStatus::Completed => {}
     }
     actions = actions
-        .push(pill_sm(Some(Icon::Folder), "Open folder", Some(Message::OpenFolder(it.dir.clone())), theme::tonal, TEXT))
+        .push(pill_sm(Some(Icon::Folder), torust::i18n::tr("Open folder"), Some(Message::OpenFolder(it.dir.clone())), theme::tonal, TEXT))
         .push(icon_button_sized(Icon::Copy, Message::CopyMagnet(it.magnet.clone()), false, 30.0));
     if it.status != DownloadStatus::Completed {
         actions = actions.push(with_tip(
             icon_button_sized(Icon::Hdd, Message::Recheck(it.id.clone()), false, 30.0),
-            "Recheck files: hash every piece on disk again",
+            torust::i18n::tr("Recheck files: hash every piece on disk again"),
         ));
     }
     let source = it.source.as_deref().map(|x| s.source_label(x));
@@ -1390,27 +1387,27 @@ fn inspector<'a>(s: &'a State, it: &'a QueueItem) -> El<'a> {
         // the chart's summary heads the facts, on the same 34 px rhythm
         let samples = s.graph(&it.id);
         let avg = if samples.is_empty() { 0.0 } else { samples.iter().sum::<f32>() / samples.len() as f32 };
-        facts.push(kv("Average down", kv_text(rate(avg as u64))));
+        facts.push(kv(torust::i18n::tr("Average down"), kv_text(rate(avg as u64))));
     }
     facts.extend([
-        kv("Download", kv_text(rate(s.shown_speed(&it.id, it.speed)))),
+        kv(torust::i18n::tr("Download"), kv_text(rate(s.shown_speed(&it.id, it.speed)))),
         kv("Peers", kv_text(it.peers.to_string())),
-        kv("Size", kv_text(size(it.total_bytes))),
+        kv(torust::i18n::tr("Size"), kv_text(size(it.total_bytes))),
     ]);
     if let Some(src) = source {
-        facts.push(kv("Source", kv_text(src)));
+        facts.push(kv(torust::i18n::tr("Source"), kv_text(src)));
     }
-    facts.push(kv("Saved to", kv_text(clip(&short_dir(&it.dir), 26))));
+    facts.push(kv(torust::i18n::tr("Saved to"), kv_text(clip(&short_dir(&it.dir), 26))));
     let lim = s.torrent_limits.get(&it.id).copied().unwrap_or_default();
     let lim_text = if lim.is_unlimited() {
-        "Global limits".to_string()
+        torust::i18n::tr("Global limits").to_string()
     } else {
         let r = |v: Option<u64>| v.map(rate).unwrap_or_else(|| "any".into());
         format!("↓ {}  ↑ {}", r(lim.down), r(lim.up))
     };
     facts.push(kv(
-        "Speed limit",
-        button(row![one_line(lim_text, 13.0, TEXT, INTER), one_line("Edit", 12.5, TEXT3, INTER_MEDIUM)].spacing(8).align_y(Alignment::Center))
+        torust::i18n::tr("Speed limit"),
+        button(row![one_line(lim_text, 13.0, TEXT, INTER), one_line(torust::i18n::tr("Edit"), 12.5, TEXT3, INTER_MEDIUM)].spacing(8).align_y(Alignment::Center))
             .padding(0)
             .style(theme::link_btn)
             .on_press(Message::AskTorrentLimits(it.id.clone()))
@@ -1514,14 +1511,14 @@ fn seeders_color(r: &TorrentResult, reports: bool) -> Option<Color> {
 
 fn search_view(s: &State, compact: bool) -> El<'_> {
     let qbox = row![
-        text_input("Search movies, shows, anime, games, Linux ISOs…", &s.query)
+        text_input(torust::i18n::tr("Search movies, shows, anime, games, Linux ISOs…"), &s.query)
             .on_input(Message::QueryChanged)
             .on_submit(Message::SubmitSearch)
             .padding([13, 18])
             .size(15)
             .font(INTER)
             .style(theme::search_input),
-        fx::sink(pill_button(Some(Icon::Search), "Search", Some(Message::SubmitSearch), theme::tonal, TEXT).padding([13, 18])),
+        fx::sink(pill_button(Some(Icon::Search), torust::i18n::tr("Search"), Some(Message::SubmitSearch), theme::tonal, TEXT).padding([13, 18])),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -1530,7 +1527,7 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
         std::iter::once(None)
             .chain(SourceGroup::ORDER.iter().map(|g| Some(*g)))
             .map(|c| {
-                let label = c.map(|g| g.label()).unwrap_or("All").to_string();
+                let label = c.map(|g| g.label()).unwrap_or(torust::i18n::tr("All")).to_string();
                 let n = s.searched.as_ref().map(|_| s.category_count(c));
                 (c, label, n, s.category == c)
             })
@@ -1541,7 +1538,7 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
 
     let mut chips = Row::new().spacing(6).align_y(Alignment::Center);
     if !s.sources.is_empty() {
-        chips = chips.push(container(one_line("Sources", 13.0, TEXT3, INTER)).padding(Padding { right: 4.0, ..Padding::ZERO }));
+        chips = chips.push(container(one_line(torust::i18n::tr("Sources"), 13.0, TEXT3, INTER)).padding(Padding { right: 4.0, ..Padding::ZERO }));
     }
     for src in &s.sources {
         let on = !s.hidden_sources.contains(&src.id);
@@ -1570,7 +1567,7 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
     }
     let visible = s.visible_results();
     let count: El<'_> = if s.searching {
-        one_line(format!("Searching… {} so far", visible.len()), 13.5, TEXT2, INTER_MEDIUM).into()
+        one_line(torust::i18n::trf("Searching… {} so far", &[&(visible.len())]), 13.5, TEXT2, INTER_MEDIUM).into()
     } else if s.searched.is_some() {
         one_line(format!("{} results", visible.len()), 13.5, TEXT, INTER_SEMIBOLD).into()
     } else {
@@ -1581,11 +1578,11 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
 
     let table: El<'_> = if s.source_info.is_empty() {
         let (title, body) = no_sources_text();
-        let action: El<'_> = pill(Some(Icon::Plus), "Paste a magnet", Some(Message::OpenAdd), theme::tonal, TEXT).into();
+        let action: El<'_> = pill(Some(Icon::Plus), torust::i18n::tr("Paste a magnet"), Some(Message::OpenAdd), theme::tonal, TEXT).into();
         container(empty_state(Icon::Search, title, body, Some(action))).width(FILL).height(FILL).style(theme::card).into()
     } else if s.searched.is_none() {
         let action: El<'_> = if s.prefs.recent.is_empty() {
-            pill(Some(Icon::Plus), "Paste a magnet", Some(Message::OpenAdd), theme::tonal, TEXT).into()
+            pill(Some(Icon::Plus), torust::i18n::tr("Paste a magnet"), Some(Message::OpenAdd), theme::tonal, TEXT).into()
         } else {
             let mut pills = Row::new().spacing(6);
             for q in s.prefs.recent.iter().take(4) {
@@ -1597,8 +1594,8 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
         };
         container(empty_state(
             Icon::Search,
-            "Search every source at once",
-            "Movies, TV, anime and games from all your sources, merged and ranked by health. Press Enter to search, or paste a magnet with ⌘V.",
+            torust::i18n::tr("Search every source at once"),
+            torust::i18n::tr("Movies, TV, anime and games from all your sources, merged and ranked by health. Press Enter to search, or paste a magnet with ⌘V."),
             Some(action),
         ))
         .width(FILL)
@@ -1609,9 +1606,9 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
         search_skeleton(s)
     } else if visible.is_empty() {
         let (title, body) = if s.searching {
-            ("Searching…", "Results stream in as each source answers.")
+            (torust::i18n::tr("Searching…"), torust::i18n::tr("Results stream in as each source answers."))
         } else {
-            ("No results", "Try fewer words, another category, or check the offline sources.")
+            (torust::i18n::tr("No results"), torust::i18n::tr("Try fewer words, another category, or check the offline sources."))
         };
         container(empty_state(Icon::Search, title, body, None)).width(FILL).height(FILL).style(theme::card).into()
     } else {
@@ -1638,7 +1635,7 @@ fn search_view(s: &State, compact: bool) -> El<'_> {
                 button(one_line(clip(q, 22), 12.5, TEXT2, INTER_MEDIUM)).padding([5, 10]).style(theme::chip_btn(true)).on_press(Message::RecentSearch(q.clone())),
             );
         }
-        right = right.push(column![ts("Recent searches", 13.5, TEXT2), pills.wrap().vertical_spacing(6.0)].spacing(10));
+        right = right.push(column![ts(torust::i18n::tr("Recent searches"), 13.5, TEXT2), pills.wrap().vertical_spacing(6.0)].spacing(10));
     }
     let right_col = container(vscroll(right)).padding(Padding { top: 26.0, right: 16.0, bottom: 20.0, left: 0.0 }).width(280).height(FILL);
     row![center_col, right_col].into()
@@ -1666,13 +1663,13 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>, compact: bool) 
     let header = container(
         row![
             space().width(30),
-            head("Name", SortKey::Name, FILL, false),
-            container(one_line("Source", 12.5, TEXT3, INTER_MEDIUM)).width(src_w).clip(true),
+            head(torust::i18n::tr("Name"), SortKey::Name, FILL, false),
+            container(one_line(torust::i18n::tr("Source"), 12.5, TEXT3, INTER_MEDIUM)).width(src_w).clip(true),
             row![
-                head("Size", SortKey::Size, Length::Fixed(size_w), true),
-                head("Seeders", SortKey::Seeders, Length::Fixed(seed_w), true),
-                head("Leech", SortKey::Leechers, Length::Fixed(leech_w), true),
-                head("Age", SortKey::Age, Length::Fixed(age_w), true),
+                head(torust::i18n::tr("Size"), SortKey::Size, Length::Fixed(size_w), true),
+                head(torust::i18n::tr("Seeders"), SortKey::Seeders, Length::Fixed(seed_w), true),
+                head(torust::i18n::tr("Leech"), SortKey::Leechers, Length::Fixed(leech_w), true),
+                head(torust::i18n::tr("Age"), SortKey::Age, Length::Fixed(age_w), true),
             ]
             .spacing(num_gap),
             space().width(66),
@@ -1704,10 +1701,10 @@ fn results_table<'a>(s: &'a State, rows: Vec<&'a TorrentResult>, compact: bool) 
             .clip(true)
         });
         if dead && !compact {
-            name = name.push(one_line("No seeders", 12.5, RED_TEXT, INTER));
+            name = name.push(one_line(torust::i18n::tr("No seeders"), 12.5, RED_TEXT, INTER));
         }
         let name: El<'a> = match s.also.get(&r.info_hash).filter(|n| **n > 0) {
-            Some(n) => column![name, one_line(format!("also on {n} more source{}", if *n == 1 { "" } else { "s" }), 12.0, TEXT3, INTER)].spacing(3).into(),
+            Some(n) => column![name, one_line(torust::i18n::trf("also on {n} more source{}", &[&n, &(if *n == 1 { "" } else { "s" })]), 12.0, TEXT3, INTER)].spacing(3).into(),
             None => name.into(),
         };
         let seeds: El<'a> = match seeders_color(r, reports) {
@@ -1763,17 +1760,17 @@ fn batch_tray(s: &State) -> El<'_> {
         list = list.push(row![fit(one_line(clip(&r.name, 23), 13.0, TEXT2, INTER)), one_line(size(r.size_bytes), 13.0, TEXT3, INTER)].spacing(10));
     }
     if n > 5 {
-        list = list.push(t(format!("and {} more", n - 5), 12.5, TEXT3));
+        list = list.push(t(torust::i18n::trf("and {} more", &[&(n - 5)]), 12.5, TEXT3));
     }
-    let free = s.disk.map(|(f, _)| format!(" · {} free", size(f))).unwrap_or_default();
-    let label = format!("Download {n}");
+    let free = s.disk.map(|(f, _)| torust::i18n::trf(" · {} free", &[&(size(f))])).unwrap_or_default();
+    let label = torust::i18n::trf("Download {n}", &[&n]);
     container(
         column![
             row![
-                ts("Ready to download", 14.5, TEXT),
+                ts(torust::i18n::tr("Ready to download"), 14.5, TEXT),
                 one_line(n.to_string(), 13.5, TEXT3, INTER_MEDIUM),
                 hfill(),
-                button(one_line("Clear", 13.0, TEXT2, INTER_MEDIUM)).padding([2, 6]).style(theme::link_btn).on_press(Message::ClearMarks),
+                button(one_line(torust::i18n::tr("Clear"), 13.0, TEXT2, INTER_MEDIUM)).padding([2, 6]).style(theme::link_btn).on_press(Message::ClearMarks),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1789,7 +1786,7 @@ fn batch_tray(s: &State) -> El<'_> {
             .style(theme::primary)
             .on_press(Message::DownloadMarked),
             container(
-                row![icon(Icon::Folder, 13.0, TEXT3), one_line(format!("to {}{free}", clip(&short_dir(&s.prefs.download_dir.to_string_lossy()), 22)), 12.5, TEXT3, INTER)]
+                row![icon(Icon::Folder, 13.0, TEXT3), one_line(torust::i18n::trf("to {}{free}", &[&(clip(&short_dir(&s.prefs.download_dir.to_string_lossy()), 22)), &free]), 12.5, TEXT3, INTER)]
                     .spacing(6)
                     .align_y(Alignment::Center)
             )
@@ -1808,15 +1805,15 @@ fn seeding_view(s: &State) -> El<'_> {
     let uploaded: u64 = s.seeds.iter().map(|x| x.uploaded).sum();
     let mut spans = vec![sp(format!("{} seeding", s.seeding_count()), TEXT2, INTER)];
     spans.extend(rate_spans(None, Some(s.total_up())));
-    spans.push(sp(format!("  ·  {} uploaded in total", size(uploaded)), TEXT2, INTER));
+    spans.push(sp(torust::i18n::trf("  ·  {} uploaded in total", &[&(size(uploaded))]), TEXT2, INTER));
     let sub: El<'_> = rich_text(spans).size(14).into();
     let list: El<'_> = if s.seeds.is_empty() {
-        empty_state(Icon::Up, "Nothing seeding yet", "Finished downloads land here and give back to the swarm.", None)
+        empty_state(Icon::Up, torust::i18n::tr("Nothing seeding yet"), torust::i18n::tr("Finished downloads land here and give back to the swarm."), None)
     } else {
         let rows = s.seeds.iter().map(|sd| (seed_card(s, sd), false)).collect();
         vscroll(container(list_box(rows, 44.0)).padding(Padding { bottom: 24.0, ..Padding::ZERO })).height(FILL).into()
     };
-    column![header("Seeding", sub, None), list]
+    column![header(torust::i18n::tr("Seeding"), sub, None), list]
         .spacing(22)
         .padding(Padding { top: 26.0, right: 20.0, bottom: 0.0, left: 24.0 })
         .into()
@@ -1865,13 +1862,13 @@ fn seed_card<'a>(s: &'a State, sd: &'a SeedItem) -> El<'a> {
     let stopped = |label: &'static str, c: Color, mark: Mark| -> El<'a> { row![state_word(label, c, mark), toggle()].spacing(10).align_y(Alignment::Center).into() };
     let right: El<'a> = match sd.status {
         SeedStatus::Seeding => speed_block(sd.upload_speed, String::new(), true),
-        SeedStatus::Paused => stopped("Paused", TEXT2, Mark::Icon(Icon::Pause)),
-        SeedStatus::Missing => stopped("Files missing", RED_TEXT, Mark::Dot),
+        SeedStatus::Paused => stopped(torust::i18n::tr("Paused"), TEXT2, Mark::Icon(Icon::Pause)),
+        SeedStatus::Missing => stopped(torust::i18n::tr("Files missing"), RED_TEXT, Mark::Dot),
     };
     let hovered = s.hovered.as_deref() == Some(&sd.id);
     let acts = vec![
         toggle(),
-        with_tip(icon_button(Icon::Hdd, Message::Recheck(sd.id.clone()), false), "Recheck files"),
+        with_tip(icon_button(Icon::Hdd, Message::Recheck(sd.id.clone()), false), torust::i18n::tr("Recheck files")),
         icon_button(Icon::Folder, Message::OpenFolder(sd.dir.clone()), false),
         icon_button(Icon::Copy, Message::CopyMagnet(sd.magnet.clone()), false),
         icon_button(Icon::Trash, Message::AskRemove(sd.id.clone()), false),
@@ -1918,14 +1915,14 @@ fn history_view(s: &State) -> El<'_> {
     let total: u64 = s.history.iter().map(|h| h.size_bytes).sum();
     let sub: El<'_> = t(format!("{} finished downloads · {}", s.history.len(), size(total)), 14.0, TEXT2).into();
     let action: Option<El<'_>> =
-        (!s.history.is_empty()).then(|| pill(Some(Icon::Trash), "Clear history", Some(Message::AskClearHistory), theme::tonal, TEXT).into());
+        (!s.history.is_empty()).then(|| pill(Some(Icon::Trash), torust::i18n::tr("Clear history"), Some(Message::AskClearHistory), theme::tonal, TEXT).into());
     let body: El<'_> = if s.history.is_empty() {
-        empty_state(Icon::History, "No history yet", "Finished downloads are listed here, newest first.", None)
+        empty_state(Icon::History, torust::i18n::tr("No history yet"), torust::i18n::tr("Finished downloads are listed here, newest first."), None)
     } else {
         let rows = s.history.iter().map(|h| (history_row(s, h, true), false)).collect();
         vscroll(container(list_box(rows, 44.0)).padding(Padding { bottom: 24.0, ..Padding::ZERO })).height(FILL).into()
     };
-    column![header("History", sub, action), body]
+    column![header(torust::i18n::tr("History"), sub, action), body]
         .spacing(22)
         .padding(Padding { top: 26.0, right: 20.0, bottom: 0.0, left: 24.0 })
         .into()
@@ -1937,7 +1934,7 @@ fn history_view(s: &State) -> El<'_> {
 /// A choice this desktop can't honour is dimmed and says why.
 fn system_settings(s: &State) -> El<'_> {
     use crate::prefs::Desktop;
-    use crate::shell::TRAY_NAME;
+    use crate::shell::tray_name;
     let d = s.form.desktop;
     let flip = |g: fn(&mut Desktop)| {
         let mut x = d;
@@ -1959,21 +1956,39 @@ fn system_settings(s: &State) -> El<'_> {
         container(c).padding(Padding { left: if indent { 28.0 } else { 0.0 }, ..Padding::ZERO }).into()
     };
     let no_tray = s.tray_host == Some(false);
-    let tray_label = if cfg!(target_os = "macos") { "Show torust in the menu bar".to_string() } else { "Show torust in the system tray".to_string() };
-    let tray_note = no_tray.then(|| "This desktop has no tray. On GNOME, the AppIndicator extension adds one.".to_string());
+    let tray_label = if cfg!(target_os = "macos") { torust::i18n::tr("Show torust in the menu bar").to_string() } else { torust::i18n::tr("Show torust in the system tray").to_string() };
+    let tray_note = no_tray.then(|| torust::i18n::tr("This desktop has no tray. On GNOME, the AppIndicator extension adds one.").to_string());
     let hide_ok = d.tray && !no_tray && s.can_hide;
     let why_not_hide = || {
         if !s.can_hide {
-            Some("Wayland can't hide a window, so this is off here.".to_string())
+            Some(torust::i18n::tr("Wayland can't hide a window, so this is off here.").to_string())
         } else if !d.tray || no_tray {
-            Some(format!("Needs the {TRAY_NAME} icon."))
+            Some(torust::i18n::trf("Needs the {TRAY_NAME} icon.", &[&tray_name()]))
         } else {
             None
         }
     };
-    let mut c = column![opt(
+    let lang_chip = |label: &'static str, value: Option<torust::i18n::Lang>| {
+        let on = s.form.language == value;
+        button(one_line(label, 13.0, if on { TEXT } else { TEXT3 }, INTER_MEDIUM))
+            .padding([6, 12])
+            .style(theme::chip_btn(on))
+            .on_press(Message::FormLanguage(value))
+    };
+    let language = column![
+        tm(torust::i18n::tr("Language"), 13.5, TEXT),
+        row![
+            lang_chip(torust::i18n::tr("Automatic (system)"), None),
+            lang_chip(torust::i18n::Lang::En.label(), Some(torust::i18n::Lang::En)),
+            lang_chip(torust::i18n::Lang::PtBr.label(), Some(torust::i18n::Lang::PtBr)),
+        ]
+        .spacing(6),
+        t(torust::i18n::tr("Shared with the torust terminal app."), 12.5, TEXT3),
+    ]
+    .spacing(8);
+    let mut c = column![language, opt(
         d.open_at_login,
-        "Open torust when you log in".into(),
+        torust::i18n::tr("Open torust when you log in").into(),
         None,
         Some(flip(|x| x.open_at_login = !x.open_at_login)),
         false
@@ -1982,7 +1997,7 @@ fn system_settings(s: &State) -> El<'_> {
     if d.open_at_login {
         c = c.push(opt(
             d.start_minimized,
-            format!("Start in the {TRAY_NAME}, without a window"),
+            torust::i18n::trf("Start in the {TRAY_NAME}, without a window", &[&tray_name()]),
             why_not_hide(),
             hide_ok.then(|| flip(|x| x.start_minimized = !x.start_minimized)),
             true,
@@ -1992,19 +2007,19 @@ fn system_settings(s: &State) -> El<'_> {
         .push(opt(d.tray, tray_label, tray_note, (!no_tray).then(|| flip(|x| x.tray = !x.tray)), false))
         .push(opt(
             d.close_to_tray,
-            format!("Closing the window keeps torust running in the {TRAY_NAME}"),
-            why_not_hide().or_else(|| Some(format!("Downloads go on. Quit from the {TRAY_NAME} icon."))),
+            torust::i18n::trf("Closing the window keeps torust running in the {TRAY_NAME}", &[&tray_name()]),
+            why_not_hide().or_else(|| Some(torust::i18n::trf("Downloads go on. Quit from the {TRAY_NAME} icon.", &[&tray_name()]))),
             hide_ok.then(|| flip(|x| x.close_to_tray = !x.close_to_tray)),
             false,
         ))
         .push(opt(
             d.notify,
-            "Notify when a download finishes or fails".into(),
+            torust::i18n::tr("Notify when a download finishes or fails").into(),
             Some(
                 if d.notify_in_front {
-                    "Finished ones have Open and Show in folder buttons."
+                    torust::i18n::tr("Finished ones have Open and Show in folder buttons.")
                 } else {
-                    "While torust is in the background. Finished ones have Open and Show in folder buttons."
+                    torust::i18n::tr("While torust is in the background. Finished ones have Open and Show in folder buttons.")
                 }
                 .into(),
             ),
@@ -2015,31 +2030,31 @@ fn system_settings(s: &State) -> El<'_> {
         c = c
             .push(opt(
                 d.notify_small,
-                "Also for direct downloads under 10 MB".into(),
+                torust::i18n::tr("Also for direct downloads under 10 MB").into(),
                 None,
                 Some(flip(|x| x.notify_small = !x.notify_small)),
                 true,
             ))
             .push(opt(
                 d.notify_in_front,
-                "Even while torust is in front".into(),
+                torust::i18n::tr("Even while torust is in front").into(),
                 None,
                 Some(flip(|x| x.notify_in_front = !x.notify_in_front)),
                 true,
             ))
-            .push(opt(d.notify_sound, "With sound".into(), None, Some(flip(|x| x.notify_sound = !x.notify_sound)), true));
+            .push(opt(d.notify_sound, torust::i18n::tr("With sound").into(), None, Some(flip(|x| x.notify_sound = !x.notify_sound)), true));
     }
     c.push(opt(
         d.keep_awake,
-        "Keep the computer awake while downloading".into(),
-        Some("The display can still sleep. Seeding alone doesn't keep it awake.".into()),
+        torust::i18n::tr("Keep the computer awake while downloading").into(),
+        Some(torust::i18n::tr("The display can still sleep. Seeding alone doesn't keep it awake.").into()),
         Some(flip(|x| x.keep_awake = !x.keep_awake)),
         false,
     ))
     .push(opt(
         d.motion,
-        "Motion effects".into(),
-        Some("Glints on moving bars, rolling numbers, loading shimmers. Off: everything still updates, without motion.".into()),
+        torust::i18n::tr("Motion effects").into(),
+        Some(torust::i18n::tr("Glints on moving bars, rolling numbers, loading shimmers. Off: everything still updates, without motion.").into()),
         Some(flip(|x| x.motion = !x.motion)),
         false,
     ))
@@ -2072,33 +2087,33 @@ fn settings_view(s: &State) -> El<'_> {
     let f = &s.form;
     let downloads = column![
         field(
-            "Download folder",
-            "New downloads are saved here. Shared with the torust terminal app.",
+            torust::i18n::tr("Download folder"),
+            torust::i18n::tr("New downloads are saved here. Shared with the torust terminal app."),
             row![
                 inp("~/Downloads/torust", &f.download_dir, Message::FormDir),
-                pill(Some(Icon::Folder), "Browse…", Some(Message::PickDir), theme::tonal, TEXT)
+                pill(Some(Icon::Folder), torust::i18n::tr("Browse…"), Some(Message::PickDir), theme::tonal, TEXT)
             ]
             .spacing(10)
             .align_y(Alignment::Center)
             .into()
         ),
         field(
-            "Max active downloads",
-            "0 = unlimited. Extra downloads wait in the queue. Applies after a restart.",
+            torust::i18n::tr("Max active downloads"),
+            torust::i18n::tr("0 = unlimited. Extra downloads wait in the queue. Applies after a restart."),
             container(inp("3", &f.max_downloads, Message::FormMax)).width(140).into()
         ),
     ]
     .spacing(20);
     let seeding = column![
         field(
-            "Seed time for new downloads",
-            "Empty = seed until you stop it. Examples: 30m, 2h, 1d.",
-            container(inp("Forever", &f.seed_time, Message::FormSeedTime)).width(220).into(),
+            torust::i18n::tr("Seed time for new downloads"),
+            torust::i18n::tr("Empty = seed until you stop it. Examples: 30m, 2h, 1d."),
+            container(inp(torust::i18n::tr("Forever"), &f.seed_time, Message::FormSeedTime)).width(220).into(),
         ),
         field(
-            "Stop at share ratio",
-            "Stop seeding once a torrent has uploaded this many times its size (counted since it last started). Empty = no limit. Files stay.",
-            container(inp("No limit", &f.seed_ratio, Message::FormSeedRatio)).width(220).into(),
+            torust::i18n::tr("Stop at share ratio"),
+            torust::i18n::tr("Stop seeding once a torrent has uploaded this many times its size (counted since it last started). Empty = no limit. Files stay."),
+            container(inp(torust::i18n::tr("No limit"), &f.seed_ratio, Message::FormSeedRatio)).width(220).into(),
         ),
     ]
     .spacing(20);
@@ -2114,14 +2129,14 @@ fn settings_view(s: &State) -> El<'_> {
     let speed = {
         let mut c = column![
             pair(
-                field("Download limit", "Torrents, per second, e.g. 500KB or 5MB. Empty = unlimited.", inp("Unlimited", &f.down_limit, Message::FormDownLimit)),
-                field("Upload limit", "Torrents, per second, e.g. 500KB or 5MB. Empty = unlimited.", inp("Unlimited", &f.up_limit, Message::FormUpLimit)),
+                field(torust::i18n::tr("Download limit"), torust::i18n::tr("Torrents, per second, e.g. 500KB or 5MB. Empty = unlimited."), inp(torust::i18n::tr("Unlimited"), &f.down_limit, Message::FormDownLimit)),
+                field(torust::i18n::tr("Upload limit"), torust::i18n::tr("Torrents, per second, e.g. 500KB or 5MB. Empty = unlimited."), inp(torust::i18n::tr("Unlimited"), &f.up_limit, Message::FormUpLimit)),
             ),
             pair(
-                field("Alternative download limit", "While on, direct downloads get the same cap, separately from torrents.", inp("Unlimited", &f.alt_down, Message::FormAltDown)),
-                field("Alternative upload limit", "Alt speed in the status bar turns these on.", inp("Unlimited", &f.alt_up, Message::FormAltUp)),
+                field(torust::i18n::tr("Alternative download limit"), torust::i18n::tr("While on, direct downloads get the same cap, separately from torrents."), inp(torust::i18n::tr("Unlimited"), &f.alt_down, Message::FormAltDown)),
+                field(torust::i18n::tr("Alternative upload limit"), torust::i18n::tr("Alt speed in the status bar turns these on."), inp(torust::i18n::tr("Unlimited"), &f.alt_up, Message::FormAltUp)),
             ),
-            check(f.sched_on, "Switch to the alternative limits on a schedule", Message::FormSchedOn(!f.sched_on)),
+            check(f.sched_on, torust::i18n::tr("Switch to the alternative limits on a schedule"), Message::FormSchedOn(!f.sched_on)),
         ]
         .spacing(20);
         if f.sched_on {
@@ -2131,7 +2146,7 @@ fn settings_view(s: &State) -> El<'_> {
                 let bit = 1u8 << i;
                 let on = f.sched_days & bit != 0;
                 days = days.push(
-                    button(one_line(*d, 13.0, if on { TEXT } else { TEXT3 }, INTER_MEDIUM))
+                    button(one_line(torust::i18n::tr(d), 13.0, if on { TEXT } else { TEXT3 }, INTER_MEDIUM))
                         .padding([6, 10])
                         .style(theme::chip_btn(on))
                         .on_press(Message::FormSchedDay(bit)),
@@ -2142,14 +2157,14 @@ fn settings_view(s: &State) -> El<'_> {
                 column![
                     days,
                     row![
-                        t("From", 13.5, TEXT2),
+                        t(torust::i18n::tr("From"), 13.5, TEXT2),
                         time(&f.sched_from, Message::FormSchedFrom),
                         t("to", 13.5, TEXT2),
                         time(&f.sched_to, Message::FormSchedTo),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                    t("Local time, 24-hour. A range past midnight (22:00 to 07:00) starts on the days picked. Alt speed still works by hand until the next switch.", 12.5, TEXT3),
+                    t(torust::i18n::tr("Local time, 24-hour. A range past midnight (22:00 to 07:00) starts on the days picked. Alt speed still works by hand until the next switch."), 12.5, TEXT3),
                 ]
                 .spacing(12),
             );
@@ -2157,31 +2172,31 @@ fn settings_view(s: &State) -> El<'_> {
         c
     };
     let port_now: El<'_> = match (&s.engine, s.net.listen_port) {
-        (EngineState::Ready, Some(p)) => t(format!("Listening on port {p}"), 13.0, TEXT3).into(),
+        (EngineState::Ready, Some(p)) => t(torust::i18n::trf("Listening on port {p}", &[&p]), 13.0, TEXT3).into(),
         _ => space().into(),
     };
     let network = column![
         field(
-            "VPN interface",
-            "Bind every connection to this interface (e.g. wg0, utun4, tun0). Torrents pause if it goes down. Empty = any.",
-            container(inp("Any interface", &f.vpn_interface, Message::FormIface)).width(260).into()
+            torust::i18n::tr("VPN interface"),
+            torust::i18n::tr("Bind every connection to this interface (e.g. wg0, utun4, tun0). Torrents pause if it goes down. Empty = any."),
+            container(inp(torust::i18n::tr("Any interface"), &f.vpn_interface, Message::FormIface)).width(260).into()
         ),
-        row![t("Now:", 13.0, TEXT3), vpn_badge(s)].spacing(10).align_y(Alignment::Center),
+        row![t(torust::i18n::tr("Now:"), 13.0, TEXT3), vpn_badge(s)].spacing(10).align_y(Alignment::Center),
         field(
-            "Listening port",
-            "Incoming peer connections. Empty = automatic: a random port, kept for this install. torust can't tell whether the port is reachable from outside.",
-            row![container(inp("Automatic", &f.peer_port, Message::FormPeerPort)).width(140), port_now].spacing(14).align_y(Alignment::Center).into()
+            torust::i18n::tr("Listening port"),
+            torust::i18n::tr("Incoming peer connections. Empty = automatic: a random port, kept for this install. torust can't tell whether the port is reachable from outside."),
+            row![container(inp(torust::i18n::tr("Automatic"), &f.peer_port, Message::FormPeerPort)).width(140), port_now].spacing(14).align_y(Alignment::Center).into()
         ),
-        check(f.upnp, "Forward the port on the router with UPnP (not while bound to a VPN interface)", Message::FormUpnp(!f.upnp)),
+        check(f.upnp, torust::i18n::tr("Forward the port on the router with UPnP (not while bound to a VPN interface)"), Message::FormUpnp(!f.upnp)),
     ]
     .spacing(14);
     let system = system_settings(s);
     let finish = field(
-        "Then",
+        torust::i18n::tr("Then"),
         if cfg!(target_os = "macos") {
-            "Quit, Sleep and Shut down wait 30 seconds first, so you can cancel. For Shut down, macOS asks once to let torust control System Events."
+            torust::i18n::tr("Quit, Sleep and Shut down wait 30 seconds first, so you can cancel. For Shut down, macOS asks once to let torust control System Events.")
         } else {
-            "Quit, Sleep and Shut down wait 30 seconds first, so you can cancel."
+            torust::i18n::tr("Quit, Sleep and Shut down wait 30 seconds first, so you can cancel.")
         },
         segmented_on(
             FinishAction::ALL.iter().map(|a| (*a, a.label().to_string(), None, f.on_finish == *a)).collect(),
@@ -2191,23 +2206,23 @@ fn settings_view(s: &State) -> El<'_> {
         ),
     );
     let trackers = field(
-        "Extra trackers",
-        "Added to every public torrent. Separate with spaces or commas (udp, http, https, wss).",
+        torust::i18n::tr("Extra trackers"),
+        torust::i18n::tr("Added to every public torrent. Separate with spaces or commas (udp, http, https, wss)."),
         inp("udp://tracker.example.org:1337/announce", &f.trackers, Message::FormTrackers),
     );
-    let privacy: El<'_> = t("No telemetry, no ads, no accounts. torust only talks to the search sources you use and to torrent peers.", 13.5, TEXT2).into();
+    let privacy: El<'_> = t(torust::i18n::tr("No telemetry, no ads, no accounts. torust only talks to the search sources you use and to torrent peers."), 13.5, TEXT2).into();
 
     let mut col = column![
-        header("Settings", t("Saved to torust's config folder", 14.0, TEXT2).into(), None),
+        header(torust::i18n::tr("Settings"), t(torust::i18n::tr("Saved to torust's config folder"), 14.0, TEXT2).into(), None),
         section("Downloads", None, downloads.into()),
-        section("System", None, system),
-        section("Speed", None, speed.into()),
-        section("Seeding", None, seeding.into()),
-        section("Direct downloads", None, integration::http_settings(s, field)),
-        section("Network", None, network.into()),
-        section("When all downloads finish", None, finish),
+        section(torust::i18n::tr("System"), None, system),
+        section(torust::i18n::tr("Speed"), None, speed.into()),
+        section(torust::i18n::tr("Seeding"), None, seeding.into()),
+        section(torust::i18n::tr("Direct downloads"), None, integration::http_settings(s, field)),
+        section(torust::i18n::tr("Network"), None, network.into()),
+        section(torust::i18n::tr("When all downloads finish"), None, finish),
         section("Trackers", None, trackers),
-        section("Privacy", None, privacy),
+        section(torust::i18n::tr("Privacy"), None, privacy),
     ]
     .spacing(16)
     .max_width(PAGE_MAX);
@@ -2221,19 +2236,19 @@ fn settings_view(s: &State) -> El<'_> {
             .align_y(Alignment::Center)
             .width(FILL)
             .into(),
-        None if dirty => row![container(space()).width(6).height(6).style(theme::dot(TEXT)), t("Unsaved changes", 13.5, TEXT)]
+        None if dirty => row![container(space()).width(6).height(6).style(theme::dot(TEXT)), t(torust::i18n::tr("Unsaved changes"), 13.5, TEXT)]
             .spacing(10)
             .align_y(Alignment::Center)
             .width(FILL)
             .into(),
-        None => container(t("All changes saved. A new download folder applies as soon as you pick it.", 13.0, TEXT3)).width(FILL).into(),
+        None => container(t(torust::i18n::tr("All changes saved. A new download folder applies as soon as you pick it."), 13.0, TEXT3)).width(FILL).into(),
     };
     // the bar and its divider span the cards' width (the page scrolls with a
     // rail on the right, so the bar keeps that much clear as well)
     let save_bar = container(
         column![
             hline(),
-            row![note, pill(Some(Icon::Check), "Save settings", dirty.then_some(Message::SaveSettings), theme::primary, ON_ACCENT)]
+            row![note, pill(Some(Icon::Check), torust::i18n::tr("Save settings"), dirty.then_some(Message::SaveSettings), theme::primary, ON_ACCENT)]
                 .spacing(12)
                 .align_y(Alignment::Center),
         ]

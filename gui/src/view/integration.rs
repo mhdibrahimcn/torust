@@ -58,9 +58,9 @@ pub fn connect_snippets(exe: &str) -> Vec<(&'static str, &'static str, Vec<Vec<(
     ];
     let json_text = format!("{{ \"mcpServers\": {{\n  \"torust\": {{ \"command\": {exe_json}, \"args\": [\"mcp\"] }}\n}} }}");
     vec![
-        ("Claude Code", "run in a terminal", shell(cmd("claude")), cmd("claude")),
-        ("Codex", "run in a terminal", shell(cmd("codex")), cmd("codex")),
-        ("Claude Desktop · Cursor", "add to the app's MCP settings file", json_lines, json_text),
+        ("Claude Code", torust::i18n::tr("run in a terminal"), shell(cmd("claude")), cmd("claude")),
+        ("Codex", torust::i18n::tr("run in a terminal"), shell(cmd("codex")), cmd("codex")),
+        ("Claude Desktop · Cursor", torust::i18n::tr("add to the app's MCP settings file"), json_lines, json_text),
     ]
 }
 
@@ -113,24 +113,24 @@ fn terminal<'a>(lines: Vec<Vec<(String, Color)>>) -> El<'a> {
 
 fn agent_status<'a>(s: &State) -> El<'a> {
     match (&s.agent_status, s.prefs.agents.enabled) {
-        (_, false) => state_word("Off", TEXT3, Mark::Ring),
+        (_, false) => state_word(torust::i18n::tr("Off"), TEXT3, Mark::Ring),
         (AgentStatus::Ready, true) => {
             let n = s.agents_connected;
             let w = match n {
-                0 => "Ready".to_string(),
-                1 => "Ready · 1 agent connected".to_string(),
-                n => format!("Ready · {n} agents connected"),
+                0 => torust::i18n::tr("Ready").to_string(),
+                1 => torust::i18n::tr("Ready · 1 agent connected").to_string(),
+                n => torust::i18n::trf("Ready · {n} agents connected", &[&n]),
             };
             state_word(w, GREEN, Mark::Dot)
         }
         (AgentStatus::Failed(e), true) => row![
             container(space()).width(6).height(6).style(theme::dot(RED_TEXT)),
-            container(t(format!("The local API could not start: {e}"), 13.0, RED_TEXT)).width(FILL),
+            container(t(torust::i18n::trf("The local API could not start: {e}", &[&e]), 13.0, RED_TEXT)).width(FILL),
         ]
         .spacing(7)
         .align_y(Alignment::Center)
         .into(),
-        (_, true) => state_word("Starting…", TEXT2, Mark::Ring),
+        (_, true) => state_word(torust::i18n::tr("Starting…"), TEXT2, Mark::Ring),
     }
 }
 
@@ -156,7 +156,7 @@ pub fn agents_section(s: &State) -> El<'_> {
         Message::AgentPerms(x)
     };
     let master_row = row![
-        column![tm("Allow AI agents", 15.0, TEXT), agent_status(s)].spacing(6).width(FILL),
+        column![tm(torust::i18n::tr("Allow AI agents"), 15.0, TEXT), agent_status(s)].spacing(6).width(FILL),
         switch(p.enabled, true),
     ]
     .spacing(16)
@@ -171,9 +171,9 @@ pub fn agents_section(s: &State) -> El<'_> {
         // deleting files only means something while Remove is on
         let live = p.enabled && (*perm != Permission::DeleteFiles || p.remove);
         let on = p.get(*perm) && (*perm != Permission::DeleteFiles || p.remove);
-        rows = rows.push(switch_row(perm.label(), Some(hint), on, live.then(|| set(Some(*perm)))));
+        rows = rows.push(switch_row(perm.label(), Some(torust::i18n::tr(hint)), on, live.then(|| set(Some(*perm)))));
     }
-    let can_do = column![tm("What agents can do", 13.5, TEXT2), container(rows).padding(4).style(theme::well(R_MD))].spacing(10);
+    let can_do = column![tm(torust::i18n::tr("What agents can do"), 13.5, TEXT2), container(rows).padding(4).style(theme::well(R_MD))].spacing(10);
 
     let exe = s.integration.exe.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "torust-gui".into());
     let mut apps = Column::new().spacing(16);
@@ -181,24 +181,24 @@ pub fn agents_section(s: &State) -> El<'_> {
         let head = row![
             one_line(name, 14.0, TEXT, INTER_MEDIUM),
             ell(hint.to_string(), 12.5, TEXT3, INTER),
-            pill_sm(Some(Icon::Copy), "Copy", Some(Message::CopyCommand(copy)), theme::tonal, TEXT),
+            pill_sm(Some(Icon::Copy), torust::i18n::tr("Copy"), Some(Message::CopyCommand(copy)), theme::tonal, TEXT),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
         apps = apps.push(column![head, terminal(lines)].spacing(8));
     }
     let connect = column![
-        tm("Connect an app", 13.5, TEXT2),
-        t("Restart the app after adding torust. It starts torust when needed; downloads keep going after the chat ends.", 12.5, TEXT3),
+        tm(torust::i18n::tr("Connect an app"), 13.5, TEXT2),
+        t(torust::i18n::tr("Restart the app after adding torust. It starts torust when needed; downloads keep going after the chat ends."), 12.5, TEXT3),
         apps,
     ]
     .spacing(10);
 
     section(
-        "AI agents (MCP)",
+        torust::i18n::tr("AI agents (MCP)"),
         None,
         column![
-            t("Let AI apps like Claude, Cursor and Codex search, add and control your downloads. They talk only to torust on this computer.", 13.0, TEXT2),
+            t(torust::i18n::tr("Let AI apps like Claude, Cursor and Codex search, add and control your downloads. They talk only to torust on this computer."), 13.0, TEXT2),
             master,
             can_do,
             connect,
@@ -211,20 +211,20 @@ pub fn agents_section(s: &State) -> El<'_> {
 /// Connection state as a dot and a word.
 fn state_text<'a>(st: HostState) -> El<'a> {
     match st {
-        HostState::Installed => state_word("Connected", GREEN, Mark::Dot),
-        HostState::NotInstalled => state_word("Not connected", TEXT3, Mark::Ring),
-        HostState::LauncherMissing => state_word("Launcher missing", RED_TEXT, Mark::Dot),
-        HostState::OtherExtension => state_word("Other extension id", TEXT2, Mark::Icon(Icon::Alert)),
-        HostState::Unreadable => state_word("Broken manifest", RED_TEXT, Mark::Dot),
+        HostState::Installed => state_word(torust::i18n::tr("Connected"), GREEN, Mark::Dot),
+        HostState::NotInstalled => state_word(torust::i18n::tr("Not connected"), TEXT3, Mark::Ring),
+        HostState::LauncherMissing => state_word(torust::i18n::tr("Launcher missing"), RED_TEXT, Mark::Dot),
+        HostState::OtherExtension => state_word(torust::i18n::tr("Other extension id"), TEXT2, Mark::Icon(Icon::Alert)),
+        HostState::Unreadable => state_word(torust::i18n::tr("Broken manifest"), RED_TEXT, Mark::Dot),
     }
 }
 
 fn browser_row<'a>(s: &'a State, b: Browser, st: HostState) -> El<'a> {
     let busy = s.integration_busy;
     let action: El<'a> = match st {
-        HostState::Installed => pill_sm(Some(Icon::X), "Remove", (!busy).then(|| Message::RemoveBrowser(Some(b))), theme::tonal, TEXT).into(),
-        HostState::NotInstalled => pill_sm(Some(Icon::Plus), "Install", (!busy).then(|| Message::InstallBrowser(Some(b))), theme::tonal, TEXT).into(),
-        _ => pill_sm(Some(Icon::Refresh), "Repair", (!busy).then(|| Message::InstallBrowser(Some(b))), theme::tonal, TEXT).into(),
+        HostState::Installed => pill_sm(Some(Icon::X), torust::i18n::tr("Remove"), (!busy).then(|| Message::RemoveBrowser(Some(b))), theme::tonal, TEXT).into(),
+        HostState::NotInstalled => pill_sm(Some(Icon::Plus), torust::i18n::tr("Install"), (!busy).then(|| Message::InstallBrowser(Some(b))), theme::tonal, TEXT).into(),
+        _ => pill_sm(Some(Icon::Refresh), torust::i18n::tr("Repair"), (!busy).then(|| Message::InstallBrowser(Some(b))), theme::tonal, TEXT).into(),
     };
     row![
         fit(one_line(b.label(), 14.5, TEXT, INTER_MEDIUM)),
@@ -239,9 +239,9 @@ fn browser_row<'a>(s: &'a State, b: Browser, st: HostState) -> El<'a> {
 
 fn live_badge<'a>(live: bool) -> El<'a> {
     if live {
-        state_word("Inbox live", GREEN, Mark::Dot)
+        state_word(torust::i18n::tr("Inbox live"), GREEN, Mark::Dot)
     } else {
-        state_word("Inbox idle", TEXT3, Mark::Ring)
+        state_word(torust::i18n::tr("Inbox idle"), TEXT3, Mark::Ring)
     }
 }
 
@@ -258,14 +258,14 @@ pub fn integration_view(s: &State) -> El<'_> {
     let i = &s.integration;
     let all_installed = i.loaded && i.browsers.iter().all(|(_, st)| *st == HostState::Installed);
     let install_all: El<'_> = if all_installed {
-        pill_sm(Some(Icon::X), "Remove all", (!s.integration_busy).then_some(Message::RemoveBrowser(None)), theme::tonal, TEXT).into()
+        pill_sm(Some(Icon::X), torust::i18n::tr("Remove all"), (!s.integration_busy).then_some(Message::RemoveBrowser(None)), theme::tonal, TEXT).into()
     } else {
-        pill_sm(Some(Icon::Plus), "Install all", (!s.integration_busy).then_some(Message::InstallBrowser(None)), theme::tonal, TEXT).into()
+        pill_sm(Some(Icon::Plus), torust::i18n::tr("Install all"), (!s.integration_busy).then_some(Message::InstallBrowser(None)), theme::tonal, TEXT).into()
     };
 
     let mut rows = Column::new();
     if !i.loaded {
-        rows = rows.push(t("Checking your browsers…", 13.0, TEXT2));
+        rows = rows.push(t(torust::i18n::tr("Checking your browsers…"), 13.0, TEXT2));
     }
     for (n, (b, st)) in i.browsers.iter().enumerate() {
         if n > 0 {
@@ -274,35 +274,35 @@ pub fn integration_view(s: &State) -> El<'_> {
         rows = rows.push(browser_row(s, *b, *st));
     }
     let how = t(
-        "The extension catches a download in your browser and hands its link, file name and that site's cookies to torust through a small native host. The app picks it up from its inbox and downloads it with many connections.",
+        torust::i18n::tr("The extension catches a download in your browser and hands its link, file name and that site's cookies to torust through a small native host. The app picks it up from its inbox and downloads it with many connections."),
         13.0,
         TEXT2,
     );
     let browsers = section(
-        "Browser extension",
+        torust::i18n::tr("Browser extension"),
         Some(row![live_badge(i.inbox_live), install_all].spacing(16).align_y(Alignment::Center).into()),
         column![how, container(rows).padding(4).style(theme::well(R_MD))].spacing(16).into(),
     );
 
-    let dir_text = i.extension_dir.as_ref().map(|d| short_dir(&d.to_string_lossy())).unwrap_or_else(|| "extension/ in the torust source".into());
+    let dir_text = i.extension_dir.as_ref().map(|d| short_dir(&d.to_string_lossy())).unwrap_or_else(|| torust::i18n::tr("extension/ in the torust source").into());
     let reveal: Option<Message> = i.extension_dir.clone().map(|d| Message::OpenFolder(d.to_string_lossy().into_owned()));
     let build: El<'_> = if i.extension_ready {
-        step("1", t("Ready to load: this folder holds the chrome and firefox builds.", 13.0, TEXT2).into())
+        step("1", t(torust::i18n::tr("Ready to load: this folder holds the chrome and firefox builds."), 13.0, TEXT2).into())
     } else {
-        step("1", row![t("Build it once:", 13.0, TEXT2), code("sh extension/build.sh".into())].spacing(8).align_y(Alignment::Center).wrap().into())
+        step("1", row![t(torust::i18n::tr("Build it once:"), 13.0, TEXT2), code("sh extension/build.sh".into())].spacing(8).align_y(Alignment::Center).wrap().into())
     };
     let load = column![
         row![
             icon(Icon::Folder, 16.0, TEXT3),
             fit(one_line(clip(&dir_text, 56), 12.5, TEXT, MONO)),
-            pill_sm(Some(Icon::Folder), "Reveal", reveal, theme::tonal, TEXT),
+            pill_sm(Some(Icon::Folder), torust::i18n::tr("Reveal"), reveal, theme::tonal, TEXT),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
         build,
         step(
             "2",
-            row![t("Chrome, Edge, Brave: open", 13.0, TEXT2), code("chrome://extensions".into()), t("turn on Developer mode, Load unpacked, pick", 13.0, TEXT2), code("chrome".into())]
+            row![t(torust::i18n::tr("Chrome, Edge, Brave: open"), 13.0, TEXT2), code("chrome://extensions".into()), t(torust::i18n::tr("turn on Developer mode, Load unpacked, pick"), 13.0, TEXT2), code("chrome".into())]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .wrap()
@@ -310,17 +310,17 @@ pub fn integration_view(s: &State) -> El<'_> {
         ),
         step(
             "3",
-            row![t("Firefox: open", 13.0, TEXT2), code("about:debugging".into()), t("This Firefox, Load Temporary Add-on, pick", 13.0, TEXT2), code("firefox/manifest.json".into())]
+            row![t(torust::i18n::tr("Firefox: open"), 13.0, TEXT2), code("about:debugging".into()), t(torust::i18n::tr("This Firefox, Load Temporary Add-on, pick"), 13.0, TEXT2), code("firefox/manifest.json".into())]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .wrap()
                 .into()
         ),
         row![
-            t("Extension id", 12.0, TEXT3),
+            t(torust::i18n::tr("Extension id"), 12.0, TEXT3),
             one_line(i.extension_id.clone(), 11.5, TEXT2, MONO),
             hfill(),
-            button(one_line("Copy chrome://extensions", 12.0, TEXT2, INTER_MEDIUM))
+            button(one_line(torust::i18n::tr("Copy chrome://extensions"), 12.0, TEXT2, INTER_MEDIUM))
                 .padding([4, 8])
                 .style(theme::link_btn)
                 .on_press(Message::CopyLink("chrome://extensions".into())),
@@ -329,23 +329,23 @@ pub fn integration_view(s: &State) -> El<'_> {
         .align_y(Alignment::Center),
     ]
     .spacing(12);
-    let extension = section("Load the extension", None, load.into());
+    let extension = section(torust::i18n::tr("Load the extension"), None, load.into());
 
     let kinds = row![code("magnet:".into()), code(".torrent".into()), code("torust://add?url=…".into())].spacing(8).wrap();
     let handler_note = if cfg!(target_os = "macos") {
-        "torust.app declares these. Make it the default to open them from your browser and Finder."
+        torust::i18n::tr("torust.app declares these. Make it the default to open them from your browser and Finder.")
     } else if cfg!(windows) {
-        "Registers torust for your account, then opens Default apps so you can pick it."
+        torust::i18n::tr("Registers torust for your account, then opens Default apps so you can pick it.")
     } else {
-        "Writes torust.desktop to ~/.local/share/applications and sets it as the default with xdg-mime."
+        torust::i18n::tr("Writes torust.desktop to ~/.local/share/applications and sets it as the default with xdg-mime.")
     };
     let handlers = section(
-        "Links and files",
-        Some(pill_sm(Some(Icon::Check), "Make torust the default", Some(Message::RegisterHandlers), theme::tonal, TEXT).into()),
+        torust::i18n::tr("Links and files"),
+        Some(pill_sm(Some(Icon::Check), torust::i18n::tr("Make torust the default"), Some(Message::RegisterHandlers), theme::tonal, TEXT).into()),
         column![
             kinds,
             t(handler_note, 13.0, TEXT2),
-            row![icon_w(Icon::Shield, 14.0, TEXT3, 2.0), t("Opened links never start on their own: torust asks first and shows where the file comes from.", 13.0, TEXT2)]
+            row![icon_w(Icon::Shield, 14.0, TEXT3, 2.0), t(torust::i18n::tr("Opened links never start on their own: torust asks first and shows where the file comes from."), 13.0, TEXT2)]
                 .spacing(8)
                 .align_y(Alignment::Center),
         ]
@@ -354,7 +354,7 @@ pub fn integration_view(s: &State) -> El<'_> {
     );
 
     let col = column![
-        header("Integration", t("AI agents, browser extension, links and file types", 14.0, TEXT2).into(), None),
+        header(torust::i18n::tr("Integration"), t(torust::i18n::tr("AI agents, browser extension, links and file types"), 14.0, TEXT2).into(), None),
         agents_section(s),
         browsers,
         extension,
@@ -372,14 +372,14 @@ pub fn http_settings<'a>(s: &'a State, field: fn(&'static str, &'static str, El<
     };
     row![
         field(
-            "Connections per download",
-            "1-32. More connections split a file into more parts. New downloads use it.",
+            torust::i18n::tr("Connections per download"),
+            torust::i18n::tr("1-32. More connections split a file into more parts. New downloads use it."),
             container(inp("16", &s.form.http_connections, Message::FormHttpConnections)).width(140).into()
         ),
         field(
-            "Speed limit",
-            "For direct downloads, shared by all of them, per second, e.g. 5MB. Empty = no limit.",
-            container(inp("No limit", &s.form.http_speed_limit, Message::FormHttpLimit)).width(160).into()
+            torust::i18n::tr("Speed limit"),
+            torust::i18n::tr("For direct downloads, shared by all of them, per second, e.g. 5MB. Empty = no limit."),
+            container(inp(torust::i18n::tr("No limit"), &s.form.http_speed_limit, Message::FormHttpLimit)).width(160).into()
         ),
     ]
     .spacing(24)

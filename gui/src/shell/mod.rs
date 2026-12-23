@@ -12,7 +12,9 @@ pub mod tray;
 pub const MINIMIZED_ARG: &str = "--minimized";
 
 /// "menu bar" on macOS, "tray" elsewhere (for labels).
-pub const TRAY_NAME: &str = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
+pub fn tray_name() -> &'static str {
+    if cfg!(target_os = "macos") { torust::i18n::tr("menu bar") } else { torust::i18n::tr("tray") }
+}
 
 /// The close button hides to the tray unless set: off on macOS (the Dock icon
 /// stays and brings the window back), on elsewhere (where it only applies

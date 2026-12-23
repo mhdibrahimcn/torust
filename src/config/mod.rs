@@ -93,11 +93,13 @@ pub struct Config {
     /// Search the old built-in sources too (`builtinIndexers`, off unless
     /// set to true; TORUST_BUILTIN_INDEXERS wins over it).
     pub builtin_indexers: bool,
+    /// Interface language (`language`); None follows the system locale.
+    pub language: Option<crate::i18n::Lang>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { download_dir: default_download_dir(), trackers: vec![], default_trackers: true, corners: Corners::Round, indexers: serde_json::Value::Null, builtin_indexers: false }
+        Self { download_dir: default_download_dir(), trackers: vec![], default_trackers: true, corners: Corners::Round, indexers: serde_json::Value::Null, builtin_indexers: false, language: None }
     }
 }
 
@@ -110,6 +112,7 @@ struct RawConfig {
     corners: Option<serde_json::Value>,
     indexers: Option<serde_json::Value>,
     builtin_indexers: Option<serde_json::Value>,
+    language: Option<serde_json::Value>,
 }
 
 /// Decode bytes a hand editor may have saved as UTF-8 (BOM) or UTF-16.
@@ -174,6 +177,10 @@ pub fn load_config_from(file: &Path) -> Config {
     if let Some(serde_json::Value::Bool(true)) = raw.builtin_indexers {
         cfg.builtin_indexers = true;
     }
+    if let Some(serde_json::Value::String(l)) = raw.language {
+        cfg.language = crate::i18n::Lang::parse(&l);
+    }
+    crate::i18n::set(cfg.language.unwrap_or_else(crate::i18n::Lang::system));
     cfg
 }
 
@@ -202,6 +209,10 @@ pub fn save_config_to(file: &Path, cfg: &Config) -> anyhow::Result<()> {
     obj.insert("trackers".into(), cfg.trackers.clone().into());
     if cfg.corners == Corners::Square { obj.insert("corners".into(), "square".into()); }
     if cfg.default_trackers { obj.remove("defaultTrackers"); } else { obj.insert("defaultTrackers".into(), false.into()); }
+    match cfg.language {
+        Some(l) => { obj.insert("language".into(), l.code().into()); }
+        None => { obj.remove("language"); }
+    }
     write_json_atomic(file, &serde_json::Value::Object(obj))
 }
 

@@ -23,30 +23,30 @@ impl FinishAction {
     pub const ALL: [FinishAction; 4] = [Self::None, Self::Quit, Self::Sleep, Self::Shutdown];
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "Do nothing",
-            Self::Quit => "Quit torust",
-            Self::Sleep => "Sleep",
-            Self::Shutdown => "Shut down",
+            Self::None => torust::i18n::tr("Do nothing"),
+            Self::Quit => torust::i18n::tr("Quit torust"),
+            Self::Sleep => torust::i18n::tr("Sleep"),
+            Self::Shutdown => torust::i18n::tr("Shut down"),
         }
     }
 
     /// "<this> in 30 s", for the countdown dialog, notification and tray.
     pub fn doing(self) -> &'static str {
         match self {
-            Self::None => "Nothing happens",
-            Self::Quit => "torust quits",
-            Self::Sleep => "This computer goes to sleep",
-            Self::Shutdown => "This computer shuts down",
+            Self::None => torust::i18n::tr("Nothing happens"),
+            Self::Quit => torust::i18n::tr("torust quits"),
+            Self::Sleep => torust::i18n::tr("This computer goes to sleep"),
+            Self::Shutdown => torust::i18n::tr("This computer shuts down"),
         }
     }
 
     /// The tray menu item that stops the countdown.
     pub fn cancel_label(self) -> &'static str {
         match self {
-            Self::None => "Cancel",
-            Self::Quit => "Cancel quit",
-            Self::Sleep => "Cancel sleep",
-            Self::Shutdown => "Cancel shutdown",
+            Self::None => torust::i18n::tr("Cancel"),
+            Self::Quit => torust::i18n::tr("Cancel quit"),
+            Self::Sleep => torust::i18n::tr("Cancel sleep"),
+            Self::Shutdown => torust::i18n::tr("Cancel shutdown"),
         }
     }
 }
@@ -128,6 +128,8 @@ pub struct Prefs {
     /// gui.json `agents`: what AI agents may do (Integration page). Applied
     /// as soon as it changes, not through the Settings form.
     pub agents: AgentPermissions,
+    /// config.json `language`; None follows the system locale.
+    pub language: Option<torust::i18n::Lang>,
 }
 
 impl Default for Prefs {
@@ -146,6 +148,7 @@ impl Default for Prefs {
             on_finish: FinishAction::None,
             desktop: Desktop::default(),
             agents: AgentPermissions::default(),
+            language: None,
         }
     }
 }
@@ -213,6 +216,7 @@ fn from_files(cfg: torust::config::Config, g: GuiFile) -> Prefs {
         on_finish: g.on_finish,
         desktop: g.desktop,
         agents: g.agents,
+        language: cfg.language,
         ..Prefs::default()
     }
 }
@@ -222,6 +226,7 @@ pub fn save(p: &Prefs) -> anyhow::Result<()> {
     let mut cfg = torust::config::load_config();
     cfg.download_dir = p.download_dir.clone();
     cfg.trackers = p.trackers.clone();
+    cfg.language = p.language;
     torust::config::save_config(&cfg)?;
     // save_config keeps keys it doesn't know; add the HTTP ones beside them.
     let file = torust::config::config_file();
@@ -270,6 +275,7 @@ pub struct Form {
     pub upnp: bool,
     pub on_finish: FinishAction,
     pub desktop: Desktop,
+    pub language: Option<torust::i18n::Lang>,
 }
 
 fn rate_text(v: Option<u64>) -> String {
@@ -325,6 +331,7 @@ impl Form {
             upnp: p.transfer.upnp,
             on_finish: p.on_finish,
             desktop: p.desktop,
+            language: p.language,
         }
     }
 
@@ -332,17 +339,17 @@ impl Form {
     pub fn to_prefs(&self, base: &Prefs) -> Result<Prefs, String> {
         let dir = self.download_dir.trim();
         if dir.is_empty() {
-            return Err("Pick a download folder".into());
+            return Err(torust::i18n::tr("Pick a download folder").into());
         }
         let max_downloads = match self.max_downloads.trim() {
             "" => 0,
-            s => s.parse::<usize>().map_err(|_| "Max downloads must be a whole number (0 = unlimited)".to_string())?,
+            s => s.parse::<usize>().map_err(|_| torust::i18n::tr("Max downloads must be a whole number (0 = unlimited)").to_string())?,
         };
         let seed_time_ms = match self.seed_time.trim() {
             "" | "0" => None,
-            s => Some(torust::util::format::parse_duration(s).ok_or_else(|| "Seed time looks like 30m, 2h or 1d".to_string())?),
+            s => Some(torust::util::format::parse_duration(s).ok_or_else(|| torust::i18n::tr("Seed time looks like 30m, 2h or 1d").to_string())?),
         };
-        let conns_err = || format!("Connections per download is a number from 1 to {MAX_CONNECTIONS}");
+        let conns_err = || torust::i18n::trf("Connections per download is a number from 1 to {MAX_CONNECTIONS}", &[&MAX_CONNECTIONS]);
         let http_connections = match self.http_connections.trim() {
             "" => DEFAULT_CONNECTIONS,
             s => s.parse::<usize>().ok().filter(|n| (1..=MAX_CONNECTIONS).contains(n)).ok_or_else(conns_err)?,
@@ -350,7 +357,7 @@ impl Form {
         let http_speed_limit = match self.http_speed_limit.trim() {
             "" | "0" => None,
             s if s.eq_ignore_ascii_case("off") => None,
-            s => Some(torust::http::limiter::parse_rate(s).ok_or_else(|| "Speed limit looks like 500KB, 5MB or 1.5MB".to_string())?),
+            s => Some(torust::http::limiter::parse_rate(s).ok_or_else(|| torust::i18n::tr("Speed limit looks like 500KB, 5MB or 1.5MB").to_string())?),
         };
         let seed_ratio = match self.seed_ratio.trim() {
             "" | "0" => None,
@@ -358,24 +365,24 @@ impl Form {
                 s.parse::<f64>()
                     .ok()
                     .and_then(torust::config::transfer::valid_ratio)
-                    .ok_or_else(|| "Share ratio is a number like 1 or 2.5 (empty = no limit)".to_string())?,
+                    .ok_or_else(|| torust::i18n::tr("Share ratio is a number like 1 or 2.5 (empty = no limit)").to_string())?,
             ),
         };
         let peer_port = match self.peer_port.trim() {
             "" | "0" => None,
             s => Some(
-                s.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| "Listening port is a number from 1 to 65535 (empty = automatic)".to_string())?,
+                s.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| torust::i18n::tr("Listening port is a number from 1 to 65535 (empty = automatic)").to_string())?,
             ),
         };
-        let time = |s: &str| bandwidth::parse_hhmm(s).ok_or_else(|| "Schedule times look like 08:00 or 22:30".to_string());
+        let time = |s: &str| bandwidth::parse_hhmm(s).ok_or_else(|| torust::i18n::tr("Schedule times look like 08:00 or 22:30").to_string());
         let schedule = AltSchedule { enabled: self.sched_on, days: self.sched_days, from_min: time(&self.sched_from)?, to_min: time(&self.sched_to)? };
         if schedule.enabled && schedule.days & bandwidth::EVERY_DAY == 0 {
-            return Err("Pick at least one day for the schedule".into());
+            return Err(torust::i18n::tr("Pick at least one day for the schedule").into());
         }
         let transfer = Transfer {
             bandwidth: bandwidth::Bandwidth {
-                normal: SpeedLimits { down: rate_field(&self.down_limit, "Download limit")?, up: rate_field(&self.up_limit, "Upload limit")? },
-                alt: SpeedLimits { down: rate_field(&self.alt_down, "Alternative download limit")?, up: rate_field(&self.alt_up, "Alternative upload limit")? },
+                normal: SpeedLimits { down: rate_field(&self.down_limit, torust::i18n::tr("Download limit"))?, up: rate_field(&self.up_limit, torust::i18n::tr("Upload limit"))? },
+                alt: SpeedLimits { down: rate_field(&self.alt_down, torust::i18n::tr("Alternative download limit"))?, up: rate_field(&self.alt_up, torust::i18n::tr("Alternative upload limit"))? },
                 alt_on: base.transfer.bandwidth.alt_on,
                 schedule,
             },
@@ -398,6 +405,7 @@ impl Form {
             on_finish: self.on_finish,
             desktop: self.desktop,
             agents: base.agents,
+            language: self.language,
         })
     }
 }

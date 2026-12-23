@@ -11,6 +11,7 @@ pub mod config;
 pub mod daemon;
 pub mod engine;
 pub mod http;
+pub mod i18n;
 #[cfg(feature = "tui")]
 pub mod mcp;
 pub mod sources;

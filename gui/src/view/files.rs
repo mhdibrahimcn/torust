@@ -61,7 +61,7 @@ fn file_row<'a>(f: &FileProgress, fill: Color, glint: Option<f32>) -> El<'a> {
         .align_y(Alignment::Center)
         .into()
     } else {
-        one_line("Skipped", 12.0, TEXT3, INTER).into()
+        one_line(torust::i18n::tr("Skipped"), 12.0, TEXT3, INTER).into()
     };
     column![top, bottom].spacing(6).padding([9, 0]).into()
 }
@@ -74,11 +74,11 @@ pub fn files_body<'a>(s: &'a State, it: &'a QueueItem, fill: Color, glint: Optio
     // the first read is still on its way
     let Some(tab) = s.files.as_ref().filter(|f| f.id == it.id) else { return picker::skeleton(None) };
     let Some(list) = &tab.list else {
-        return t("The file list shows once the torrent's details arrive from peers.", 12.5, TEXT3).into();
+        return t(torust::i18n::tr("The file list shows once the torrent's details arrive from peers."), 12.5, TEXT3).into();
     };
     let skipped = list.total.saturating_sub(it.files.map(|n| n as usize).unwrap_or(list.total));
     let head = match (list.total, skipped) {
-        (1, _) => "Single-file torrent".to_string(),
+        (1, _) => torust::i18n::tr("Single-file torrent").to_string(),
         (n, 0) => format!("{} files", thousands(n as u64)),
         (n, k) => format!("{} files · {} skipped", thousands(n as u64), thousands(k as u64)),
     };
@@ -92,7 +92,7 @@ pub fn files_body<'a>(s: &'a State, it: &'a QueueItem, fill: Color, glint: Optio
     }
     let more = list.total.saturating_sub(list.files.len());
     if more > 0 {
-        col = col.push(hline()).push(container(t(format!("+{} more", thousands(more as u64)), 12.5, TEXT3)).padding([10, 0]));
+        col = col.push(hline()).push(container(t(torust::i18n::trf("+{} more", &[&(thousands(more as u64))]), 12.5, TEXT3)).padding([10, 0]));
     }
     column![
         t(head, 12.5, TEXT3),

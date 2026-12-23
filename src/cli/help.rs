@@ -306,6 +306,8 @@ bound to an interface
   {config_file}
   edits                    apply on the next start
   "corners": "square"      square box corners in the TUI, in place of round
+  "language": "pt-BR"      interface language ("en" for English; absent
+                           follows the system locale)
   "indexers": [...]        your own search feeds: what the TUI, desktop app,
                            phone app and torust search look in
   "builtinIndexers": true  also search the built-in list earlier versions
@@ -361,6 +363,9 @@ indexers
 }
 
 pub fn help_text(topic: Option<&str>) -> String {
+    if crate::i18n::current() == crate::i18n::Lang::PtBr {
+        return super::help_pt::help_text(topic);
+    }
     match topic {
         Some(t) => topic_page(t),
         None => HELP_TEXT.to_string(),

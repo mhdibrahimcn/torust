@@ -86,6 +86,14 @@ torust opens to a search bar. Search, paste a magnet link or a bare info hash, d
 
 Finished downloads keep seeding; the Seeding tab pauses or stops them. Folders with several videos or tracks get a `playlist.m3u` (turn off with `--no-playlist`).
 
+## Language
+
+The desktop app and the terminal app speak English and Brazilian
+Portuguese. Pick under Settings, System, Language in the desktop app, or
+set `"language": "pt-BR"` in config.json (`"en"` for English). Without a
+choice, torust follows the system locale. Android and the browser
+extension are English for now.
+
 ## Sources
 
 Search uses indexers you add yourself: any feed-based (RSS or Atom) search URL, listed under `indexers` in `config.json`. `torust help config` shows the format and where the file is. With none set up, search says so; magnets, info hashes, `.torrent` files and web links work without any.

@@ -54,13 +54,13 @@ impl Section {
         [Self::All, Self::Games, Self::Movies, Self::Tv, Self::Anime, Self::Downloads, Self::Seeding];
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Games => "Games",
-            Self::Movies => "Movies",
+            Self::All => crate::i18n::tr("All"),
+            Self::Games => crate::i18n::tr("Games"),
+            Self::Movies => crate::i18n::tr("Movies"),
             Self::Tv => "TV",
             Self::Anime => "Anime",
             Self::Downloads => "Downloads",
-            Self::Seeding => "Seeding",
+            Self::Seeding => crate::i18n::tr("Seeding"),
         }
     }
     pub fn group(self) -> Option<SourceGroup> {
@@ -264,7 +264,7 @@ fn outage_code(r: &SourceReport) -> String {
             }
         }
     }
-    "no response".into()
+    crate::i18n::tr("no response").into()
 }
 
 pub const RAIL_WIDTH: u16 = 2 + 9 + 5; // GUTTER + "Downloads" + " (00)"
@@ -592,9 +592,9 @@ impl App {
         let tab_errored = !tab.is_empty() && tab.iter().all(|m| s.per_source.get(&m.id).map(|x| x.error.is_some()).unwrap_or(false));
         let pending = tab.iter().any(|m| s.per_source.get(&m.id).map(|x| x.loading).unwrap_or(false));
         let n = self.list.len();
-        let sort_note = if self.sort == Sort::None { String::new() } else { format!("  {} sort: {}", icon::DOT, super::list::sort_label(self.sort)) };
-        let filter_note = if self.hide_dead { format!("  {} alive only", icon::DOT) } else { String::new() };
-        let head = if self.browsing() { "newest across all sources".to_string() } else { format!("{n} result{}", if n == 1 { "" } else { "s" }) };
+        let sort_note = if self.sort == Sort::None { String::new() } else { crate::i18n::trf("  {} sort: {}", &[&(icon::DOT), &(super::list::sort_label(self.sort))]) };
+        let filter_note = if self.hide_dead { crate::i18n::trf("  {} alive only", &[&(icon::DOT)]) } else { String::new() };
+        let head = if self.browsing() { crate::i18n::tr("newest across all sources").to_string() } else { format!("{n} result{}", if n == 1 { "" } else { "s" }) };
         let codes = |list: &[&SourceMeta]| {
             let mut c: Vec<String> = Vec::new();
             for m in list {
@@ -616,38 +616,34 @@ impl App {
         let status_room = (self.content_width() as usize).saturating_sub(4).max(24);
 
         if self.sources.is_empty() {
-            return Status::Warn(NO_SOURCES_HEAD.into());
+            return Status::Warn(crate::i18n::tr(NO_SOURCES_HEAD).into());
         }
         if pending {
             if n > 0 {
                 return Status::HeadSpinner(format!("{head}{sort_note}{filter_note}"));
             }
-            return Status::Spinner(if self.browsing() { "Loading…".into() } else { "Searching…".into() });
+            return Status::Spinner(if self.browsing() { crate::i18n::tr("Loading…").into() } else { crate::i18n::tr("Searching…").into() });
         }
         if n == 0 {
             if s.total > 0 && errored.len() >= s.total {
-                return Status::Warn(format!("Couldn't reach any source. They may be down{}.", codes(&errored)));
+                return Status::Warn(crate::i18n::trf("Couldn't reach any source. They may be down{}.", &[&(codes(&errored))]));
             }
             if tab_errored && self.section.group().is_some() {
-                let who = if tab.len() == 1 { "The source".to_string() } else { format!("All {} sources", tab.len()) };
-                return Status::Warn(format!("Couldn't reach {}. {who} may be down{}.", self.section.label(), codes(&tab)));
+                let who = if tab.len() == 1 { crate::i18n::tr("The source").to_string() } else { crate::i18n::trf("All {} sources", &[&(tab.len())]) };
+                return Status::Warn(crate::i18n::trf("Couldn't reach {}. {who} may be down{}.", &[&(self.section.label()), &who, &(codes(&tab))]));
             }
             if self.hide_dead {
                 let base = self.tab_base();
                 if !base.is_empty() && base.iter().all(|r| r.seeders == 0) {
-                    return Status::Dim("All results have zero seeders. Press z to show them.".into());
+                    return Status::Dim(crate::i18n::tr("All results have zero seeders. Press z to show them.").into());
                 }
             }
             let own = worded(&own_failures(&tab));
             let elsewhere = !s.results.is_empty() && self.section.group().is_some();
             let none = if elsewhere {
-                format!(
-                    "No {} results yet.{}",
-                    self.section.label().to_lowercase(),
-                    if own.is_empty() { " Try another tab or a search." } else { "" }
-                )
+                crate::i18n::trf("No {} results yet.{}", &[&(self.section.label().to_lowercase()), &(if own.is_empty() { crate::i18n::tr(" Try another tab or a search.") } else { "" })])
             } else if self.browsing() {
-                "Nothing new right now.".into()
+                crate::i18n::tr("Nothing new right now.").into()
             } else {
                 format!("No results for \"{}\".", truncate(&self.query, 28))
             };
@@ -737,7 +733,7 @@ impl App {
         }
         if let [one] = inputs.as_slice() {
             if one.link.is_some() {
-                self.set_notice(format!("Reading torrent file: {}", truncate(&clean_text(&one.name), 40)));
+                self.set_notice(crate::i18n::trf("Reading torrent file: {}", &[&(truncate(&clean_text(&one.name), 40))]));
             }
         }
         vec![Effect::Download { inputs, dir: None, at: self.place(), clear_marks }]
@@ -762,7 +758,7 @@ impl App {
     }
 
     fn start_from_torrent_file(&mut self, path: PathBuf) -> Vec<Effect> {
-        self.set_notice(format!("Reading torrent file: {}", truncate(&path.to_string_lossy(), 48)));
+        self.set_notice(crate::i18n::trf("Reading torrent file: {}", &[&(truncate(&path.to_string_lossy(), 48))]));
         let mut fx = self.enter_browser();
         fx.push(Effect::AddTorrentFile { path, at: self.place() });
         fx
@@ -813,12 +809,12 @@ impl App {
             Msg::Handoff(Handoff::Torrent(p)) => return self.start_from_torrent_file(PathBuf::from(p)),
             Msg::Handoff(Handoff::Magnet(m)) => match (self.parse)(&m) {
                 Some(_) => return self.open_input(&m).unwrap_or_default(),
-                None => self.set_notice("Couldn't read that magnet link."),
+                None => self.set_notice(crate::i18n::tr("Couldn't read that magnet link.")),
             },
             Msg::Pasted(text) => {
                 let text = text.trim().to_string();
                 if text.is_empty() {
-                    self.set_notice("Clipboard is empty.");
+                    self.set_notice(crate::i18n::tr("Clipboard is empty."));
                     return vec![];
                 }
                 let found = find_magnet(&text).unwrap_or(&text).to_string();
@@ -828,11 +824,11 @@ impl App {
                 if let Some(p) = shims::resolve_torrent_path(&text) {
                     return self.start_from_torrent_file(p);
                 }
-                self.set_notice("No magnet link on the clipboard.");
+                self.set_notice(crate::i18n::tr("No magnet link on the clipboard."));
             }
             Msg::DownloadDirReady(dir) => {
                 self.config.download_dir = dir.clone();
-                self.set_notice(format!("Download folder: {}", truncate(&dir.to_string_lossy(), 48)));
+                self.set_notice(crate::i18n::trf("Download folder: {}", &[&(truncate(&dir.to_string_lossy(), 48))]));
                 return vec![Effect::SaveConfig(self.config.clone())];
             }
             Msg::LastDownloadToDir(d) => self.last_download_to_dir = Some(d),
@@ -986,7 +982,7 @@ impl App {
                 }
                 let dir = normalize_dir(&raw);
                 if dir == self.config.download_dir {
-                    self.set_notice("Download folder unchanged.");
+                    self.set_notice(crate::i18n::tr("Download folder unchanged."));
                     return vec![];
                 }
                 vec![Effect::SetDownloadDir(dir)]
@@ -994,13 +990,13 @@ impl App {
             Prompt::Trackers(_) => {
                 let list = parse_trackers(&raw);
                 if list == self.config.trackers {
-                    self.set_notice("Trackers unchanged.");
+                    self.set_notice(crate::i18n::tr("Trackers unchanged."));
                     return vec![];
                 }
                 self.set_notice(if list.is_empty() {
-                    "Cleared extra trackers.".to_string()
+                    crate::i18n::tr("Cleared extra trackers.").to_string()
                 } else {
-                    format!("Saved {} tracker{}.", list.len(), if list.len() == 1 { "" } else { "s" })
+                    crate::i18n::trf("Saved {} tracker{}.", &[&(list.len()), &(if list.len() == 1 { "" } else { "s" })])
                 });
                 self.config.trackers = list;
                 vec![Effect::SaveConfig(self.config.clone())]
@@ -1091,7 +1087,7 @@ impl App {
                 KeyCode::Char('D') => self.request_download_to(vec![DownloadInput::from_result(&d)], false),
                 KeyCode::Char('y') => vec![Effect::CopyMagnet { name: d.name.clone(), magnet: d.magnet.clone() }],
                 KeyCode::Char('e') => {
-                    self.set_notice("Fetching torrent metadata…");
+                    self.set_notice(crate::i18n::tr("Fetching torrent metadata…"));
                     vec![Effect::FetchExport { input: DownloadInput::from_result(&d), dir: self.config.download_dir.clone() }]
                 }
                 _ => vec![],

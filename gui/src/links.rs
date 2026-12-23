@@ -38,25 +38,25 @@ fn web_link(raw: &str) -> Result<Link, String> {
 
 fn magnet_link(raw: &str) -> Result<Link, String> {
     if !raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) {
-        return Err("not a magnet link".into());
+        return Err(torust::i18n::tr("not a magnet link").into());
     }
-    magnet::parse_input(raw).map(Link::Magnet).ok_or_else(|| "this magnet link has no valid info hash".into())
+    magnet::parse_input(raw).map(Link::Magnet).ok_or_else(|| torust::i18n::tr("this magnet link has no valid info hash").into())
 }
 
 /// `torust://add?url=<http(s)>` or `torust://add?magnet=<magnet>`. Any other
 /// host or parameter is refused, so a page can't smuggle in a save path or
 /// an auto-start flag.
 fn torust_link(raw: &str) -> Result<Link, String> {
-    let u = url::Url::parse(raw).map_err(|e| format!("invalid torust link: {e}"))?;
+    let u = url::Url::parse(raw).map_err(|e| torust::i18n::trf("invalid torust link: {e}", &[&e]))?;
     if u.host_str().map(|h| h.to_ascii_lowercase()).as_deref() != Some("add") || !matches!(u.path(), "" | "/") {
-        return Err("torust links look like torust://add?url=…".into());
+        return Err(torust::i18n::tr("torust links look like torust://add?url=…").into());
     }
     let mut target: Option<(String, String)> = None;
     for (k, v) in u.query_pairs() {
         match k.as_ref() {
             "url" | "magnet" if target.is_none() => target = Some((k.into_owned(), v.into_owned())),
-            "url" | "magnet" => return Err("a torust link carries one url or magnet".into()),
-            other => return Err(format!("unknown parameter '{}' in a torust link", torust::util::format::truncate(other, 24))),
+            "url" | "magnet" => return Err(torust::i18n::tr("a torust link carries one url or magnet").into()),
+            other => return Err(torust::i18n::trf("unknown parameter '{}' in a torust link", &[&(torust::util::format::truncate(other, 24))])),
         }
     }
     match target {
@@ -64,11 +64,11 @@ fn torust_link(raw: &str) -> Result<Link, String> {
         Some((_, v)) => {
             let v = v.trim();
             if v.len() > MAX_LINK {
-                return Err("link longer than 8 KB".into());
+                return Err(torust::i18n::tr("link longer than 8 KB").into());
             }
             web_link(v)
         }
-        None => Err("this torust link has nothing to add".into()),
+        None => Err(torust::i18n::tr("this torust link has nothing to add").into()),
     }
 }
 
@@ -76,10 +76,10 @@ fn torust_link(raw: &str) -> Result<Link, String> {
 pub fn parse_link(raw: &str) -> Result<Link, String> {
     let t = raw.trim();
     if t.is_empty() {
-        return Err("empty link".into());
+        return Err(torust::i18n::tr("empty link").into());
     }
     if t.len() > MAX_LINK {
-        return Err("link longer than 8 KB".into());
+        return Err(torust::i18n::tr("link longer than 8 KB").into());
     }
     let scheme = t.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
     match scheme.as_str() {
@@ -89,8 +89,8 @@ pub fn parse_link(raw: &str) -> Result<Link, String> {
         s if s != "file" && t.contains("://") => Err(format!("{} links can't be opened", torust::util::format::truncate(s, 12))),
         _ => match torust::sources::resolve_torrent_path(t) {
             Some(p) => Ok(Link::TorrentFile(p)),
-            None if scheme == "file" => Err("only .torrent files can be opened".into()),
-            None => Err("not a magnet, .torrent or torust:// link".into()),
+            None if scheme == "file" => Err(torust::i18n::tr("only .torrent files can be opened").into()),
+            None => Err(torust::i18n::tr("not a magnet, .torrent or torust:// link").into()),
         },
     }
 }
@@ -126,10 +126,10 @@ impl Link {
     /// The kind of download, for the sheet.
     pub fn kind(&self) -> &'static str {
         match self {
-            Link::Magnet(_) => "Magnet link",
+            Link::Magnet(_) => torust::i18n::tr("Magnet link"),
             Link::TorrentFile(_) => ".torrent file",
             Link::TorrentUrl(_) => ".torrent link",
-            Link::Http(_) => "Direct download",
+            Link::Http(_) => torust::i18n::tr("Direct download"),
         }
     }
     /// Where it comes from: the web host, the folder or the info hash.
@@ -403,7 +403,7 @@ mod platform {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let bundle = exe.ancestors().find(|a| a.extension().is_some_and(|e| e == "app"));
         let Some(bundle) = bundle else {
-            return Err("Run torust.app (not the bare binary) to open links: the app bundle declares magnet:, torust:// and .torrent".into());
+            return Err(torust::i18n::tr("Run torust.app (not the bare binary) to open links: the app bundle declares magnet:, torust:// and .torrent").into());
         };
         let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
         let _ = std::process::Command::new(lsregister).arg("-f").arg(bundle).status();
@@ -426,9 +426,9 @@ mod platform {
             failed.push(format!(".torrent ({r})"));
         }
         if failed.is_empty() {
-            Ok("torust now opens magnet:, torust:// links and .torrent files".into())
+            Ok(torust::i18n::tr("torust now opens magnet:, torust:// links and .torrent files").into())
         } else {
-            Err(format!("macOS refused: {}", failed.join(", ")))
+            Err(torust::i18n::trf("macOS refused: {}", &[&(failed.join(", "))]))
         }
     }
 }
@@ -453,7 +453,7 @@ mod platform {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
-            .ok_or("can't find this program's path")?;
+            .ok_or(torust::i18n::tr("can't find this program's path"))?;
         let data = std::env::var_os("XDG_DATA_HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| torust::config::home().join(".local/share"));
@@ -466,9 +466,9 @@ mod platform {
             ok &= Command::new("xdg-mime").args(["default", "torust.desktop", m]).status().is_ok_and(|s| s.success());
         }
         if ok {
-            Ok("torust now opens magnet:, torust:// links and .torrent files".into())
+            Ok(torust::i18n::tr("torust now opens magnet:, torust:// links and .torrent files").into())
         } else {
-            Err("Wrote torust.desktop, but xdg-mime is missing: pick torust in your desktop's default apps".into())
+            Err(torust::i18n::tr("Wrote torust.desktop, but xdg-mime is missing: pick torust in your desktop's default apps").into())
         }
     }
 }
@@ -516,29 +516,29 @@ mod platform {
     pub fn register() -> Result<String, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
         let mut ok = scheme("magnet", &exe) && scheme("torust", &exe);
-        ok &= reg_add(r"Software\Classes\torust.torrent", None, "BitTorrent file")
+        ok &= reg_add(r"Software\Classes\torust.torrent", None, torust::i18n::tr("BitTorrent file"))
             && reg_add(r"Software\Classes\torust.torrent\shell\open\command", None, &command(&exe))
             && reg_add(r"Software\Classes\.torrent\OpenWithProgids", Some("torust.torrent"), "");
         // Default Programs: Windows lets the user, not the app, pick the default.
         let caps = r"Software\torust\Capabilities";
         ok &= reg_add(caps, Some("ApplicationName"), "torust")
-            && reg_add(caps, Some("ApplicationDescription"), "Torrents and direct downloads")
+            && reg_add(caps, Some("ApplicationDescription"), torust::i18n::tr("Torrents and direct downloads"))
             && reg_add(&format!(r"{caps}\URLAssociations"), Some("magnet"), "magnet")
             && reg_add(&format!(r"{caps}\URLAssociations"), Some("torust"), "torust")
             && reg_add(&format!(r"{caps}\FileAssociations"), Some(".torrent"), "torust.torrent")
             && reg_add(r"Software\RegisteredApplications", Some("torust"), caps);
         if !ok {
-            return Err("Could not write the registry keys".into());
+            return Err(torust::i18n::tr("Could not write the registry keys").into());
         }
         let _ = Command::new("cmd").args(["/C", "start", "", "ms-settings:defaultapps"]).status();
-        Ok("Registered. Pick torust for magnet links in Default apps".into())
+        Ok(torust::i18n::tr("Registered. Pick torust for magnet links in Default apps").into())
     }
 }
 
 #[cfg(not(any(unix, windows)))]
 mod platform {
     pub fn register() -> Result<String, String> {
-        Err("not supported on this system".into())
+        Err(torust::i18n::tr("not supported on this system").into())
     }
 }
 

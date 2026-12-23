@@ -23,13 +23,13 @@ impl Permission {
     /// The switch's name in torust (and in errors an agent relays).
     pub fn label(self) -> &'static str {
         match self {
-            Self::Search => "Search",
-            Self::Add => "Add downloads",
-            Self::See => "See downloads",
-            Self::PauseResume => "Pause and resume",
-            Self::Remove => "Remove downloads",
-            Self::DeleteFiles => "Delete files on remove",
-            Self::Limits => "Change speed limits",
+            Self::Search => crate::i18n::tr("Search"),
+            Self::Add => crate::i18n::tr("Add downloads"),
+            Self::See => crate::i18n::tr("See downloads"),
+            Self::PauseResume => crate::i18n::tr("Pause and resume"),
+            Self::Remove => crate::i18n::tr("Remove downloads"),
+            Self::DeleteFiles => crate::i18n::tr("Delete files on remove"),
+            Self::Limits => crate::i18n::tr("Change speed limits"),
         }
     }
 

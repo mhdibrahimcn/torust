@@ -3,6 +3,7 @@
 pub mod args;
 pub mod get;
 pub mod help;
+pub mod help_pt;
 pub use crate::util::netif;
 
 pub use args::{is_info_hash, parse_cli_args, valid_port, CliCommand};
@@ -44,6 +45,7 @@ fn fail(err: anyhow::Error) -> ! {
 }
 
 pub async fn main() -> anyhow::Result<()> {
+    let _ = crate::config::load_config();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, transfer_flags) = args::parse_cli_args_with_transfer(&argv);
 
@@ -65,8 +67,8 @@ pub async fn main() -> anyhow::Result<()> {
             std::process::exit(crate::mcp::serve_stdio().await);
         }
         CliCommand::Invalid(arg) => {
-            eprintln!("error: unknown argument '{arg}'\n");
-            eprintln!("{}", help::HELP_TEXT);
+            eprintln!("{}", crate::i18n::trf("error: unknown argument '{arg}'", &[&arg]));
+            eprintln!("{}", help::help_text(None));
             std::process::exit(1);
         }
         _ => {}
@@ -160,10 +162,10 @@ pub async fn main() -> anyhow::Result<()> {
             // source unreachable; say why instead.
             if let Some(spec) = &network.interface {
                 if netif::resolve_interface(spec).is_none() {
-                    fail(anyhow::anyhow!(
+                    fail(anyhow::anyhow!("{}", crate::i18n::trf(
                         "interface {spec} is down (interfaces: {})",
-                        netif::interface_names().join(", ")
-                    ));
+                        &[&spec, &netif::interface_names().join(", ")]
+                    )));
                 }
             }
             let timeout = Duration::from_millis(c.timeout_ms.unwrap_or(45_000));
@@ -175,10 +177,10 @@ pub async fn main() -> anyhow::Result<()> {
         CliCommand::Get(c) => {
             if let Some(spec) = &network.interface {
                 if netif::resolve_interface(spec).is_none() {
-                    fail(anyhow::anyhow!(
+                    fail(anyhow::anyhow!("{}", crate::i18n::trf(
                         "interface {spec} is down (interfaces: {})",
-                        netif::interface_names().join(", ")
-                    ));
+                        &[&spec, &netif::interface_names().join(", ")]
+                    )));
                 }
             }
             exit(get::run_get(c).await)

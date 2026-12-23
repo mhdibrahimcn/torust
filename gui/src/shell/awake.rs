@@ -29,7 +29,7 @@ impl Awake {
                         .display(false)
                         .idle(true)
                         .sleep(false)
-                        .reason("Downloading")
+                        .reason(torust::i18n::tr("Downloading"))
                         .app_name("torust")
                         .app_reverse_domain("dev.mhdibrahimcn.torust")
                         .create()
